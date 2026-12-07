@@ -48,7 +48,7 @@ _Groups = dict[str, list[_Fragment]]
 _MIN_COMPLETION_TOKENS = 128
 _MAX_BATCH_TOKENS = 120_000
 _MAX_BATCH_FRAGMENTS = 16
-_UNSCOPED_MAX_BATCH_TOKENS = 40_000
+_UNSCOPED_MAX_BATCH_TOKENS = 60_000
 _UNSCOPED_MAX_BATCH_FRAGMENTS = 6
 
 
@@ -234,7 +234,7 @@ def _apply_batch(
                 target_project = project or item["project"]
                 ids = []
                 for doc_id in item["supersedes_ids"]:
-                    # 只允许替代本批提示提供的同项目条目。
+                    # 按仓库中的同项目活跃条目校验，提示词中的候选列表可能已裁剪。
                     if target_project != project or doc_id not in active or doc_id in updated_ids:
                         continue
                     if backfill and first_event is not None:

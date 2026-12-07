@@ -9,6 +9,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
 
+from personal_memory.index.tokenizer import tokenize_text
+from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS, _clip_at_boundary
 from personal_memory.models import CHINA_TZ, MemoryDocument, validate_valid_until
 from personal_memory.storage.markdown_io import normalize_lf
 
@@ -27,6 +29,10 @@ _SYSTEM_INJECTED_BLOCK = re.compile(
 _MAX_UTTERANCE_CHARS = 480
 _MAX_UTTERANCES_PER_FRAGMENT = 4
 _MAX_UTTERANCES = 24
+_MAX_ACTIVE_MEMORIES_IN_PROMPT = 60
+_MAX_ACTIVE_MEMORIES_BYTES = 12_000
+_NEARBY_MEMORY_DAYS = 7
+_JSON_SEPARATORS = (",", ":")
 
 SYSTEM_PROMPT = """你是用户的睡眠记忆整合者。只依据提供的材料，把方便事后查找的工作记录和决定以后怎么做的认知分开保存。
 
@@ -139,24 +145,62 @@ def _user_utterances(fragments: Sequence[Mapping[str, str]]) -> list[dict[str, s
     return result
 
 
+def _active_memory_context(
+    active_memories: Sequence[Mapping[str, str]], fragment_days: set[date],
+    prompt_fragments: Sequence[Mapping[str, str]],
+) -> list[dict[str, str]]:
+    if not active_memories:
+        return []
+    keywords = set(tokenize_text("\n".join(
+        f"{fragment['title']}\n{fragment['content']}" for fragment in prompt_fragments
+    ).casefold()))
+    earliest = datetime.min.replace(tzinfo=CHINA_TZ)
+    outside_window = _NEARBY_MEMORY_DAYS + 1
+
+    def priority(item: Mapping[str, str]) -> tuple[int, int, float, str]:
+        title_words = set(tokenize_text(item.get("title", "").casefold()))
+        overlap = sum(not word.isdecimal() for word in title_words & keywords)
+        updated = _occurrence_time(item.get("updated_at"))
+        distance = outside_window
+        if updated is not None and fragment_days:
+            distance = min(abs((updated.date() - day).days) for day in fragment_days)
+        recency = (updated - earliest).total_seconds() if updated is not None else 0.0
+        return -overlap, min(distance, outside_window), -recency, item.get("id", "")
+
+    selected: list[dict[str, str]] = []
+    size = 2  # JSON 数组的方括号。
+    for item in sorted(active_memories, key=priority):
+        entry = {key: _redact(item[key]) for key in ("id", "title", "updated_at") if key in item}
+        entry_size = len(json.dumps(entry, ensure_ascii=False, separators=_JSON_SEPARATORS).encode("utf-8"))
+        entry_size += bool(selected)  # 数组分隔符。
+        if size + entry_size > _MAX_ACTIVE_MEMORIES_BYTES:
+            continue
+        selected.append(entry)
+        size += entry_size
+        if len(selected) == _MAX_ACTIVE_MEMORIES_IN_PROMPT or size == _MAX_ACTIVE_MEMORIES_BYTES:
+            break
+    return selected
+
+
 def build_user_prompt(
     project: str, fragments: Sequence[MemoryDocument], active_memories: Sequence[Mapping[str, str]],
     *, confirmed_core: Mapping[str, str] | None = None,
 ) -> str:
-    """序列化用户原话、完整碎片、活跃条目索引和已确认的核心正文。"""
+    """序列化完整碎片、用户原话以及定长的记忆背景。"""
     prompt_fragments = [_prompt_fragment(doc) for doc in fragments]
+    fragment_days = {occurred.date() for doc in fragments if (occurred := _fragment_time(doc)) is not None}
     payload: dict[str, Any] = {
         "project": _redact(project),
         "user_utterances": _user_utterances(prompt_fragments),
-        "active_memories": [
-            {key: _redact(item[key]) for key in ("id", "title", "updated_at") if key in item}
-            for item in active_memories
-        ],
+        "active_memories": _active_memory_context(active_memories, fragment_days, prompt_fragments),
         "fragments": prompt_fragments,
     }
     if confirmed_core:
-        payload["confirmed_core"] = {_redact(name): _redact(body) for name, body in confirmed_core.items()}
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        payload["confirmed_core"] = {
+            _redact(name): _clip_at_boundary(_redact(body), CORE_SUMMARY_MAX_CHARS)
+            for name, body in confirmed_core.items()
+        }
+    return json.dumps(payload, ensure_ascii=False, separators=_JSON_SEPARATORS)
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -31,6 +31,7 @@ from personal_memory.dream import (
 from personal_memory.dream import llm_client, runner
 from personal_memory.dream.prompts import SYSTEM_PROMPT, DreamSchemaError, build_user_prompt
 from personal_memory.index import count_pending_proposals, get_access_stats, get_document_row, open_db, search_memories, sync_index
+from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
 from personal_memory.models import CHINA_TZ, MemoryDocument
 from personal_memory.storage import git_ops, repo as storage_repo
 from personal_memory.storage.markdown_io import atomic_write_text, make_summary, parse_markdown_file, serialize_document
@@ -1342,9 +1343,84 @@ def test_core_proposal_prompt_asks_for_user_portraits_and_reserves_rules_for_bou
     assert "单一项目、某个工具的局部规范或一时的做法时，留在情景条目或项目卡" in guidance
 
 
+def test_active_memory_prompt_count_cap_is_deterministic() -> None:
+    catalog = [{"id": f"entry-{index:03d}", "title": "示例", "updated_at": _NOW.isoformat()}
+               for index in range(160)]
+    forward = build_user_prompt("alpha", [], catalog)
+    assert forward == build_user_prompt("alpha", [], catalog[::-1])
+    assert json.loads(forward)["active_memories"] == catalog[:60]
+
+
+@pytest.mark.parametrize("project", ["", "alpha"])
+def test_backfill_prompt_budget_stays_bounded_as_active_memories_grow(memory_cfg: AppConfig, project: str) -> None:
+    cfg = memory_cfg
+    init_memory_repo(cfg, init_git=False)
+    core_paths = sorted((cfg.memory_repo / "core").glob("*.md"))
+    assert len(core_paths) == 4
+    for path in core_paths:
+        core, _ = parse_markdown_file(path, f"core/{path.name}", "core")
+        core.body = "甲" * 1_000
+        _write_document(cfg, core)
+
+    occurred = _NOW - timedelta(days=14)
+    for index, chars in enumerate((2_300, 3_200)):
+        doc_id = f"history-{index}"
+        _write_document(cfg, MemoryDocument(
+            doc_id, f"inbox/backfill/{doc_id}.md", "inbox", "储热验收", "电机联锁。" + "审" * chars,
+            project=project, created_at=_NOW.isoformat(), extra_meta={"event_time": occurred.isoformat()},
+        ))
+    # 同时检验关键词、发生日（而非写入日）和无关条目的更新时间排序。
+    for doc_id, title, age, scope in (
+        ("related", "储热复核：电机联锁", 40, project),
+        ("near-event", "阀门检修", 13, project),
+        ("omitted", '旧版"标题\\' * 24, 40, project),
+        ("other-scope", "储热验收电机联锁", 14, "beta"),
+    ):
+        updated = (_NOW - timedelta(days=age)).isoformat()
+        _write_document(cfg, MemoryDocument(
+            doc_id, f"episodic/{doc_id}.md", "episodic", title, "示例。",
+            project=scope, created_at=updated, updated_at=updated,
+        ))
+    _write_doc(cfg, "inactive", age=40, project=project, status="superseded")
+    for index in range(180):
+        doc_id = f"catalog-{index:03d}"
+        updated = (_NOW - timedelta(seconds=index)).isoformat()
+        _write_document(cfg, MemoryDocument(
+            doc_id, f"episodic/{doc_id}.md", "episodic", '无关"标题\\' * 18, "示例。",
+            project=project, created_at=updated, updated_at=updated,
+        ))
+        if index == 154:
+            baseline, = run_dream(cfg, skip_harvest=True, dry_run=True, now=_NOW)["preview"]
+
+    preview, = run_dream(cfg, skip_harvest=True, dry_run=True, now=_NOW)["preview"]
+    context = preview["prompt_summary"]["active_memories"]
+    ids = [item["id"] for item in context]
+    assert ids[:3] == ["related", "near-event", "catalog-000"]
+    assert not {"omitted", "inactive", "other-scope"}.intersection(ids)
+    context_bytes = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert len(context) < 60 and 11_000 < context_bytes <= 12_000
+    assert preview["estimated_prompt_tokens"] == baseline["estimated_prompt_tokens"] < 45_000
+    assert preview["fragment_count"] == 2 and preview["fits_budget"] is True
+
+    response = _response(project=project, supersedes=["omitted", "inactive", "other-scope", "near-event"])
+    client = MockLLMClient([(response, 100)])
+    report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("success", 2)
+    assert report["superseded"] == ["episodic/omitted.md"]
+    created, = report["created"]
+    assert parse_markdown_file(cfg.memory_repo / created, created, "episodic")[0].supersedes == ["omitted"]
+    system, user = client.calls[0]
+    sent = json.loads(user)
+    assert sent["active_memories"] == context
+    assert llm_client.estimate_prompt_tokens(system, user) == preview["estimated_prompt_tokens"]
+    assert set(sent["confirmed_core"]) == {path.name for path in core_paths}
+    assert all(len(body) == CORE_SUMMARY_MAX_CHARS for body in sent["confirmed_core"].values())
+    assert all(6_000 <= len(fragment["content"].encode("utf-8")) <= 10_000 for fragment in sent["fragments"])
+
+
 def test_v151_unscoped_batches_cap_count_and_tokens(memory_cfg: AppConfig) -> None:
     cfg = memory_cfg
-    for index, chars in enumerate([100] * 7 + [4600] * 3 + [13_000]):
+    for index, chars in enumerate([100] * 7 + [6500] * 3 + [20_000]):
         key = f"mixed-{index:02d}"
         doc = MemoryDocument(key, f"inbox/pending/{key}.md", "inbox", "跨项目进展", "进" * chars,
                              created_at=_NOW.isoformat())
@@ -1358,7 +1434,7 @@ def test_v151_unscoped_batches_cap_count_and_tokens(memory_cfg: AppConfig) -> No
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("partial", 10)
     assert [len(json.loads(user)["fragments"]) for _, user in client.calls] == [6, 3, 1]
-    assert all(llm_client.estimate_prompt_tokens(system, user) <= 40_000 for system, user in client.calls)
+    assert all(llm_client.estimate_prompt_tokens(system, user) <= 60_000 for system, user in client.calls)
     assert (cfg.memory_repo / "inbox/pending/mixed-10.md").is_file()
 
 
