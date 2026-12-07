@@ -1,0 +1,636 @@
+"""T10 四端日志增量采集、断点续传和离线命令验收。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from personal_memory import cli
+from personal_memory.config import AppConfig
+from personal_memory.dream import DeepSeekClient, DreamLock
+from personal_memory.harvest import run_harvest
+from personal_memory.harvest.antigravity import AntigravitySource
+from personal_memory.harvest.base import HarvestCursor, infer_project_slug, read_cursor, should_exclude_path
+from personal_memory.harvest.claude_code import ClaudeCodeSource
+from personal_memory.harvest.claude_cowork import ClaudeCoworkSource
+from personal_memory.index import open_db
+from personal_memory.mcp_server.tools import memory_search
+from personal_memory.models import MemoryDocument
+from personal_memory.storage.markdown_io import parse_markdown_file
+from personal_memory.storage.repo import write_inbox_note
+
+
+def test_harvest_excludes_common_credential_files(tmp_path: Path) -> None:
+    """凭据名大小写无关，普通会话仍可扫描。"""
+    for name in (".env", ".env.production", "SECRETS.JSON", "service-credentials.json", "test-accounts.json", "key.pem"):
+        assert should_exclude_path(tmp_path / name, ())
+    assert not should_exclude_path(tmp_path / "transcript.jsonl", ())
+    assert should_exclude_path(tmp_path / "private" / "transcript.jsonl", ("private/*",))
+
+
+def _append(path: Path, records: list[dict[str, Any]]) -> None:
+    """以真实 JSONL 字节格式追加完整的临时事件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as stream:
+        for record in records:
+            stream.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _anti_user(index: int, text: str) -> dict:
+    """构造带请求外壳和元数据噪音的 Antigravity 用户事件。"""
+    return {"type": "USER_INPUT", "step_index": index, "source": "USER_EXPLICIT", "status": "DONE",
+            "content": f"<USER_REQUEST>{text}</USER_REQUEST><ADDITIONAL_METADATA>NOISE_metadata</ADDITIONAL_METADATA>"
+                       "<USER_SETTINGS_CHANGE>NOISE_settings</USER_SETTINGS_CHANGE>"}
+
+
+def _claude(role: str, content: object, event: str, **metadata: Any) -> dict:
+    """构造 Claude 系主会话事件。"""
+    return {"type": role, "uuid": event, "message": {"role": role, "content": content}, **metadata}
+
+
+def _codex(role: str, content: str, identifier: str, phase: str | None = None) -> dict:
+    """构造 Codex 消息及其文本块。"""
+    block_type = "output_text" if role == "assistant" else "input_text"
+    return {"type": "response_item", "payload": {"type": "message", "role": role, "phase": phase,
+            "id": identifier, "content": [{"type": block_type, "text": content}]}}
+
+
+def _notes(cfg: AppConfig) -> dict[str, MemoryDocument]:
+    """按文件读取真实入箱 Markdown。"""
+    return {
+        rel: parse_markdown_file(path, rel, "inbox")[0]
+        for path in cfg.memory_repo.glob("inbox/pending/*.md")
+        for rel in [path.relative_to(cfg.memory_repo).as_posix()]
+    }
+
+
+def _snapshot(root: Path) -> dict[Path, tuple[bytes, int] | None]:
+    """记录目录、文件字节与修改时间，用于验证预览零写入。"""
+    return {p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+            for p in root.rglob("*")}
+
+
+@pytest.fixture
+def local_config(memory_cfg: AppConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AppConfig:
+    """四种日志根均隔离到临时目录，测试期间拦截网络和模型入口。"""
+    cfg = memory_cfg
+    cfg.harvest.antigravity_dir = tmp_path / "antigravity"
+    cfg.harvest.claude_code_dir = tmp_path / "claude-code"
+    cfg.harvest.claude_cowork_dir = tmp_path / "claude-cowork"
+    cfg.harvest.codex_dir = tmp_path / "codex"
+    # cwd 仅供解析。用短路径避免编码后触及 Windows 的路径长度限制。
+    cfg.workspace_root = Path("C:/fixture/workspace")
+    config = cfg.memory_repo / "config.toml"
+    paths = {name: getattr(cfg.harvest, name) for name in ("antigravity_dir", "claude_code_dir", "claude_cowork_dir", "codex_dir")}
+    config.write_text("[paths]\nworkspace_root = " + json.dumps(cfg.workspace_root.as_posix())
+                      + "\n[harvest]\nenabled = true\n\n[harvest.sources]\n"
+                      + "".join(f"{name} = {json.dumps(path.as_posix())}\n" for name, path in paths.items()),
+                      encoding="utf-8", newline="\n")
+    monkeypatch.delenv("PERSONAL_MEMORY_CONFIG", raising=False)
+
+    def no_network(*args, **kwargs):
+        pytest.fail("测试路径不得发起网络请求或创建真实模型客户端")
+
+    monkeypatch.setattr(socket, "create_connection", no_network)
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr(DeepSeekClient, "__init__", no_network)
+    return cfg
+
+
+@pytest.fixture
+def four_logs(local_config: AppConfig) -> dict[str, tuple[Path, str, str, list[dict]]]:
+    """构造 DS 鉴别的四套主消息流与含重复文本的旁路流。"""
+    cfg = local_config
+    anti = cfg.harvest.antigravity_dir / "brain-fixture/.system_generated/logs/transcript.jsonl"
+    fake_key = "sk-" + "Fake0_" * 6
+    fence = "\n```python\n" + "NOISE_code\n" * 41 + "```\n"
+    initial_anti = [
+        _anti_user(1, "ANTI_OLD " + "长" * 3975 + " " + fake_key + fence),
+        _anti_user(2, "ANTI_SECOND"),
+        {"type": "PLANNER_RESPONSE", "step_index": 3, "content": "ANTI_ANSWER", "thinking": "NOISE_thinking",
+         "tool_calls": [{"name": "NOISE_tool"}]},
+        {"type": "PLANNER_RESPONSE", "content": None, "thinking": "NOISE_null"},
+        *[{"type": kind, "content": "NOISE_antigravity"} for kind in ("SYSTEM_MESSAGE", "GENERIC", "CHECKPOINT")],
+    ]
+    _append(anti, initial_anti)
+    _append(anti.parent / "tool-output.jsonl", [_anti_user(1, "NOISE_anti_tool_file" * 30)])
+    subagent = anti.parents[1] / "subagents/fixture.json"
+    subagent.parent.mkdir()
+    subagent.write_text('{"workspaceUris":["file:///C:/workspace/Anti%20Guide"]}', encoding="utf-8")
+
+    claude_id = str(UUID(int=123))
+    project = cfg.workspace_root / "tools-with-hyphens"
+    group = str(project).replace(":", "-").replace("\\", "-").replace("/", "-")
+    claude = cfg.harvest.claude_code_dir / group / f"{claude_id}.jsonl"
+    initial_claude = [
+        {"type": "system", "cwd": r"C:\other\unmatched", "sessionId": claude_id},
+        *[{"type": "system", "cwd": r"C:\other\noise"} for _ in range(64)],
+        _claude("user", "CLAUDE_OLD", "c1", cwd=str(project / "nested-with-hyphen"), sessionId=claude_id),
+        _claude("user", [{"type": "text", "text": "CLAUDE_SECOND"}], "c2"),
+        _claude("assistant", [{"type": "thinking", "thinking": "NOISE_thinking"},
+                              {"type": "tool_use", "input": "NOISE_use"},
+                              {"type": "text", "text": "CLAUDE_ANSWER"}], "c3"),
+        _claude("user", [{"type": "tool_result", "content": "NOISE_result"}], "c4"),
+        *[_claude("user", "NOISE_flag", flag, **{flag: True})
+          for flag in ("isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly")],
+        _claude("user", "NOISE_prompt", "c5", promptSource="system"),
+    ]
+    _append(claude, initial_claude)
+    _append(claude.with_suffix("") / "subagents/agent.jsonl", [_claude("user", "NOISE_subagent" * 30, "sub")])
+
+    cowork_id = str(UUID(int=456))
+    cowork_root = cfg.harvest.claude_cowork_dir / "opaque1/opaque2/opaque3/opaque4"
+    cowork = cowork_root / f"projects/session/{cowork_id}.jsonl"
+    initial_cowork = [
+        _claude("user", "COWORK_OLD", "w1", cwd=r"C:\outside\Cowork Project", sessionId=cowork_id),
+        _claude("user", "COWORK_SECOND", "w2"),
+        _claude("assistant", [{"type": "text", "text": "COWORK_ANSWER"}], "w3"),
+        _claude("user", [{"type": "tool_result", "content": "NOISE_cowork_tool"}], "w4"),
+    ]
+    _append(cowork, initial_cowork)
+    _append(cowork_root / "audit.jsonl", [*initial_cowork, _claude("user", "NOISE_audit" * 30, "audit")])
+    _append(cowork.with_suffix(".ndjson"), [_claude("user", "NOISE_telemetry" * 30, "telemetry")])
+    _append(cowork_root / "subagents/projects/session/child.jsonl", [_claude("user", "NOISE_cowork_sub" * 30, "child")])
+
+    codex = cfg.harvest.codex_dir / f"2026/12/01/rollout-2026-12-01T09-00-00-{UUID(int=789)}.jsonl"
+    codex_id = str(UUID(int=99))
+    initial_codex = [
+        {"type": "session_meta", "payload": {"id": codex_id, "session_id": "fallback", "cwd": r"C:\work\Codex Project"}},
+        _codex("user", "CODEX_OLD", "x1"), _codex("user", "CODEX_SECOND", "x2"),
+        _codex("assistant", "CODEX_ANSWER", "x3", "final_answer"),
+        _codex("assistant", "NOISE_commentary", "x4", "commentary"),
+        _codex("assistant", "NOISE_unknown_phase", "x5"),
+        _codex("developer", "NOISE_developer", "x6"),
+        {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "text": "CODEX_OLD"}}},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "CODEX_ANSWER"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "NOISE_function"}},
+    ]
+    _append(codex, initial_codex)
+    _append(codex.with_suffix(".jsonl.zst"), [_codex("user", "NOISE_zst" * 30, "compressed")])
+    return {
+        "antigravity": (anti, "brain-fixture", "anti-guide", [initial_anti[1], _anti_user(50, "ANTI_NEW"), _anti_user(51, "ANTI_NEW_TWO")]),
+        "claude-code": (claude, claude_id, "tools-with-hyphens", [initial_claude[65], _claude("user", "CLAUDE_NEW", "c50"), _claude("user", "CLAUDE_NEW_TWO", "c51")]),
+        "claude-cowork": (cowork, cowork_id, "cowork-project", [initial_cowork[0], _claude("user", "COWORK_NEW", "w50"), _claude("user", "COWORK_NEW_TWO", "w51")]),
+        "codex": (codex, codex_id, "codex-project", [initial_codex[1], _codex("user", "CODEX_NEW", "x50"), _codex("user", "CODEX_NEW_TWO", "x51")]),
+    }
+
+
+@pytest.mark.parametrize(("hint", "project"), [
+    (r"c:\FIXTURE\WORKSPACE-FIXTURE", ""),
+    (" Workspace-Fixture ", ""),
+    (r"C:\fixture\workspace-fixture\workspace-fixture\sub", "workspace-fixture"),
+    (r"workspace-fixture\sub\..", "workspace-fixture"),
+    (r"D:\elsewhere\workspace-fixture", "workspace-fixture"),
+])
+def test_infer_project_slug_distinguishes_workspace_root_from_same_named_children(hint: str, project: str) -> None:
+    assert infer_project_slug(hint, r"C:\fixture\workspace-fixture") == project
+
+
+def test_antigravity_workspace_root_hint_harvests_without_project(local_config: AppConfig) -> None:
+    cfg = local_config
+    cfg.workspace_root = Path("C:/fixture/workspace-fixture")
+    brain = cfg.harvest.antigravity_dir / "root-fixture/.system_generated"
+    transcript = brain / "logs/transcript.jsonl"
+    _append(transcript, [_anti_user(1, "讨论第一个项目。"), _anti_user(2, "切换到第二个项目。")])
+    metadata = brain / "subagents/fixture.json"
+    metadata.parent.mkdir()
+    metadata.write_text('{"workspaceUris":["file:///C:/fixture/Workspace-Fixture"]}', encoding="utf-8")
+    report = run_harvest(cfg, sources=[AntigravitySource()])
+    assert report["written"] == 1
+    note, = _notes(cfg).values()
+    assert note.project == "" and "切换到第二个项目。" in note.body
+
+
+@pytest.mark.parametrize("entrypoint", ["claude-desktop-3p", "cli", None])
+def test_v151_claude_interactive_logs_still_harvest(local_config: AppConfig, entrypoint: str | None) -> None:
+    path = local_config.harvest.claude_code_dir / "C--fixture-workspace-alpha/human.jsonl"
+    metadata = {"cwd": r"C:\fixture\workspace\alpha", "sessionId": "human"}
+    if entrypoint is not None:
+        metadata["entrypoint"] = entrypoint
+    _append(path, [_claude("user", "确认第一项。", "one", **metadata), _claude("user", "确认第二项。", "two")])
+    source = ClaudeCodeSource()
+    batch = source.read_increment(path, HarvestCursor())
+    assert [turn.text for turn in batch.turns] == ["确认第一项。", "确认第二项。"]
+    _append(path, [_claude("user", "继续真人会话。", "three")])
+    following = source.read_increment(path, batch.cursor)
+    assert following.session_id == "human" and [turn.text for turn in following.turns] == ["继续真人会话。"]
+    assert following.cursor.last_byte_offset == path.stat().st_size
+
+
+def test_v151_claude_machine_marker_suppresses_whole_file_and_advances_cursor(local_config: AppConfig) -> None:
+    cfg = local_config
+    source = ClaudeCodeSource()
+    path = cfg.harvest.claude_code_dir / "C--fixture-workspace-alpha/worker.jsonl"
+    _append(path, [_claude("user", "旧格式派单。", "before", cwd=r"C:\fixture\workspace\alpha", sessionId="worker")])
+    old = source.read_increment(path, HarvestCursor()).cursor
+    _append(path, [_claude("user", "无入口字段的机器派单。", "task"),
+                   {"type": "system", "entrypoint": "sdk-cli"}, _claude("user", "后续派单。", "after")])
+    full = source.read_increment(path, HarvestCursor())
+    incremental = source.read_increment(path, old)
+    assert full.turns == incremental.turns == []
+    assert full.cursor == incremental.cursor and full.cursor.last_line_no == 4
+    assert full.cursor.last_byte_offset == path.stat().st_size
+    first = run_harvest(cfg, sources=[source])
+    assert first["written"] == 0 and first["files_advanced"] == 1
+    _append(path, [_claude("user", "机器发出的长派单。" * 200, "resume")])
+    assert source.read_increment(path, full.cursor).turns == []
+    second = run_harvest(cfg, sources=[source])
+    assert second["written"] == 0 and second["files_advanced"] == 1
+    with open_db(cfg) as conn:
+        checkpoint = read_cursor(conn, source.source_agent, path)
+    assert checkpoint.last_line_no == 5 and checkpoint.last_byte_offset == path.stat().st_size
+    assert run_harvest(cfg, sources=[source])["files_advanced"] == 0
+
+
+def test_v151_cowork_does_not_use_claude_code_entrypoint_filter(local_config: AppConfig) -> None:
+    path = local_config.harvest.claude_cowork_dir / "opaque/projects/session/cowork.jsonl"
+    _append(path, [_claude("user", "Cowork 用户输入。", "one", entrypoint="sdk-cli")])
+    batch = ClaudeCoworkSource().read_increment(path, HarvestCursor())
+    assert [turn.text for turn in batch.turns] == ["Cowork 用户输入。"]
+
+
+def test_t10_four_sources_filter_redact_and_resume(local_config: AppConfig, four_logs: dict) -> None:
+    """采集主对话、排除旁路噪音、追加四端日志后只新增四份摘要。"""
+    cfg = local_config
+    first = run_harvest(cfg)
+    assert first["status"] == "success" and first["files_scanned"] == 4 and first["errors"] == []
+    assert first["redactions"] == {"API_KEY": 1} and first["written"] >= 5
+    before = _notes(cfg)
+    combined = "\n".join(doc.body for doc in before.values())
+    assert "NOISE_" not in combined and "Fake0_" not in combined
+    assert "[REDACTED:API_KEY]" in combined and "[代码块省略]" in combined
+    assert all(len(doc.body) <= 4000 and doc.extra_meta["kind"] == "harvest_chunk" for doc in before.values())
+    assert all(re.fullmatch(r"\d{8}-\d{6}-harvest-[\w-]+-[a-f0-9]{8}\.md", Path(path).name) for path in before)
+    for source, (path, session, project, records) in four_logs.items():
+        matches = [doc for doc in before.values() if doc.source_agent == source]
+        assert matches and all(doc.project == project and doc.extra_meta["session_id"] == session for doc in matches)
+        if source == "antigravity":
+            assert len(matches) > 1
+        else:
+            assert len(matches) == 1
+        assert sum(doc.body.count("_ANSWER") for doc in matches) == 1
+        _append(path, records)
+
+    before_preview = _snapshot(cfg.memory_repo)
+    preview = run_harvest(cfg, dry_run=True)
+    assert preview["harvested_count"] == 4 and not preview["written"]
+    assert _snapshot(cfg.memory_repo) == before_preview
+    second = run_harvest(cfg)
+    assert second["harvested_count"] == second["written"] == 4
+    after = _notes(cfg)
+    assert all(after[rel].body == doc.body for rel, doc in before.items())
+    new = [doc for rel, doc in after.items() if rel not in before]
+    assert {doc.source_agent for doc in new} == set(four_logs)
+    assert all("_NEW" in doc.body and "_OLD" not in doc.body and "_SECOND" not in doc.body for doc in new)
+    with open_db(cfg) as conn:
+        rows = conn.execute("SELECT source_agent, source_file, last_byte_offset, last_line_no FROM harvest_cursors").fetchall()
+        assert len(rows) == 4
+        for agent, source_file, offset, lines in rows:
+            path = four_logs[agent][0]
+            assert (source_file, offset, lines) == (path.resolve().as_posix().lower(), path.stat().st_size,
+                                                   len(path.read_bytes().splitlines()))
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == len(after)
+    assert run_harvest(cfg)["harvested_count"] == 0
+    assert set(_notes(cfg)) == set(after)
+
+
+def test_v14_retains_original_time_across_four_sources(local_config: AppConfig, four_logs: dict) -> None:
+    """四端都透传原始时区格式，分块时间来自各块所含有效对话。"""
+    now = datetime.now(UTC).replace(microsecond=0)
+    earlier = (now - timedelta(hours=2)).isoformat()
+    later = now.isoformat().replace("+00:00", "Z")
+    for source, (path, _, _, more) in four_logs.items():
+        path.write_bytes(b"")
+        new_records = more[-2:]
+        for row, value in zip(new_records, (earlier, later)):
+            row["created_at" if source == "antigravity" else "timestamp"] = value
+        _append(path, new_records)
+    result = run_harvest(local_config)
+    assert result["written"] == 4 and result["errors"] == []
+    assert all(note.extra_meta["event_time"] == later for note in _notes(local_config).values())
+
+
+def test_v14_backfill_keeps_deferred_cursors_and_stays_out_of_search(
+    local_config: AppConfig, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """只收近 14 天时保留旧游标，随后回溯仅收历史轮次且不污染索引。"""
+    cfg = local_config
+    now = datetime.now(UTC).replace(microsecond=0)
+    old = (now - timedelta(days=30)).isoformat()
+    recent = (now - timedelta(days=1)).isoformat()
+    root = cfg.harvest.antigravity_dir
+    mixed = root / "mixed/.system_generated/logs/transcript.jsonl"
+    old_only = root / "old-mtime/.system_generated/logs/transcript.jsonl"
+    _append(mixed, [dict(_anti_user(i, text), created_at=when) for i, (text, when) in enumerate([
+        ("历史特征甲", old), ("历史特征乙", old), ("即时特征甲", recent), ("即时特征乙", recent),
+    ])])
+    _append(old_only, [_anti_user(2, "历史特征丙"), _anti_user(3, "历史特征丁")])
+    stamp = datetime.fromisoformat(old).timestamp()
+    os.utime(old_only, (stamp, stamp))
+    argv = ["--repo", str(cfg.memory_repo)]
+    assert cli.main([*argv, "harvest", "--since-days", "14", "--backfill-days", "14", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["written"] == 1
+    with open_db(cfg) as db:
+        assert not db.execute("SELECT 1 FROM harvest_cursors").fetchall()
+    assert not (cfg.memory_repo / "inbox/backfill").exists()
+    assert run_harvest(cfg, since_days=14)["written"] == 0
+
+    dry = run_harvest(cfg, dry_run=True)
+    assert dry["written"] == 0 and len(dry["preview_chunks"]) == 2
+    assert {item["kind"] for item in dry["preview_chunks"]} == {"backfill_chunk"}
+    assert run_harvest(cfg)["written"] == 2
+    files = sorted((cfg.memory_repo / "inbox/backfill").glob("*.md"))
+    assert len(files) == 2
+    for path in files:
+        note, _ = parse_markdown_file(path, path.relative_to(cfg.memory_repo).as_posix(), "inbox")
+        assert note.extra_meta["kind"] == "backfill_chunk" and note.extra_meta["event_time"] == old
+        assert "历史特征" in note.body and "即时特征" not in note.body
+    with open_db(cfg) as db:
+        assert db.execute("SELECT COUNT(*) FROM harvest_cursors").fetchone()[0] == 2
+        assert db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+    assert all(hit["rel_path"].startswith("inbox/pending/") and "历史特征" not in hit["snippet"]
+               for hit in memory_search(cfg, "历史特征")["hits"])
+    assert memory_search(cfg, "即时特征")["hits"]
+    assert run_harvest(cfg)["written"] == 0
+
+
+def test_v14_dream_no_backfill_is_forwarded(
+    local_config: AppConfig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """命令行仅在显式关闭时排除历史队列。"""
+    from personal_memory import dream
+
+    observed = []
+
+    def runner(cfg, *, dry_run, skip_harvest, skip_llm, include_backfill=True):
+        observed.append(include_backfill)
+        return {"status": "dry_run", "harvested_count": 0}
+
+    monkeypatch.setattr(dream, "run_dream", runner)
+    argv = ["--repo", str(local_config.memory_repo), "dream", "--dry-run", "--json"]
+    assert cli.main(argv) == cli.main([*argv, "--no-backfill"]) == 0
+    assert observed == [True, False]
+    assert not capsys.readouterr().err
+
+
+def test_t10_threshold_partial_line_and_truncation(local_config: AppConfig) -> None:
+    """短片段只推进游标，尾行写完后入箱，截断则重新从文件头读取。"""
+    cfg = local_config
+    path = cfg.harvest.antigravity_dir / "partial/.system_generated/logs/transcript.jsonl"
+    _append(path, [_anti_user(1, "短问")])
+    first = run_harvest(cfg)
+    assert first["written"] == 0 and first["skipped"] == 1
+    payload = json.dumps(_anti_user(2, "只有一个用户轮次但超过字符阈值" * 18), ensure_ascii=False).encode("utf-8")
+    with path.open("ab") as stream:
+        stream.write(b"{bad-json}\n" + payload[:len(payload) // 2])
+    assert run_harvest(cfg)["written"] == 0
+    with open_db(cfg) as conn:
+        cursor = conn.execute("SELECT last_line_no FROM harvest_cursors").fetchone()[0]
+        assert cursor == 2
+    with path.open("ab") as stream:
+        stream.write(payload[len(payload) // 2:] + b"\n")
+    assert run_harvest(cfg)["written"] == 1
+    saved, = _notes(cfg).values()
+    assert saved.project == "" and "短问" not in saved.body
+
+    path.write_bytes(b"")
+    _append(path, [_anti_user(1, "截断后新问题"), _anti_user(2, "截断后第二个问题")])
+    assert run_harvest(cfg)["written"] == 1
+    assert any("截断后新问题" in note.body for note in _notes(cfg).values())
+
+
+@pytest.mark.parametrize("growth", [0, 20])
+def test_cursor_resets_on_rewritten_prefix(local_config: AppConfig, growth: int) -> None:
+    """等长和更长的重写均重新收割，mtime 相同也能识别。"""
+    cfg = local_config
+    path = cfg.harvest.antigravity_dir / "rewrite/.system_generated/logs/transcript.jsonl"
+    _append(path, [_anti_user(1, "旧内容" * 60)])
+    assert run_harvest(cfg)["written"] == 1
+    original = path.stat()
+    path.write_bytes(b"")
+    _append(path, [_anti_user(1, "新内容" * 60 + "x" * growth)])
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert path.stat().st_size == original.st_size + growth
+    assert run_harvest(cfg)["written"] == 1
+    assert any("新内容" in note.body for note in _notes(cfg).values())
+    with open_db(cfg) as conn:
+        assert conn.execute("SELECT last_line_no FROM harvest_cursors").fetchone()[0] == 1
+    assert run_harvest(cfg)["written"] == 0
+
+
+def test_legacy_cursor_gets_fingerprint_without_reharvesting(local_config: AppConfig) -> None:
+    """旧数据库兼容只读预览，第一次正式运行补齐指纹且不回放旧内容。"""
+    cfg = local_config
+    path = cfg.harvest.antigravity_dir / "legacy/.system_generated/logs/transcript.jsonl"
+    _append(path, [_anti_user(1, "已处理" * 60)])
+    stat = path.stat()
+    with open_db(cfg) as conn:
+        conn.execute("INSERT INTO harvest_cursors VALUES (?, ?, ?, ?, ?, ?)",
+                     ("antigravity", path.resolve().as_posix().lower(), stat.st_size, 1, stat.st_mtime_ns, "fixture"))
+    baseline = _snapshot(cfg.memory_repo)
+    assert run_harvest(cfg, dry_run=True)["preview_chunks"] == []
+    assert _snapshot(cfg.memory_repo) == baseline
+    assert run_harvest(cfg)["written"] == 0
+    with open_db(cfg) as conn:
+        assert conn.execute("SELECT length(digest) FROM harvest_cursor_prefixes").fetchone()[0] == 32
+
+
+def test_harvest_enforces_redaction_in_preview_markdown_and_sqlite(
+    local_config: AppConfig, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """旧开关关闭时仍脱敏，并只把安全碎片交给调用方。"""
+    cfg = local_config
+    cfg.harvest.redact_secrets = False
+    path = cfg.harvest.antigravity_dir / "forced/.system_generated/logs/transcript.jsonl"
+    secret = "sk-" + "Fixture7_" * 6
+    _append(path, [_anti_user(1, f"模拟配置 {secret}"), _anti_user(2, "补充问题")])
+    baseline = _snapshot(cfg.memory_repo)
+    preview = run_harvest(cfg, dry_run=True)
+    assert preview["written"] == 0 and preview["redactions"] == {"API_KEY": 1}
+    chunk, = preview["preview_chunks"]
+    assert chunk["source_agent"] == "antigravity" and "[REDACTED:API_KEY]" in chunk["text"]
+    assert secret not in json.dumps(preview) and _snapshot(cfg.memory_repo) == baseline
+    assert run_harvest(cfg)["written"] == 1
+    note, = _notes(cfg).values()
+    assert note.body == chunk["text"] and secret not in note.body
+    with open_db(cfg) as conn:
+        assert conn.execute("SELECT body FROM documents").fetchone()[0] == chunk["text"]
+    output = capsys.readouterr()
+    assert "harvest.redact_secrets=false" in output.err and secret not in output.err
+
+
+def test_phase2_cli_previews_are_offline_and_write_nothing(
+    local_config: AppConfig, four_logs: dict, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """真实 CLI 预览读取同一临时仓，JSON 报告而无文件或网络副作用。"""
+    cfg = local_config
+    write_inbox_note(cfg.memory_repo, "既有片段", "供不跳过模型的干跑计算预算。", project="fixture")
+    baseline = _snapshot(cfg.memory_repo)
+    argv = ["--repo", str(cfg.memory_repo)]
+    assert cli.main([*argv, "harvest", "--dry-run"]) == 0
+    assert "dry_run" in capsys.readouterr().out
+    assert cli.main([*argv, "harvest", "--dry-run", "--sources", "claude-cowork,codex", "--json"]) == 0
+    harvest = json.loads(capsys.readouterr().out)
+    assert (harvest["status"], harvest["harvested_count"], harvest["written"]) == ("dry_run", 2, 0)
+    assert cli.main([*argv, "dream", "--dry-run", "--skip-llm", "--json"]) == 0
+    dream = json.loads(capsys.readouterr().out)
+    assert dream["status"] == "dry_run" and dream["harvested_count"] >= 5 and dream["tokens_used"] == 0
+    assert dream["error_message"] is None
+    assert cli.main([*argv, "dream", "--dry-run", "--skip-harvest", "--json"]) == 0
+    dream = json.loads(capsys.readouterr().out)
+    assert dream["status"] == "dry_run" and dream["preview"] and dream["tokens_used"] == 0
+    assert _snapshot(cfg.memory_repo) == baseline
+    assert not cfg.index_dir.exists()
+
+
+@pytest.fixture
+def partly_unreadable_logs(
+    local_config: AppConfig, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, list[Path], str]:
+    """先读取第一份真实模拟日志，再让第二份抛出带敏感详情的异常。"""
+    root = local_config.harvest.antigravity_dir
+    readable = root / "readable/.system_generated/logs/transcript.jsonl"
+    blocked = root / "blocked/.system_generated/logs/transcript.jsonl"
+    secret = "sk-" + "FixtureN01_" * 4
+    _append(readable, [_anti_user(1, f"可读日志预览标记 {secret}"), _anti_user(2, "补充")])
+    _append(blocked, [_anti_user(1, "不可读正文"), _anti_user(2, "不纳入预览")])
+    original = AntigravitySource.read_increment
+    calls: list[Path] = []
+
+    def read_increment(self, path, cursor):
+        calls.append(path)
+        if path == blocked:
+            raise PermissionError(f"诊断不得输出 {blocked} 或 {secret}")
+        return original(self, path, cursor)
+
+    monkeypatch.setattr(AntigravitySource, "iter_paths", lambda self, cfg: iter((readable, blocked)))
+    monkeypatch.setattr(AntigravitySource, "read_increment", read_increment)
+    return readable, blocked, calls, secret
+
+
+def test_n01_harvest_keeps_readable_preview_on_permission_error(
+    local_config: AppConfig, partly_unreadable_logs: tuple[Path, Path, list[Path], str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """单文件读失败不清空已处理的预览，独立 CLI 返回非零且不写入。"""
+    readable, blocked, calls, secret = partly_unreadable_logs
+    repo = local_config.memory_repo
+    baseline = _snapshot(repo)
+    report = run_harvest(local_config, dry_run=True)
+    assert calls == [readable, blocked]
+    assert report["errors"] == ["antigravity: PermissionError"] and report["harvested_count"] == 1
+    chunk, = report["preview_chunks"]
+    assert chunk["session_id"] == "readable"
+    assert "可读日志预览标记 [REDACTED:API_KEY]" in chunk["text"]
+    assert report["written"] == 0 and _snapshot(repo) == baseline
+
+    assert cli.main(["--repo", str(repo), "harvest", "--dry-run", "--json"]) == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out) == report and not output.err
+    assert str(blocked) not in output.out and secret not in output.out
+    assert _snapshot(repo) == baseline
+
+
+def test_n01_harvest_persists_readable_log_only(
+    local_config: AppConfig, partly_unreadable_logs: tuple[Path, Path, list[Path], str],
+) -> None:
+    """正式收割保留可读文件，失败文件不写碎片或推进游标。"""
+    readable, blocked, calls, secret = partly_unreadable_logs
+    report = run_harvest(local_config)
+    assert calls == [readable, blocked]
+    assert report["errors"] == ["antigravity: PermissionError"] and report["written"] == 1
+    note, = _notes(local_config).values()
+    assert "可读日志预览标记 [REDACTED:API_KEY]" in note.body and secret not in note.body
+    with open_db(local_config) as conn:
+        cursor, = conn.execute("SELECT source_file FROM harvest_cursors").fetchall()
+        assert cursor[0] == readable.resolve().as_posix().lower()
+
+
+def test_n01_dream_cli_keeps_new_log_preview_on_permission_error(
+    local_config: AppConfig, partly_unreadable_logs: tuple[Path, Path, list[Path], str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """做梦预览在部分失败时仍估算已读新碎片，不调用网络或写入仓库。"""
+    readable, blocked, calls, secret = partly_unreadable_logs
+    repo = local_config.memory_repo
+    baseline = _snapshot(repo)
+    assert cli.main(["--repo", str(repo), "dream", "--dry-run", "--json"]) == 1
+    output = capsys.readouterr()
+    report = json.loads(output.out)
+    assert calls == [readable, blocked]
+    assert report["status"] == "dry_run_partial" and report["harvested_count"] == 1
+    assert report["error_message"] and report["tokens_used"] == 0
+    preview, = report["preview"]
+    assert preview["fragment_count"] == 1 and preview["estimated_prompt_tokens"] > 0
+    fragment, = preview["prompt_summary"]["fragments"]
+    assert "可读日志预览标记 [REDACTED:API_KEY]" in fragment["content"]
+    assert str(blocked) not in output.out + output.err and secret not in output.out + output.err
+    assert _snapshot(repo) == baseline and not local_config.index_dir.exists()
+
+
+def test_dream_cli_redacts_project_from_existing_inbox(
+    local_config: AppConfig, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """历史手工收件箱的项目字段也经 CLI 出口脱敏。"""
+    secret = "sk-" + "Fixture9_" * 6
+    repo = local_config.memory_repo
+    write_inbox_note(repo, "历史片段", "仅供离线预览。", project=secret)
+    baseline = _snapshot(repo)
+    assert cli.main(["--repo", str(repo), "dream", "--dry-run", "--skip-harvest", "--json"]) == 0
+    output = capsys.readouterr()
+    assert secret not in output.out + output.err
+    preview, = json.loads(output.out)["preview"]
+    assert preview["project"] == "[REDACTED:API_KEY]" and preview["estimated_prompt_tokens"] > 0
+    assert _snapshot(repo) == baseline
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_dream_cli_safely_transmits_prompt_preview(
+    local_config: AppConfig, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, json_mode: bool,
+) -> None:
+    """CLI 保留 runner 的提示词摘要和估算量，过滤嵌套字段中的凭据。"""
+    from personal_memory import dream
+
+    secret = "sk-" + "Fixture8_" * 6
+    bearer = "test+AA/bB~Cc.dD_eE=="
+
+    def preview_runner(cfg: AppConfig, *, dry_run: bool, skip_harvest: bool, skip_llm: bool) -> dict:
+        assert cfg.memory_repo == local_config.memory_repo and dry_run and not skip_harvest and not skip_llm
+        return {"status": "dry_run", "harvested_count": 1, "preview": [{
+            "project": secret, "estimated_prompt_tokens": 123,
+            "prompt_summary": {"sample": f"Bearer {bearer}", "label": "摘要保留"},
+        }]}
+
+    monkeypatch.setattr(dream, "run_dream", preview_runner)
+    argv = ["--repo", str(local_config.memory_repo), "dream", "--dry-run"]
+    assert cli.main([*argv, "--json"] if json_mode else argv) == 0
+    output = capsys.readouterr()
+    assert not output.err and secret not in output.out and bearer not in output.out
+    assert all(word in output.out for word in ("[REDACTED:API_KEY]", "[REDACTED:TOKEN]", "摘要保留", "123"))
+    if json_mode:
+        assert json.loads(output.out)["preview"][0]["estimated_prompt_tokens"] == 123
+
+
+def test_dream_default_callback_reuses_shared_lock(
+    local_config: AppConfig, four_logs: dict, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """独立收割避开占用锁，做梦的真实默认回调能在外层锁内正常写入。"""
+    cfg = local_config
+    with DreamLock(cfg.memory_repo, purpose="harvest") as held:
+        assert run_harvest(cfg)["status"] == "locked"
+        assert run_harvest(cfg, dry_run=True)["status"] == "locked"
+        assert run_harvest(cfg, dry_run=True, sources=(), acquire_lock=False)["status"] == "dry_run"
+        assert held.path.is_file() and not _notes(cfg)
+    assert not held.path.exists()
+    assert cli.main(["--repo", str(cfg.memory_repo), "dream", "--skip-llm", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "success" and result["harvested_count"] == len(_notes(cfg)) >= 5
+    assert result["tokens_used"] == 0 and not held.path.exists()

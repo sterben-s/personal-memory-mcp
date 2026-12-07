@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personal-memory-mcp"
+version = "0.1.0"
+description = "跨 Agent 本地个人记忆系统（Markdown 真相源 + SQLite 中文 FTS5 + Stdio MCP + 离线做梦引擎）"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "local-first", "personal-memory", "markdown", "sqlite", "fts5"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = [
+    "mcp>=2.3.0",
+    "jieba>=0.42.1",
+    "PyYAML>=6.0.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/sterben-s/personal-memory-mcp"
+Repository = "https://github.com/sterben-s/personal-memory-mcp"
+Issues = "https://github.com/sterben-s/personal-memory-mcp/issues"
+
+[project.optional-dependencies]
+dream = [
+    "openai>=1.60.0",
+]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+personal-memory = "personal_memory.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+personal_memory = ["ui/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

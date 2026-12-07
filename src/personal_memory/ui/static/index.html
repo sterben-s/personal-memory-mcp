@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#04070F">
+  <title>个人记忆工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="is-sky">
+  <!-- ============ 首页：梦境星流夜空 ============ -->
+  <section id="sky" class="sky sky-intro" aria-label="记忆星流">
+    <canvas id="sky-canvas" class="sky-canvas" aria-hidden="true"></canvas>
+    <svg id="sky-overlay" class="sky-overlay" aria-hidden="true" focusable="false"></svg>
+
+    <div class="sky-search sky-reveal" role="search">
+      <label class="sky-search-field" for="sky-search-input">
+        <svg class="icon-search" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <circle cx="7" cy="7" r="4.6"></circle>
+          <line x1="10.4" y1="10.4" x2="14" y2="14"></line>
+        </svg>
+        <span class="visually-hidden">搜索记忆或脉络</span>
+        <input id="sky-search-input" type="search" autocomplete="off" spellcheck="false"
+               placeholder="搜索记忆或脉络" role="combobox" aria-expanded="false"
+               aria-controls="sky-search-results" aria-autocomplete="list">
+      </label>
+      <ul id="sky-search-results" class="sky-search-results" role="listbox" hidden></ul>
+    </div>
+
+    <footer class="sky-foot">
+      <nav class="sky-nav" aria-label="四段星流">
+        <button type="button" class="sky-nav-item sky-reveal" data-zone="vault"><span class="dot dot-cool"></span>库藏</button>
+        <button type="button" class="sky-nav-item sky-reveal" data-zone="proposals"><span class="dot dot-warm"></span>提案<span class="sky-nav-count" data-bind="proposal-count"></span></button>
+        <button type="button" class="sky-nav-item sky-reveal" data-zone="profile"><span class="dot dot-moon"></span>侧写</button>
+        <button type="button" class="sky-nav-item sky-reveal" data-zone="reports"><span class="dot dot-pale"></span>晨报</button>
+      </nav>
+      <span class="sky-rule sky-reveal" aria-hidden="true"></span>
+      <span class="sky-range sky-reveal" id="sky-range" aria-label="日志日期范围">— ··· —</span>
+    </footer>
+  </section>
+
+  <!-- ============ 二级：纯净暗夜文本静室 ============ -->
+  <main id="room" class="room" hidden>
+    <header class="room-bar">
+      <button type="button" class="room-back" id="room-back">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M13 8H3.5M7.5 4 3.5 8l4 4"></path></svg>
+        返回星海
+      </button>
+      <nav class="room-tabs" aria-label="静室">
+        <a class="room-tab" href="#/vault" data-room="vault">库藏</a>
+        <a class="room-tab" href="#/proposals" data-room="proposals">提案<span class="room-tab-count" data-bind="proposal-count-paren"></span></a>
+        <a class="room-tab" href="#/profile" data-room="profile">侧写</a>
+        <a class="room-tab" href="#/reports" data-room="reports">晨报</a>
+        <a class="room-tab room-tab-faint" href="#/health" data-room="health">体检</a>
+      </nav>
+    </header>
+
+    <!-- 库藏 -->
+    <section class="room-view" id="view-vault" data-view="vault" hidden>
+      <div class="vault-bar">
+        <label class="line-search" for="vault-q">
+          <svg class="icon-search" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <circle cx="7" cy="7" r="4.6"></circle>
+            <line x1="10.4" y1="10.4" x2="14" y2="14"></line>
+          </svg>
+          <span class="visually-hidden">搜索记忆</span>
+          <input id="vault-q" type="search" autocomplete="off" spellcheck="false" placeholder="搜索记忆或冷库…">
+        </label>
+        <div class="seg" id="vault-cats" role="group" aria-label="分类">
+          <button type="button" class="seg-item" data-cat="all">全部</button>
+          <button type="button" class="seg-item" data-cat="projects">项目卡</button>
+          <button type="button" class="seg-item" data-cat="episodic">情景</button>
+          <button type="button" class="seg-item" data-cat="daily">每日日志</button>
+          <button type="button" class="seg-item" data-cat="inbox">待整理</button>
+          <button type="button" class="seg-item" data-cat="archive">冷库</button>
+        </div>
+        <div class="mode-switch" id="vault-mode" aria-label="视图">
+          <button type="button" class="mode-item" data-mode="list">列表</button>
+          <span class="mode-sep" aria-hidden="true">/</span>
+          <button type="button" class="mode-item" data-mode="lineage">演变脉络</button>
+        </div>
+      </div>
+
+      <div class="vault-body" id="vault-list-mode">
+        <ol class="vault-list" id="vault-list" aria-label="记忆列表"></ol>
+        <article class="reader vault-detail" id="vault-detail" aria-live="polite"></article>
+      </div>
+
+      <div class="lineage" id="vault-lineage-mode" hidden>
+        <div class="lineage-head">
+          <label class="lineage-filter">
+            <span class="meta">按项目</span>
+            <select id="lineage-project"><option value="">全部项目</option></select>
+          </label>
+          <p class="meta" id="lineage-stat"></p>
+        </div>
+        <ol class="lineage-chains" id="lineage-chains"></ol>
+      </div>
+    </section>
+
+    <!-- 提案 -->
+    <section class="room-view room-split" id="view-proposals" data-view="proposals" hidden>
+      <ol class="side-list" id="proposal-list" aria-label="待审提案"></ol>
+      <article class="reader" id="proposal-reader" aria-live="polite"></article>
+    </section>
+
+    <!-- 侧写 -->
+    <section class="room-view room-split" id="view-profile" data-view="profile" hidden>
+      <ol class="side-list" id="core-list" aria-label="核心档案"></ol>
+      <article class="reader" id="core-editor"></article>
+    </section>
+
+    <!-- 晨报 -->
+    <section class="room-view room-split" id="view-reports" data-view="reports" hidden>
+      <ol class="side-list" id="report-list" aria-label="晨报目录"></ol>
+      <article class="reader" id="report-reader" aria-live="polite"></article>
+    </section>
+
+    <!-- 体检 -->
+    <section class="room-view" id="view-health" data-view="health" hidden>
+      <article class="reader reader-wide" id="health-reader"></article>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

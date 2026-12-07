@@ -1,0 +1,341 @@
+"""个人记忆仓管理、检索和 Stdio 服务的命令行入口。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing, redirect_stdout
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
+from personal_memory.config import DEFAULT_MEMORY_REPO, AppConfig, load_config
+
+
+def _parser() -> argparse.ArgumentParser:
+    """声明命令行子命令及各自的参数。"""
+    parser = argparse.ArgumentParser(prog="personal-memory", description="管理本地跨客户端记忆仓。")
+    parser.add_argument("--config", help="指定配置 TOML 文件")
+    parser.add_argument("--repo", help="覆盖记忆仓目录")
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="初始化记忆仓和全文索引")
+    init.add_argument("--no-git", action="store_true", help="跳过 Git 初始化和快照")
+    commands.add_parser("serve", help="启动 Stdio MCP 服务")
+    commands.add_parser("rebuild-index", help="从 Markdown 重新构建全文索引")
+    search = commands.add_parser("search", help="检索记忆摘要")
+    search.add_argument("query", help="查询文本")
+    search.add_argument("--top-k", type=int, help="最多返回的条数，默认使用配置值")
+    search.add_argument("--project", default="", help="提高同项目结果的排序权重")
+    search.add_argument("--archive", action="store_true", help="仅检索冷层归档")
+    search.add_argument("--json", action="store_true", help="输出 JSON")
+    commands.add_parser("doctor", help="只读检查本机依赖、配置和索引")
+    ui = commands.add_parser("ui", help="按需启动仅监听本机的 Web 控制台")
+    ui.add_argument("--host", default="127.0.0.1", help="监听地址：127.0.0.1、localhost 或 ::1")
+    ui.add_argument("--port", type=int, default=3789, help="监听端口（默认 3789）")
+    ui.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+    harvest = commands.add_parser("harvest", help="增量收割并脱敏本地会话")
+    harvest.add_argument("--dry-run", action="store_true", help="只预览收割统计")
+    harvest.add_argument("--sources", help="逗号分隔的来源：antigravity,claude-code,claude-cowork,codex")
+    harvest.add_argument("--since-days", type=int, help="仅收割近 N 天的日志，旧日志保留待回溯")
+    harvest.add_argument("--backfill-days", type=int, default=14, help="超过 N 天的碎片进入独立回溯队列")
+    harvest.add_argument("--json", action="store_true", help="输出 JSON")
+    dream = commands.add_parser("dream", help="提纯和沉降记忆")
+    dream.add_argument("--dry-run", action="store_true", help="只预览，无模型调用或文件写入")
+    dream.add_argument("--skip-harvest", action="store_true", help="跳过日志收割")
+    dream.add_argument("--skip-llm", action="store_true", help="跳过模型提炼")
+    dream.add_argument("--no-backfill", action="store_true", help="本轮不消化历史回溯队列")
+    dream.add_argument("--backfill-days", type=int, default=None, help="本轮最多按完整自然日倒序回溯的天数（0 表示不限，默认读配置）")
+    dream.add_argument("--wait-lock", type=float, default=0.0, help="遇锁时最多等待秒数，默认 0 不等待")
+    dream.add_argument("--json", action="store_true", help="输出 JSON")
+    weekly = commands.add_parser("weekly-dream", help="收拢跨天情景与项目分身，生成周梦复盘")
+    weekly.add_argument("--days", type=int, default=7, help="纳入最近已结束的自然日，默认 7 天")
+    weekly.add_argument("--dry-run", action="store_true", help="只统计输入规模，不调用模型或写盘")
+    weekly.add_argument("--wait-lock", type=float, default=0, help="遇锁最多等待的秒数，默认 0")
+    weekly.add_argument("--json", action="store_true", help="输出 JSON")
+    pub = commands.add_parser("publish-snapshot", help="将当前开场个人记忆快照同步至三端全局规则")
+    pub.add_argument("--dry-run", action="store_true", help="只预览拟更新目标，不写入文件")
+    pub.add_argument("--force", action="store_true", help="忽略 publish.enabled 开关强制发布")
+    pub.add_argument("--json", action="store_true", help="输出 JSON")
+    return parser
+
+
+def _show_search(cfg: AppConfig, args: argparse.Namespace) -> None:
+    """以 JSON 或终端可读的形式展示检索摘要。"""
+    from personal_memory.mcp_server.tools import search_response
+
+    result = search_response(cfg, args.query, args.top_k, project=args.project, only_archive=args.archive)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        return
+    print(f"{result['total_returned']} 条匹配" if result["hits"] else "未返回匹配记忆。")
+    for hit in result["hits"]:
+        print(f"- {hit['title']} [{hit['tier']}] · {hit['rel_path']}（{hit['id']}）")
+        if hit["snippet"]:
+            print(f"  {hit['snippet']}")
+    if args.archive:
+        print(result["hint"])
+    if result["budget_truncated"]:
+        print("响应已按配置预算截断。")
+
+
+def _config_path(args: argparse.Namespace) -> tuple[Path, bool]:
+    """定位与配置加载器优先级相同的配置候选文件。"""
+    specified = args.config or os.environ.get("PERSONAL_MEMORY_CONFIG")
+    if specified:
+        return Path(os.path.expandvars(specified)).expanduser(), True
+    repo = args.repo or os.environ.get("PERSONAL_MEMORY_REPO")
+    root = Path(os.path.expandvars(repo)).expanduser() if repo else DEFAULT_MEMORY_REPO
+    return root / "config.toml", False
+
+
+def _index_health(cfg: AppConfig) -> tuple[bool, str]:
+    """从已检查点的只读快照核对 Markdown 哈希、主表及双路索引。"""
+    from personal_memory.storage.markdown_io import parse_markdown_file
+    from personal_memory.storage.repo import iter_indexable_files
+
+    db = cfg.db_path
+    if not db.is_file():
+        return False, "索引缺失，可运行 rebuild-index。"
+    wal = db.with_name(db.name + "-wal")
+    if wal.exists() and wal.stat().st_size > 32:
+        # immutable 模式无任何辅助文件写入，也不保证读取未检查点的 WAL 内容。
+        return False, "索引有活动 WAL，关闭其他记忆进程后可重新检查。"
+    try:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                return False, "SQLite 完整性检查未通过。"
+            rows = conn.execute("SELECT id, rel_path, content_sha256 FROM documents").fetchall()
+            doc_ids = sorted(row[0] for row in rows)
+            for table in ("documents_fts", "documents_trigram"):
+                indexed = conn.execute(f"SELECT doc_id FROM {table} ORDER BY doc_id").fetchall()
+                if indexed != [(doc_id,) for doc_id in doc_ids]:
+                    return False, "主表和全文索引条目不一致，可运行 rebuild-index。"
+        files = set()
+        for path, rel_path, bucket in iter_indexable_files(cfg.memory_repo):
+            doc, digest = parse_markdown_file(path, rel_path, bucket)
+            files.add((doc.id, rel_path, digest))
+    except (OSError, ValueError, sqlite3.Error):
+        return False, "无法完成索引和源文件的只读检查。"
+    if files != set(rows):
+        return False, "索引和 Markdown 内容不一致，可运行 rebuild-index。"
+    return True, f"索引与 Markdown 一致，共 {len(rows)} 条。"
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    """检查依赖和本地状态，只报告密钥配置与否。"""
+    python_ok = sys.version_info >= (3, 12)
+    print(f"Python {sys.version.split()[0]} · {'可用' if python_ok else '需 3.12 或更新版本'}")
+    healthy = python_ok
+    try:
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE VIRTUAL TABLE test_fts USING fts5(body, tokenize='trigram')")
+        print(f"SQLite {sqlite3.sqlite_version} · FTS5 / trigram 可用")
+    except sqlite3.Error:
+        print(f"SQLite {sqlite3.sqlite_version} · FTS5 / trigram 不可用")
+        healthy = False
+    dependencies = {}
+    for package in ("mcp", "jieba", "PyYAML"):
+        try:
+            dependencies[package] = version(package)
+        except PackageNotFoundError:
+            healthy = False
+        print(f"{package} · {dependencies.get(package, '未安装')}")
+
+    config, specified = _config_path(args)
+    if config.is_file():
+        print(f"配置文件 · {config.resolve()}")
+    else:
+        print(f"配置文件 · {config.resolve()} 缺失，使用内置配置")
+        healthy = healthy and not specified
+    try:
+        cfg = load_config(args.config, args.repo)
+    except (OSError, TypeError, ValueError, AttributeError):
+        print("配置无法加载。", file=sys.stderr)
+        return 1
+    key_file = cfg.dream.api_key_file
+    configured = bool(os.environ.get(cfg.dream.api_key_env, "").strip())
+    if not configured and key_file.is_file():
+        configured = key_file.stat().st_size > 0
+    print(f"做梦 API 密钥 · {'已配置' if configured else '未配置'}")
+    if not cfg.memory_repo.is_dir():
+        print(f"数据仓 · {cfg.memory_repo.resolve()} 缺失")
+        return 1
+    print(f"数据仓 · {cfg.memory_repo.resolve()} 存在")
+    if "PyYAML" not in dependencies:
+        print("索引 · 缺少 PyYAML，无法检查 Markdown 一致性。")
+        return 1
+    index_ok, detail = _index_health(cfg)
+    print(detail)
+    return 0 if healthy and index_ok else 1
+
+
+def _redact_preview(value):
+    """在 CLI 输出边界再过滤预览中的文本字段，保留原有 JSON 结构。"""
+    from personal_memory.harvest.redactor import redact_text
+
+    if isinstance(value, str):
+        return redact_text(value)[0]
+    if isinstance(value, list):
+        return [_redact_preview(item) for item in value]
+    if isinstance(value, dict):
+        return {_redact_preview(key): _redact_preview(item) for key, item in value.items()}
+    return value
+
+
+def _run_phase2(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """执行本地收割或做梦，并把结构化状态转换为 CLI 退出码。"""
+    if args.command == "harvest":
+        from personal_memory.harvest import DEFAULT_SOURCES, run_harvest
+
+        sources = None
+        if args.sources is not None:
+            names = {part.strip().lower() for part in args.sources.split(",")}
+            known = {source.source_agent for source in DEFAULT_SOURCES}
+            if unknown := names - known:
+                raise ValueError(f"未知的收割来源：{', '.join(sorted(unknown)) or '空值'}")
+            sources = [source for source in DEFAULT_SOURCES if source.source_agent in names]
+        report = run_harvest(cfg, dry_run=args.dry_run, sources=sources,
+                             since_days=args.since_days, backfill_days=args.backfill_days)
+    else:
+        from personal_memory.dream import run_dream
+
+        options: dict[str, object] = {}
+        if args.no_backfill:
+            options["include_backfill"] = False
+        if args.backfill_days is not None:
+            options["backfill_days"] = args.backfill_days
+        if args.wait_lock:
+            options["wait_lock_seconds"] = args.wait_lock
+        report = run_dream(cfg, dry_run=args.dry_run, skip_harvest=args.skip_harvest, skip_llm=args.skip_llm, **options)
+        if args.dry_run:
+            report = _redact_preview(report)
+    status = report["status"]
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"{args.command} · {status} · 收割碎片 {report['harvested_count']}")
+        if args.command == "dream" and args.dry_run:
+            for preview in report.get("preview", []):
+                print(f"脱敏 Prompt 预览 · {json.dumps(preview, ensure_ascii=False)}")
+        if message := report.get("error_message"):
+            print(message, file=sys.stderr)
+        if path := report.get("report_path"):
+            print(f"晨报 · {path}")
+    if args.command == "harvest" and report.get("errors"):
+        return 1
+    if args.command == "dream" and args.dry_run:
+        return 0 if status == "dry_run" and not report.get("error_message") else 1
+    if args.command == "dream":
+        # 夜间做梦最终仍被锁跳过时返回非 0，确保 Windows 计划任务按重试策略接力执行。
+        return 0 if status in ("success", "partial", "dry_run") else 1
+    return 0 if status in ("success", "partial", "dry_run", "locked") else 1
+
+
+def _run_weekly(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """输出周梦预览规模或实际整合结果。"""
+    from personal_memory.dream.weekly import run_weekly_dream
+
+    result = run_weekly_dream(cfg, days=args.days, dry_run=args.dry_run, wait_lock_seconds=args.wait_lock)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"周梦 · {result['status']} · {result['window_start']} 至 {result['window_end']}")
+        if args.dry_run and (preview := result["preview"]):
+            batches = preview["episodic_batches"]
+            print(f"每日日志 {preview['daily']} 篇 · 项目 {preview['projects']} 张 · 核心 {preview['confirmed_core']} 篇 · "
+                  f"活跃情景 {preview['active_episodic']} 张")
+            print(f"情景 {len(batches)} 批，最大估算 {max((b['input_tokens'] for b in batches), default=0):,} token · "
+                  f"全景估算 {preview['overview_input_tokens']:,} token，含 {preview['episodic_summaries']} 条情景摘要")
+            if preview['overview_clipped']:
+                print("部分日志或项目正文因全景预算采用首尾节选。")
+        if path := result["report_path"]:
+            print(f"周报 · {path}")
+        for issue in result["issues"]:
+            print(issue, file=sys.stderr)
+    return 0 if result["status"] in ("success", "partial", "dry_run") else 1
+
+
+def _ensure_stdio() -> None:
+    """在 pythonw.exe 等无控制台句柄环境中将空标准流安全指向空设备，避免 print 报错。"""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """分发命令并返回进程退出码。"""
+    _ensure_stdio()
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code)
+
+    if args.command == "doctor":
+        try:
+            return _doctor(args)
+        except (OSError, ValueError):
+            print("体检未能完成，请检查配置与文件访问权限。", file=sys.stderr)
+            return 1
+
+    try:
+        if args.command == "serve":
+            logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+            with redirect_stdout(sys.stderr):
+                from personal_memory.mcp_server.server import run_stdio
+
+                cfg = load_config(args.config, args.repo)
+            run_stdio(cfg)
+        elif args.command == "ui":
+            from personal_memory.ui import RequestError, run_ui_server, validate_bind_host
+
+            try:
+                validate_bind_host(args.host)
+            except RequestError as exc:
+                print(f"无法启动控制台：{exc.message}", file=sys.stderr)
+                return 2
+            cfg = load_config(args.config, args.repo)
+            return run_ui_server(cfg, host=args.host, port=args.port, open_browser=not args.no_open)
+        else:
+            cfg = load_config(args.config, args.repo)
+            if args.command in ("harvest", "dream"):
+                return _run_phase2(cfg, args)
+            if args.command == "weekly-dream":
+                return _run_weekly(cfg, args)
+            if args.command == "publish-snapshot":
+                from personal_memory.storage.publish import publish_memory_snapshot
+
+                result = publish_memory_snapshot(cfg, force=args.force, dry_run=args.dry_run)
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                else:
+                    print(
+                        f"快照发布 · status={result['status']}，更新={len(result['updated'])}，"
+                        f"未变={len(result['unchanged'])}，跳过={len(result['skipped'])}"
+                    )
+                return 0 if result["status"] in ("ok", "dry_run", "disabled") else 1
+            if args.command == "search":
+                _show_search(cfg, args)
+            else:
+                from personal_memory.index import rebuild_index
+
+                if args.command == "init":
+                    from personal_memory.storage.repo import init_memory_repo
+
+                    initialized = init_memory_repo(cfg, init_git=not args.no_git)
+                    print(f"数据仓 · {initialized['memory_repo']}")
+                    print(f"新建文件 · {len(initialized['created_files'])}")
+                stats = rebuild_index(cfg)
+                print("全文索引 · " + "，".join(f"{key}={value}" for key, value in stats.items()))
+    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        print(f"{args.command} 失败 · {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

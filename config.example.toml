@@ -1,0 +1,54 @@
+[paths]
+# 数据仓应独立于源码仓。改用其他位置时，启动 CLI 和客户端都应指向该位置。
+memory_repo = "~/ai-memory"
+workspace_root = "~/projects"
+
+[search]
+default_top_k = 5
+bootstrap_max_tokens = 4000
+search_max_tokens = 2400
+snippet_max_chars = 240
+
+[dream]
+# 准备好 OpenAI-compatible 服务后，填写地址和模型，再改为 true。
+# 使用远程服务须用 HTTPS。服务端会收到脱敏后的上下文。
+enabled = false
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "local-model"
+# 优先读取环境变量。本机回环端点通常无需配置真实密钥。
+api_key_env = "DEEPSEEK_API_KEY"
+# api_key_file = "~/.config/personal-memory/dream-api-key"
+# 每轮最多回溯一个完整自然日。只处理待消化队列可传 --no-backfill。
+backfill_days_per_run = 1
+max_tokens_per_run = 600000
+timeout_seconds = 120
+
+[decay]
+alpha = 0.25
+lambda_rate = 0.0231
+archive_threshold = 0.15
+grace_days = 14
+
+[harvest]
+# 审阅会话来源和排除规则，再明确开启。
+enabled = false
+min_user_turns = 2
+min_chars = 150
+redact_secrets = true
+exclude_path_patterns = []
+
+[harvest.sources]
+# 未指定时使用各客户端的标准本地目录。按安装方式覆盖所需条目。
+# antigravity_dir = "~/.gemini/antigravity/brain"
+# claude_code_dir = "~/.claude/projects"
+# claude_cowork_dir = "~/path/to/cowork-sessions"
+# codex_dir = "~/.codex/sessions"
+
+[publish]
+# 开启后，做梦和核心审批可把当前开场摘要写入客户端规则文件。
+# 空路径表示跳过该客户端。手动管理规则时保留 false。
+enabled = false
+# antigravity_rule_file = "~/.gemini/config/plugins/personal-memory/rules/memory-snapshot.md"
+# claude_rule_file = "~/.claude/CLAUDE.md"
+# codex_rule_file = "~/.codex/AGENTS.md"

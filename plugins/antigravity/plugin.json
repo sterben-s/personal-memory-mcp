@@ -1,0 +1,6 @@
+{
+  "name": "personal-memory",
+  "displayName": "个人记忆",
+  "version": "0.1.0",
+  "description": "通过本地 Stdio MCP 检索和保存独立 Markdown 数据仓中的记忆。"
+}

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+
+# 本地交接、配置与凭据
+/CURRENT.md
+.env
+.env.*
+!.env.example
+config.local.toml
+
+# 临时调试产物
+tmp/
+.magpie-handoff/
+*.log
+*.tmp
+*.bak

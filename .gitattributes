@@ -1,0 +1,13 @@
+# 默认保持 LF 换行，避免 Windows 下 git core.autocrlf=true 造成换行漂移
+* text=auto eol=lf
+
+*.md text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+*.example text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

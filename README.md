@@ -1,0 +1,165 @@
+# personal-memory-mcp
+
+把不同 AI 客户端里的项目背景、决策和可复用经验，保存在自己可检索、可编辑的本地 Markdown 数据仓。通过 Stdio MCP 在客户端调用，也可以在「梦境星流」工作台阅读记忆、查看演变脉络和审批提案。
+
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB) [![MIT License](https://img.shields.io/badge/license-MIT-207247)](LICENSE) ![MCP](https://img.shields.io/badge/protocol-MCP-5B4BA2) ![Local-First](https://img.shields.io/badge/architecture-local--first-245B7C)
+
+![梦境星流首页，虚构示例数据](docs/assets/home-starlight.png)
+
+| 库藏阅读与演变脉络 | 核心提案对照审批 |
+| --- | --- |
+| [![库藏阅读，虚构示例数据](docs/assets/vault-reading.png)](docs/assets/vault-reading.png) | [![提案对照审批，虚构示例数据](docs/assets/proposals-review.png)](docs/assets/proposals-review.png) |
+
+[详细技术设计](docs/详细技术设计方案.md)
+
+## 为什么做这个项目
+
+换客户端或重开会话时，已经验证过的方案不该从头解释。长期记忆又需要能查证、纠错、归档，并避免把一时的对话当成永久偏好。
+
+- **Markdown 是唯一真相源。** 记忆正文和元数据留在独立数据仓，SQLite 索引可重建。
+- **动静分离。** 浏览和检索的访问统计写 SQLite，日常读取不会在 Markdown 或 Git 工作树产生变更。
+- **核心记忆由人审批。** 模型可以提出变更。核心档案由你在工作台或客户端确认后更新。
+- **本地优先。** 存储、搜索、收割和工作台在本机运行。模型整理、全局快照同步及自动收割均可单独配置。
+
+## 功能
+
+| 能力 | 用途 |
+| --- | --- |
+| 四端 Stdio MCP | Antigravity、Claude Code、Codex、Claude Desktop 共用数据仓。可选把开场快照写入支持规则文件的客户端，其他场景调用 `memory_bootstrap`。 |
+| 中文双路检索 | 用 jieba 分词和 SQLite FTS5 `trigram` 召回，融合相关性、重要度和项目等信号。默认返回有预算上限的摘要。 |
+| 白天收割、夜间做梦、周梦 | 增量读取选定的本地会话日志并脱敏。夜间生成每日日志、情景记忆和项目更新。周梦按日期窗口整理跨天重复与关联。 |
+| 有效期与冷库 | 用 `valid_until` 记项目临时事项的期限。做梦时沉降过期或低活跃条目，旧内容可从冷库检索。 |
+| 记忆演变脉络 | 通过 `supersedes` 保留旧结论和替代关系，按项目查看变更链。 |
+| 梦境星流工作台 | 回环地址上的暗夜星流、搜索、库藏、提案、侧写、晨报和体检。星流动画由浏览器帧驱动，以 60 FPS 为设计目标，支持减少动态效果。Windows 可在登录后常驻。 |
+
+## 架构与数据目录
+
+```text
+Agent / SDK ── Stdio MCP ─┐
+浏览器 ── 本机 HTTP ──────┼── Markdown 数据仓 ⟷ SQLite WAL / FTS5
+CLI / Windows 计划任务 ───┘          ▲
+本地会话 ── 可选收割 / 脱敏 ── 待整理 ── 可选做梦 / 周梦
+```
+
+```text
+~/ai-memory/                 独立数据仓
+├── config.toml              本地配置
+├── core/                    四份经确认的核心档案
+├── projects/                项目背景卡
+├── episodic/                决策、复盘和工程经验
+├── daily/                   每日进展摘要
+├── inbox/
+│   ├── pending/             待整理碎片
+│   ├── backfill/            独立的历史回溯队列
+│   └── processed/           已整理的原始碎片
+├── proposals/               核心变更提案
+├── archive/                 冷库
+├── protocols/               客户端协作协议
+├── logs/                    晨报、周报
+└── .index/                  派生 SQLite 索引与运行状态
+```
+
+## 5 分钟快速开始
+
+需要 Python 3.12+（SQLite 含 FTS5 与 `trigram`）和 Git。安装好 Git 后请打开新终端。
+
+### 1. 安装并初始化
+
+在源码目录执行。Windows PowerShell 可以直接调用虚拟环境里的命令，无需激活环境。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\personal-memory.exe init
+.\.venv\Scripts\personal-memory.exe doctor
+```
+
+在 macOS 或 Linux 上执行 `python3.12 -m venv .venv`，随后用 `.venv/bin/python -m pip install -e .` 和 `.venv/bin/personal-memory init`。默认数据仓是 `~/ai-memory`。指定其他位置时，在子命令前加 `--repo "<数据仓路径>"`，或为进程配置 `PERSONAL_MEMORY_REPO`。`init --no-git` 可以跳过数据仓的 Git 初始化。
+
+### 2. 连接 MCP 客户端
+
+Windows 可先预览安装计划。去掉 `-DryRun` 后执行写入，已有客户端配置会备份。使用非默认数据仓时传 `-MemoryRepo`。修改配置后重新连接客户端。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install_clients.ps1 -DryRun -NoClipboard
+```
+
+手动安装时，在支持 `mcpServers` 的客户端使用以下配置。把 `command` 替换成虚拟环境中 `personal-memory` 的绝对路径（Windows 使用 `.venv/Scripts/personal-memory.exe`，macOS 和 Linux 使用 `.venv/bin/personal-memory`）。Codex 的对应配置节是 `[mcp_servers.personal-memory]`，字段为 `command`、`args`、`env`。
+
+```json
+{
+  "mcpServers": {
+    "personal-memory": {
+      "command": "/path/to/personal-memory-mcp/.venv/bin/personal-memory",
+      "args": ["serve"],
+      "env": { "PERSONAL_MEMORY_REPO": "~/ai-memory" }
+    }
+  }
+}
+```
+
+首次连接可调用 `memory_bootstrap`，然后写入一条不含敏感信息的示例记忆。Antigravity 的完整模板在 [`plugins/antigravity/`](plugins/antigravity/)。
+
+### 3. 打开梦境星流
+
+```powershell
+.\.venv\Scripts\personal-memory.exe ui
+```
+
+访问 `http://127.0.0.1:3789/`。Windows 用户可用 `scripts/register_ui_task.ps1 -Action Register -DryRun` 预览登录后常驻任务，再去掉 `-DryRun` 安装。按需运行可用 `ui --no-open`，指定独立端口可用 `ui --port 3799`。
+
+### 4. 按需配置收割与做梦
+
+在数据仓的 `config.toml` 中参照 [配置模板](config.example.toml) 设置来源、排除规则和模型端点。确认会话目录后将 `[harvest].enabled` 设为 `true`。准备好支持 JSON 响应与用量统计的 OpenAI 兼容端点后，再为 `[dream]` 填入 `base_url`、`model` 并启用。远程端点需要 HTTPS，真实密钥由 `DEEPSEEK_API_KEY` 环境变量或仓外密钥文件提供。周梦仅使用回环端点。
+
+```text
+personal-memory harvest --since-days 7 --dry-run
+personal-memory dream --dry-run --skip-harvest --no-backfill
+personal-memory dream --wait-lock 60 --no-backfill --json
+personal-memory weekly-dream --days 7 --dry-run
+```
+
+Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 查看白天收割和夜间做梦的任务。确认数据仓和模型配置后再正式注册。周梦由 CLI 手动运行，也可使用自己的本地调度器。可选的 `[publish]` 设置控制是否更新客户端开场快照。
+
+## MCP 工具速查
+
+| 工具 | 用途 |
+| --- | --- |
+| `memory_bootstrap` | 返回核心摘要、当前项目与近期决策、活跃项目和待审数量。 |
+| `memory_search` | 搜索活跃记忆摘要，支持项目加权和层级筛选。 |
+| `memory_read` | 按 ID 或仓内相对路径读正文并记录访问。读取冷库内容可能恢复到活跃层。 |
+| `memory_write` | 写入收件箱、情景或项目卡。核心写入转为提案，临时事项可传 `valid_until`。 |
+| `memory_deep_recall` | 专门检索冷库的历史记忆摘要。 |
+| `memory_correct` | 归档或替代指定非核心记忆，保留其演变记录。 |
+| `memory_proposals` | 列出提案，经人工授权后批准或拒绝指定条目。 |
+
+## 常用 CLI
+
+| 命令 | 用途 |
+| --- | --- |
+| `init` / `doctor` | 初始化独立仓库及索引，或检查依赖、配置和索引是否健康。 |
+| `serve` / `ui` | 启动 Stdio MCP 或本机工作台。 |
+| `search "关键词" --json` | 检索活跃记忆，加 `--archive` 搜索冷库。 |
+| `rebuild-index` | 从 Markdown 重建检索索引。 |
+| `harvest` / `dream` / `weekly-dream` | 分别执行会话收割、日梦和周梦。先用 `--dry-run` 预览。 |
+| `publish-snapshot --dry-run` | 预览客户端开场快照的同步。 |
+
+## 安全与隐私
+
+- 代码仓可以公开，数据仓默认应保持私有。原始碎片、记忆、晨报、提案以及 Git 历史均可能包含隐私。公开截图使用独立的虚构示例仓。
+- 收割和模型请求会脱敏常见凭据。脱敏是补充措施，开启前仍应检查会话范围；个人信息、客户内容和非标准密钥需要自行排除。
+- 远程模型会接收脱敏后的提示词和上下文。希望数据留在本机时，使用本机模型或保持做梦关闭。自动快照同步会写入客户端规则文件，默认关闭。
+- 工作台只监听回环地址，面向当前用户的可信本机环境。不要通过反向代理将写入接口暴露到网络。操作权限始终以当前会话和明确的人工授权为准。
+
+## 开发与贡献
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\pytest.exe -v
+```
+
+问题报告请提供最小复现、Python 和平台版本，示例数据使用虚构内容。涉及配置、数据格式、索引或客户端行为的改动，请同步更新配置模板、技术文档和对应测试。
+
+## 许可证
+
+[MIT License](LICENSE) © 2026 sterben-s

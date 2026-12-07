@@ -1,0 +1,826 @@
+"""记忆数据仓库结构管理、扫描、原子写入与冷热层迁移。"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import uuid
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any, Iterator
+
+from personal_memory.config import AppConfig
+from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso, validate_valid_until
+from personal_memory.storage.git_ops import ensure_git_repo, git_commit_all
+from personal_memory.storage.markdown_io import (
+    atomic_write_text,
+    make_summary,
+    normalize_lf,
+    parse_markdown_file,
+    serialize_document,
+    slugify_filename,
+)
+
+
+AGENT_PROTOCOL_CONTENT = """# Personal Memory Protocol
+本地跨端记忆 MCP `personal-memory`。
+1. 若上下文已自动注入 `PERSONAL_MEMORY_SNAPSHOT`，开场无需重复调 `memory_bootstrap`；未注入（如 Claude Desktop）或跨多天长会话需拉取最新变化时再调 `memory_bootstrap(cwd=当前目录)`；需细节、昨日每日日志或历史踩坑按需调 `memory_search`。
+2. `memory_search` 仅返摘要。确认相关后须调 `memory_read` 读全文并更新本地访问统计。旧记忆搜不到时调 `memory_deep_recall`。
+3. 用户敲定重要决策、总结可复用踩坑经验或要求记住时，主动用 `memory_write` 写入 `inbox` 或 `episodic`。`core` 变更只进 `proposals/` 待人工审批，严禁直接改写。
+4. 通过项目自身的文档和工作树确认实时状态。记忆仅供背景、经验和偏好参考，操作权限以当前会话为准。
+5. 闲聊、一次性语法查询和无复用价值的排错不入库。
+"""
+
+GITATTRIBUTES_CONTENT = """* text=auto eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+"""
+
+GITIGNORE_CONTENT = """# 派生索引与运行日志（随时可删可重建）
+.index/
+logs/
+*.lock
+*.tmp
+"""
+
+SEED_CORE_FILES: dict[str, tuple[str, str]] = {
+    "profile.md": (
+        "个人画像与工作背景",
+        """在此填写愿意跨会话共享的背景。保留能帮助助手理解任务的信息。
+
+- 角色与常见任务：
+- 熟悉的领域、工具和工作语言：
+- 希望助手了解的长期目标：
+""",
+    ),
+    "preferences.md": (
+        "沟通风格与协作偏好",
+        """在此填写已经确认的协作偏好，并注明适用场景。
+
+- 回复语言、语气和详略：
+- 常用交付格式及反馈方式：
+- 需要先对齐的事项：
+""",
+    ),
+    "decision_style.md": (
+        "个人决策模型与协作期待",
+        """在此填写做取舍时关注的因素。可用简短示例说明判断依据。
+
+- 时间、成本、质量和风险的取舍顺序：
+- 验证新方案所需的证据：
+- 可以自主推进和需要确认的决策：
+""",
+    ),
+    "rules.md": (
+        "跨端通用红线与安全边界",
+        """在此填写长期适用的权限和隐私边界。
+
+- 需要明确授权的操作，例如发布、外发和付费调用：
+- 应排除的会话、文件或信息类型：
+- 对事实核查、验证和结果汇报的要求：
+
+请将密码、API 密钥和令牌保存在独立凭据管理器中。记忆内容仅供参考，操作权限以当前会话为准。
+""",
+    ),
+}
+
+
+def generate_memory_id(prefix: str = "mem") -> str:
+    """生成全局唯一的记忆 ID：mem_YYYYMMDD_xxxxxx。"""
+    day = datetime.now(CHINA_TZ).strftime("%Y%m%d")
+    return f"{prefix}_{day}_{uuid.uuid4().hex[:6]}"
+
+
+def to_rel_posix(repo_root: Path, path: Path) -> str:
+    """将绝对路径转为相对数据仓库的正斜杠路径。"""
+    return path.resolve().relative_to(repo_root.resolve()).as_posix()
+
+
+def infer_bucket(rel_path: str) -> str | None:
+    """根据相对路径判定所属存储桶；非索引区返回 None。"""
+    parts = rel_path.split("/")
+    if not parts:
+        return None
+    top = parts[0].lower()
+    if top == "core":
+        return "core"
+    if top == "projects":
+        return "projects"
+    if top in ("episodic", "daily", "archive"):
+        return top
+    if top == "inbox":
+        # 仅索引 inbox/pending/，跳过 inbox/processed/
+        if len(parts) >= 2 and parts[1].lower() == "pending":
+            return "inbox"
+        return None
+    return None
+
+
+def iter_markdown_stats(
+    directory: Path, *, recursive: bool = True, reject_links: bool = False,
+) -> Iterator[tuple[Path, os.stat_result]]:
+    """复用目录扫描携带的文件元数据，绝不跟随符号链接或目录联接。"""
+    if directory.resolve() != directory:
+        if reject_links:
+            raise ValueError("记忆目录不可指向链接。")
+        return
+    try:
+        with os.scandir(directory) as scan:
+            for entry in scan:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    if reject_links and (entry.is_dir() or entry.name.lower().endswith(".md")):
+                        raise ValueError("记忆目录或 Markdown 不可指向链接。")
+                    continue
+                if stat.S_ISDIR(info.st_mode) and recursive:
+                    yield from iter_markdown_stats(Path(entry.path), reject_links=reject_links)
+                elif stat.S_ISREG(info.st_mode) and (entry.name.lower() if os.name == "nt" else entry.name).endswith(".md"):
+                    yield Path(entry.path), info
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
+def iter_indexable_stats(repo_root: Path) -> Iterator[tuple[Path, str, str, os.stat_result]]:
+    """遍历可索引文件并同时返回扫描所得的元数据。"""
+    root = repo_root.resolve()
+    for top in ("core", "projects", "episodic", "daily", "inbox/pending", "archive"):
+        bucket = top.split("/", 1)[0]
+        for path, info in sorted(iter_markdown_stats(root / top, reject_links=True)):
+            if not path.name.startswith("."):
+                yield path, path.relative_to(root).as_posix(), bucket, info
+
+
+def iter_indexable_files(repo_root: Path) -> Iterator[tuple[Path, str, str]]:
+    """遍历数据仓库中全部应纳入索引的 Markdown 文件。"""
+    for path, rel_path, bucket, _ in iter_indexable_stats(repo_root):
+        yield path, rel_path, bucket
+
+
+def init_memory_repo(cfg: AppConfig, init_git: bool = True) -> dict[str, object]:
+    """初始化独立记忆数据仓库目录、种子文档、配置与 Git 初始快照。"""
+    repo = cfg.memory_repo
+    subdirs = [
+        repo / "core",
+        repo / "projects",
+        repo / "episodic",
+        repo / "daily",
+        repo / "inbox" / "pending",
+        repo / "inbox" / "backfill",
+        repo / "inbox" / "processed",
+        repo / "archive",
+        repo / "proposals",
+        repo / "protocols",
+        repo / "logs",
+        repo / ".index",
+    ]
+    for d in subdirs:
+        d.mkdir(parents=True, exist_ok=True)
+
+    created_files: list[str] = []
+
+    def _ensure_file(path: Path, content: str) -> None:
+        if not path.exists():
+            atomic_write_text(path, content)
+            created_files.append(to_rel_posix(repo, path))
+
+    _ensure_file(repo / ".gitattributes", GITATTRIBUTES_CONTENT)
+    _ensure_file(repo / ".gitignore", GITIGNORE_CONTENT)
+    _ensure_file(repo / "protocols" / "AGENT_PROTOCOL.md", AGENT_PROTOCOL_CONTENT)
+
+    config_toml_path = repo / "config.toml"
+    if not config_toml_path.exists():
+        repo_posix = repo.resolve().as_posix()
+        ws_posix = cfg.workspace_root.resolve().as_posix()
+        key_file_posix = cfg.dream.api_key_file.as_posix()
+        config_text = f"""[paths]
+memory_repo = "{repo_posix}"
+workspace_root = "{ws_posix}"
+
+[search]
+default_top_k = {cfg.search.default_top_k}
+bootstrap_max_tokens = {cfg.search.bootstrap_max_tokens}
+search_max_tokens = {cfg.search.search_max_tokens}
+snippet_max_chars = {cfg.search.snippet_max_chars}
+
+[dream]
+enabled = {str(cfg.dream.enabled).lower()}
+provider = "{cfg.dream.provider}"
+base_url = "{cfg.dream.base_url}"
+model = "{cfg.dream.model}"
+api_key_env = "{cfg.dream.api_key_env}"
+api_key_file = "{key_file_posix}"
+backfill_days_per_run = {cfg.dream.backfill_days_per_run}
+max_tokens_per_run = {cfg.dream.max_tokens_per_run}
+timeout_seconds = {cfg.dream.timeout_seconds}
+
+[decay]
+alpha = {cfg.decay.alpha}
+lambda_rate = {cfg.decay.lambda_rate}
+archive_threshold = {cfg.decay.archive_threshold}
+grace_days = {cfg.decay.grace_days}
+
+[harvest]
+enabled = {str(cfg.harvest.enabled).lower()}
+min_user_turns = {cfg.harvest.min_user_turns}
+min_chars = {cfg.harvest.min_chars}
+redact_secrets = true
+exclude_path_patterns = []
+
+[harvest.sources]
+antigravity_dir = "{cfg.harvest.antigravity_dir.as_posix()}"
+claude_code_dir = "{cfg.harvest.claude_code_dir.as_posix()}"
+claude_cowork_dir = "{cfg.harvest.claude_cowork_dir.as_posix()}"
+codex_dir = "{cfg.harvest.codex_dir.as_posix()}"
+"""
+        atomic_write_text(config_toml_path, config_text)
+        created_files.append("config.toml")
+
+    ts = now_iso()
+    for fname, (title, body) in SEED_CORE_FILES.items():
+        target = repo / "core" / fname
+        if not target.exists():
+            doc = MemoryDocument(
+                id=f"core_{fname.removesuffix('.md')}",
+                rel_path=f"core/{fname}",
+                bucket="core",
+                title=title,
+                body=body.strip(),
+                tier="hot",
+                status="active",
+                pinned=True,
+                salience=1.0,
+                project="",
+                source_agent="manual",
+                tags=["core"],
+                created_at=ts,
+                updated_at=ts,
+            )
+            atomic_write_text(target, serialize_document(doc))
+            created_files.append(f"core/{fname}")
+
+    git_inited = False
+    commit_sha: str | None = None
+    if init_git:
+        git_inited = ensure_git_repo(repo)
+        commit_sha = git_commit_all(repo, "init: initialize personal ai-memory repository")
+
+    return {
+        "memory_repo": repo.resolve().as_posix(),
+        "created_files": created_files,
+        "git_initialized": git_inited,
+        "initial_commit": commit_sha,
+    }
+
+
+def write_inbox_note(
+    repo_root: Path,
+    title: str,
+    content: str,
+    salience: float = 0.6,
+    tags: list[str] | None = None,
+    project: str = "",
+    source_agent: str = "unknown",
+    kind: str = "explicit_note",
+    session_id: str = "",
+    *,
+    valid_until: str = "",
+) -> tuple[MemoryDocument, Path]:
+    """无锁原子写入独立 UUID 碎片到 inbox/pending/。"""
+    now = datetime.now(CHINA_TZ)
+    ts_slug = now.strftime("%Y%m%d-%H%M%S")
+    agent_slug = slugify_filename(source_agent or "agent", max_len=16)
+    uid = uuid.uuid4().hex[:8]
+    category = "harvest-" if kind == "harvest_chunk" else ""
+    filename = f"{ts_slug}-{category}{agent_slug}-{uid}.md"
+    target = repo_root / "inbox" / "pending" / filename
+    rel_path = f"inbox/pending/{filename}"
+    ts = now.replace(microsecond=0).isoformat()
+
+    extra: dict[str, object] = {"kind": kind}
+    if session_id:
+        extra["session_id"] = session_id
+
+    doc = MemoryDocument(
+        id=f"inb_{now.strftime('%Y%m%d')}_{uid}",
+        rel_path=rel_path,
+        bucket="inbox",
+        title=title.strip() or "未命名碎片",
+        body=normalize_lf(content).strip(),
+        tier="warm",
+        status="active",
+        pinned=False,
+        salience=max(0.1, min(1.0, float(salience))),
+        project=project.strip(),
+        source_agent=source_agent.strip() or "unknown",
+        tags=list(tags or []),
+        created_at=ts,
+        updated_at=ts,
+        extra_meta=extra,
+        valid_until=valid_until,
+    )
+    atomic_write_text(target, serialize_document(doc))
+    return doc, target
+
+
+def write_episodic_note(
+    repo_root: Path,
+    title: str,
+    content: str,
+    salience: float = 0.7,
+    tags: list[str] | None = None,
+    project: str = "",
+    source_agent: str = "unknown",
+    supersedes: list[str] | None = None,
+    *,
+    valid_until: str = "",
+) -> tuple[MemoryDocument, Path]:
+    """写入一条结构化情景记忆到 episodic/。"""
+    doc, path, _ = write_episodic_note_with_bytes(
+        repo_root, title, content, salience, tags, project, source_agent, supersedes, valid_until=valid_until,
+    )
+    return doc, path
+
+
+def write_episodic_note_with_bytes(
+    repo_root: Path,
+    title: str,
+    content: str,
+    salience: float = 0.7,
+    tags: list[str] | None = None,
+    project: str = "",
+    source_agent: str = "unknown",
+    supersedes: list[str] | None = None,
+    *,
+    timestamp: str | None = None,
+    updated_at: str | None = None,
+    extra_meta: dict[str, Any] | None = None,
+    valid_until: str = "",
+) -> tuple[MemoryDocument, Path, bytes]:
+    """写入情景记忆，并返回实际交给原子写的字节。"""
+    now = datetime.now(CHINA_TZ)
+    ts = timestamp or now.replace(microsecond=0).isoformat()
+    day_prefix = ts[:10]
+    slug = slugify_filename(title, max_len=40)
+    uid = uuid.uuid4().hex[:6]
+    filename = f"{day_prefix}-{slug}-{uid}.md"
+    target = repo_root / "episodic" / filename
+    rel_path = f"episodic/{filename}"
+
+    doc = MemoryDocument(
+        id=f"mem_{day_prefix.replace('-', '')}_{uid}",
+        rel_path=rel_path,
+        bucket="episodic",
+        title=title.strip() or "未命名记忆",
+        body=normalize_lf(content).strip(),
+        tier="warm",
+        status="active",
+        pinned=False,
+        salience=max(0.1, min(1.0, float(salience))),
+        project=project.strip(),
+        source_agent=source_agent.strip() or "unknown",
+        tags=list(tags or []),
+        supersedes=list(supersedes or []),
+        created_at=ts,
+        updated_at=updated_at or ts,
+        extra_meta=dict(extra_meta or {}),
+        valid_until=valid_until,
+    )
+    return doc, target, atomic_write_text(target, serialize_document(doc))
+
+
+def upsert_daily_digest_with_bytes(
+    repo_root: Path, day_str: str, project: str, summary: str, source_agent: str = "dream",
+) -> tuple[MemoryDocument, Path, bytes]:
+    """按发生日及项目合并日志，调用方负责串行化同日写入。"""
+    from personal_memory.harvest.redactor import redact_text
+
+    day = date.fromisoformat(day_str)
+    if day.isoformat() != day_str:
+        raise ValueError("日志日期必须使用 YYYY-MM-DD。")
+    label = " ".join(redact_text(project)[0].split()) or "通用工作"
+    content = normalize_lf(redact_text(summary)[0]).strip()
+    if not content:
+        raise ValueError("日志摘要不得为空。")
+    # 摘要自己的标题降一级，避免在下次合并时被解析成项目小节。
+    content = re.sub(r"(?m)^ {0,3}#{1,2}[ \t]+", "### ", content)
+    agent = " ".join(redact_text(source_agent)[0].split()) or "dream"
+    rel_path = f"daily/{day_str}.md"
+    path = repo_root.resolve() / rel_path
+    _check_managed_path(path)
+
+    if path.is_file():
+        doc, _ = parse_markdown_file(path, rel_path, "daily")
+        if doc.extra_meta.get("frontmatter_error"):
+            raise OSError("现有每日日志的元数据需要先修复。")
+    else:
+        midnight = datetime.combine(day, time.min, tzinfo=CHINA_TZ).isoformat()
+        # 归档后若收到同日补录，新文件与冷层历史须有独立 ID。
+        doc = MemoryDocument(
+            id=f"daily_{day:%Y%m%d}_{uuid.uuid4().hex[:8]}", rel_path=rel_path,
+            bucket="daily", title=f"{day_str} 每日日志", body="", salience=0.55,
+            tags=["daily"], source_agent=agent, created_at=midnight, updated_at=midnight,
+            extra_meta={"kind": "daily_digest"},
+        )
+
+    preamble, *sections = re.split(r"(?m)^## ([^\n]+)(?:\n|$)", doc.body)
+    for index in range(0, len(sections), 2):
+        if sections[index] == label:
+            previous = sections[index + 1].strip()
+            if f"\n\n{content}\n\n" not in f"\n\n{previous}\n\n":
+                sections[index + 1] = "\n\n".join(filter(None, (previous, content)))
+            break
+    else:
+        sections.extend((label, content))
+    doc.body = "\n\n".join(filter(None, (
+        preamble.strip(),
+        *(f"## {heading}\n\n{section.strip()}" for heading, section in zip(sections[::2], sections[1::2])),
+    )))
+    return doc, path, atomic_write_text(path, serialize_document(doc))
+
+
+def upsert_project_note(
+    repo_root: Path,
+    project: str,
+    title: str,
+    content: str,
+    salience: float = 0.8,
+    tags: list[str] | None = None,
+    source_agent: str = "unknown",
+    *,
+    valid_until: str | None = None,
+) -> tuple[MemoryDocument, Path]:
+    """新增或增量追加项目跨端背景卡（projects/<project-slug>.md）。"""
+    doc, path, _ = upsert_project_note_with_bytes(
+        repo_root, project, title, content, salience, tags, source_agent, valid_until=valid_until,
+    )
+    return doc, path
+
+
+_PROJECT_STATUS_PREFIX = "> 当前现况："
+
+
+def _project_status(content: str, title: str) -> str:
+    """取首个可读摘要句，压缩为不超过 80 字的单行现况。"""
+    summary = make_summary(content, max_chars=80) or " ".join(title.split()) or "暂无更新。"
+    first = re.split(r"(?<=[。！？!?])\s*", summary, maxsplit=1)[0]
+    return _PROJECT_STATUS_PREFIX + first[:80]
+
+
+def _project_body_without_status(body: str) -> str:
+    first, _, tail = body.partition("\n")
+    return tail.lstrip("\n") if first.startswith(_PROJECT_STATUS_PREFIX) else body
+
+
+def project_note_rel_path(repo_root: Path, project: str, title: str = "") -> str:
+    """沿周梦留下的主卡指针写入，避免下一次夜梦重新激活分身。"""
+    root = repo_root.resolve()
+    slug = slugify_filename(project or title, max_len=48).lower()
+    rel = f"projects/{slug}.md"
+    expected_id = None
+    visited: set[str] = set()
+    while rel not in visited:
+        visited.add(rel)
+        path = root / rel
+        _check_managed_path(path)
+        if not path.is_file() and expected_id is None:
+            return rel
+        doc, _ = parse_markdown_file(path, rel, "projects")
+        if expected_id is not None and (doc.id != expected_id or doc.extra_meta.get("frontmatter_error")):
+            raise ValueError("项目分身的主卡指针与原件不符。")
+        target = doc.extra_meta.get("superseded_by_path")
+        if doc.status != "superseded" or target is None:
+            return rel
+        expected_id = doc.extra_meta.get("superseded_by")
+        if (not isinstance(expected_id, str) or not expected_id or not isinstance(target, str)
+                or not target.startswith("projects/") or not target.endswith(".md")
+                or any(part in ("", ".", "..") for part in target.split("/")) or re.search(r"[\\\\:]", target)):
+            raise ValueError("项目分身的主卡指针无效。")
+        rel = target
+    raise ValueError("项目分身的主卡指针存在循环。")
+
+
+def upsert_project_note_with_bytes(
+    repo_root: Path,
+    project: str,
+    title: str,
+    content: str,
+    salience: float = 0.8,
+    tags: list[str] | None = None,
+    source_agent: str = "unknown",
+    *,
+    timestamp: str | None = None,
+    historical_at: str | None = None,
+    valid_until: str | None = None,
+) -> tuple[MemoryDocument, Path, bytes]:
+    """更新项目背景卡；已有卡片的回溯更新只追加历史，不修改元数据。"""
+    rel_path = project_note_rel_path(repo_root, project, title)
+    target = repo_root / rel_path
+    proj_slug = target.stem
+    ts = timestamp or now_iso()
+    content = normalize_lf(content).strip()
+    status = _project_status(content, title)
+
+    if target.is_file():
+        existing, _ = parse_markdown_file(target, rel_path, "projects")
+        historical = historical_at is not None
+        heading = "历史补录" if historical else "更新"
+        occurred_at = historical_at or ts
+        addition = f"## {heading}（{occurred_at[:16].replace('T', ' ')} · {source_agent or 'unknown'}）— {title.strip()}\n\n{content}"
+        if historical:
+            existing.body = f"{existing.body.rstrip()}\n\n{addition}".strip()
+            return existing, target, atomic_write_text(target, serialize_document(existing))
+        history = _project_body_without_status(existing.body).strip()
+        existing.body = "\n\n".join(part for part in (status, history, addition) if part)
+        existing.updated_at = ts
+        existing.salience = max(existing.salience, max(0.1, min(1.0, float(salience))))
+        existing.tags = sorted(set(existing.tags) | set(tags or []))
+        existing.status = "active"
+        if valid_until is not None:
+            existing.valid_until = valid_until
+        if existing.tier == "cold":
+            existing.tier = "warm"
+        return existing, target, atomic_write_text(target, serialize_document(existing))
+
+    doc = MemoryDocument(
+        id=f"proj_{proj_slug}",
+        rel_path=rel_path,
+        bucket="projects",
+        title=title.strip() or proj_slug,
+        body="\n\n".join(part for part in (status, content) if part),
+        tier="warm",
+        status="active",
+        pinned=False,
+        salience=max(0.1, min(1.0, float(salience))),
+        project=proj_slug,
+        source_agent=source_agent.strip() or "unknown",
+        tags=sorted(set(tags or []) | {"project"}),
+        valid_until=valid_until or "",
+        created_at=historical_at or ts,
+        updated_at=historical_at or ts,
+    )
+    return doc, target, atomic_write_text(target, serialize_document(doc))
+
+
+def append_core_proposal(
+    repo_root: Path,
+    title: str,
+    content: str,
+    source_agent: str = "unknown",
+    tags: list[str] | None = None,
+    target_file: str = "preferences.md",
+    reason: str = "",
+    *,
+    valid_until: str = "",
+) -> Path:
+    """将核心层变更转为待人工审批提案。"""
+    path, _ = append_core_proposal_with_bytes(
+        repo_root, title, content, source_agent, tags, target_file, reason, valid_until=valid_until,
+    )
+    return path
+
+
+def append_core_proposal_with_bytes(
+    repo_root: Path,
+    title: str,
+    content: str,
+    source_agent: str = "unknown",
+    tags: list[str] | None = None,
+    target_file: str = "preferences.md",
+    reason: str = "",
+    *,
+    now: datetime | None = None,
+    valid_until: str = "",
+) -> tuple[Path, bytes]:
+    """追加待审批提案，并返回实际交给原子写的字节。"""
+    deadline = f"- **建议有效期**：{validate_valid_until(valid_until)}\n" if valid_until else ""
+    if target_file not in SEED_CORE_FILES:
+        raise ValueError("目标文件不在核心文件白名单中。")
+    now = now or datetime.now(CHINA_TZ)
+    day_str = now.strftime("%Y-%m-%d")
+    proposal_path = repo_root / "proposals" / f"{day_str}-core-proposal.md"
+    ts = now.replace(microsecond=0).isoformat()
+    _check_managed_path(repo_root.resolve() / "proposals" / proposal_path.name)
+    tags_str = " ".join(", ".join(tags or []).split()) or "无"
+    source = " ".join(source_agent.split()) or "unknown"
+    try:
+        old_text = normalize_lf(proposal_path.read_text(encoding="utf-8-sig")).rstrip()
+    except FileNotFoundError:
+        old_text = ""
+    while True:
+        proposal_id = f"prop_{now:%Y%m%d}_{uuid.uuid4().hex[:6]}"
+        if f"`{proposal_id}`" not in old_text:
+            break
+    # 建议内容中的同名标题不能被识别为另一份审批记录。
+    suggestion = re.sub(r"(?m)^## 提案：", r"\\## 提案：", normalize_lf(content).strip())
+    section = (
+        f"## 提案：{' '.join(title.split()) or '未命名核心记忆变更'}\n\n"
+        f"- **提出时间**：{ts}\n"
+        f"- **来源客户端**：{source}\n"
+        f"- **标签**：{tags_str}\n"
+        f"- **审批状态**：`pending`\n"
+        f"- **提案 ID**：`{proposal_id}`\n"
+        f"- **目标文件**：`{target_file}`\n"
+        f"- **原因**：{' '.join(reason.split())}\n{deadline}\n"
+        f"### 建议内容\n\n{suggestion}\n"
+    )
+
+    if old_text:
+        new_text = f"{old_text}\n\n---\n\n{section}"
+    else:
+        header = (
+            f"# 核心记忆变更提案（{day_str}）\n\n"
+            "> 本文件由防污染闸门自动生成。确认无误后请手工合并到 `core/profile.md`、"
+            "`core/preferences.md`、`core/decision_style.md` 或 `core/rules.md`。\n\n"
+            "---\n\n"
+        )
+        new_text = header + section
+
+    return proposal_path, atomic_write_text(proposal_path, new_text)
+
+
+_PROPOSAL_HEADING = re.compile(r"^## 提案：([^\n]+)\n", re.MULTILINE)
+_PROPOSAL_CONTENT = re.compile(r"^### 建议内容[ \t]*\n", re.MULTILINE)
+_PROPOSAL_STATE = re.compile(r"^- \*\*审批状态\*\*：`(pending|approved|rejected)`", re.MULTILINE)
+_LEGACY_TARGET = re.compile(r"^\*\*目标文件\*\*[：:]\s*`([^`\n]+)`\s*\n")
+_LEGACY_REASON = re.compile(r"^\*\*提出理由\*\*[：:]\s*(.+?)(?:\n\n|\Z)", re.DOTALL)
+
+
+def _check_managed_path(path: Path) -> None:
+    """拒绝通过文件或目录链接访问受管理的路径。"""
+    if path.resolve() != path:
+        raise ValueError("数据仓路径不可指向链接。")
+
+
+def _proposal_entries(repo_root: Path) -> Iterator[tuple[dict[str, Any], str, tuple[int, int]]]:
+    """解析结构化提案和旧提案，保留审批状态在原文中的位置。"""
+    root = repo_root.resolve()
+    directory = root / "proposals"
+    _check_managed_path(directory)
+    for path in sorted(directory.glob("*.md")):
+        if path.is_symlink():
+            continue
+        try:
+            text = normalize_lf(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        headings = list(_PROPOSAL_HEADING.finditer(text))
+        for ordinal, heading in enumerate(headings):
+            end = headings[ordinal + 1].start() if ordinal + 1 < len(headings) else len(text)
+            section = text[heading.end():end]
+            body_marker = _PROPOSAL_CONTENT.search(section)
+            if not body_marker:
+                continue
+            metadata = section[:body_marker.start()]
+            state = _PROPOSAL_STATE.search(metadata)
+            if not state:
+                continue
+            fields = dict(re.findall(r"^- \*\*([^\n*]+)\*\*：[ \t]*(.*)$", metadata, re.MULTILINE))
+            suggestion = section[body_marker.end():].strip()
+            if end < len(text) and suggestion.endswith("\n\n---"):
+                suggestion = suggestion[:-5].rstrip()
+            proposal_id = fields.get("提案 ID", "").strip().strip("`")
+            target_file = fields.get("目标文件", "").strip().strip("`")
+            reason = fields.get("原因", "").strip()
+            if not proposal_id:
+                key = f"{rel_path}:{ordinal}".encode("utf-8")
+                proposal_id = f"prop_legacy_{hashlib.sha256(key).hexdigest()[:16]}"
+                legacy_target = _LEGACY_TARGET.match(suggestion)
+                if legacy_target and not target_file:
+                    target_file = legacy_target[1].removeprefix("core/")
+                    suggestion = suggestion[legacy_target.end():].lstrip()
+                    legacy_reason = _LEGACY_REASON.match(suggestion)
+                    if legacy_reason:
+                        reason = legacy_reason[1].strip()
+                        suggestion = suggestion[legacy_reason.end():].lstrip()
+            suggestion = re.sub(r"(?m)^\\## 提案：", "## 提案：", suggestion)
+            entry = {
+                "proposal_id": proposal_id, "rel_path": rel_path, "target_file": target_file or "preferences.md",
+                "title": heading[1].strip(), "reason": reason, "suggested_markdown": suggestion,
+                "created_at": fields.get("提出时间", "").strip(), "status": state[1],
+            }
+            if deadline := fields.get("建议有效期"):
+                entry["valid_until"] = deadline
+            yield entry, text, (heading.end() + state.start(1), heading.end() + state.end(1))
+
+
+def list_pending_proposals(repo_root: Path) -> list[dict[str, Any]]:
+    """列出已脱敏的待审提案，保留提案 ID 和路径供审批定位。"""
+    from personal_memory.harvest.redactor import redact_text
+
+    pending = []
+    for entry, _, _ in _proposal_entries(repo_root):
+        if entry["status"] == "pending":
+            for field in ("title", "reason", "suggested_markdown"):
+                entry[field] = redact_text(entry[field])[0]
+            pending.append(entry)
+    return pending
+
+
+def resolve_core_proposal(
+    repo_root: Path, proposal_id: str, action: str, edited_content: str = "",
+    *, written_paths: list[str] | None = None, written_blobs: dict[str, bytes | None] | None = None,
+) -> dict[str, Any]:
+    """执行人工审批，按需记录实际写入的路径；调用方负责串行化。"""
+    if action not in ("approve", "reject"):
+        raise ValueError("审批动作仅接受 approve 或 reject。")
+    matches = [(entry, text, span) for entry, text, span in _proposal_entries(repo_root)
+               if entry["proposal_id"] == proposal_id]
+    if not matches:
+        raise FileNotFoundError("未找到指定提案。")
+    if len(matches) != 1:
+        raise ValueError("提案 ID 重复，无法安全审批。")
+    entry, text, (start, end) = matches[0]
+    if entry["status"] != "pending":
+        raise ValueError("该提案已处理。")
+
+    root = repo_root.resolve()
+    proposal_path = root / entry["rel_path"]
+    _check_managed_path(proposal_path)
+    target_path = None
+    if action == "approve":
+        from personal_memory.harvest.redactor import redact_text
+
+        target_file = entry["target_file"]
+        if target_file not in SEED_CORE_FILES:
+            raise ValueError("目标文件不在核心文件白名单中。")
+        selected = normalize_lf(edited_content or entry["suggested_markdown"])
+        content = redact_text(selected)[0].strip()
+        if not content:
+            raise ValueError("审批内容不得为空。")
+        target_path = f"core/{target_file}"
+        target = root / target_path
+        _check_managed_path(target)
+        if target.exists():
+            doc, _ = parse_markdown_file(target, target_path, "core")
+            if doc.extra_meta.get("frontmatter_error"):
+                raise ValueError("请先修复核心文件的 Frontmatter。")
+        else:
+            doc = MemoryDocument(
+                f"core_{target.stem}", target_path, "core", SEED_CORE_FILES[target_file][0], "",
+                tier="hot", pinned=True, salience=1.0,
+            )
+        lines = content.splitlines()
+        # 已是列表的建议可直接附加；否则将其整理成单个条目。
+        item = content if re.match(r"^[-*+]\s", lines[0]) else "- " + "\n".join(
+            [lines[0], *(f"  {line}" if line else "" for line in lines[1:])]
+        )
+        if f"\n\n{item}\n\n" not in f"\n\n{doc.body.rstrip()}\n\n":
+            doc.body = "\n\n".join(part for part in (doc.body.rstrip(), item) if part)
+            doc.updated_at = now_iso()
+            written = atomic_write_text(target, serialize_document(doc))
+            if written_paths is not None:
+                written_paths.append(target_path)
+            if written_blobs is not None:
+                written_blobs[target_path] = written
+
+    status = "approved" if action == "approve" else "rejected"
+    written = atomic_write_text(proposal_path, text[:start] + status + text[end:])
+    if written_paths is not None:
+        written_paths.append(entry["rel_path"])
+    if written_blobs is not None:
+        written_blobs[entry["rel_path"]] = written
+    return {
+        "status": status, "proposal_id": proposal_id, "proposal_path": entry["rel_path"],
+        "target_path": target_path, "message": "提案已批准并合入。" if action == "approve" else "提案已拒绝。",
+    }
+
+
+def reactivate_archived_doc(
+    repo_root: Path, doc: MemoryDocument, *, written_blobs: dict[str, bytes | None] | None = None,
+) -> tuple[MemoryDocument, Path, str]:
+    """冷层唤醒：每日日志回到 daily，其余记忆回到 episodic。"""
+    root = repo_root.resolve()
+    old_abs = root / doc.rel_path
+    old_rel = doc.rel_path
+    bucket = "daily" if doc.extra_meta.get("kind") == "daily_digest" else "episodic"
+    filename = old_abs.name
+    if bucket == "daily":
+        filename = f"{date.fromisoformat(doc.created_at[:10]).isoformat()}.md"
+    dest_dir = root / bucket
+    _check_managed_path(dest_dir)
+    new_abs = dest_dir / filename
+    while new_abs.exists() or new_abs.is_symlink():
+        new_abs = dest_dir / f"{Path(filename).stem}-re{uuid.uuid4().hex[:8]}.md"
+
+    doc.rel_path = new_abs.relative_to(root).as_posix()
+    doc.bucket = bucket
+    doc.tier = "warm"
+    doc.status = "active"
+    doc.updated_at = now_iso()
+
+    written = atomic_write_text(new_abs, serialize_document(doc))
+    try:
+        old_abs.unlink()
+    except OSError:
+        new_abs.unlink(missing_ok=True)
+        raise
+    if written_blobs is not None:
+        written_blobs.update({old_rel: None, doc.rel_path: written})
+    return doc, new_abs, old_rel

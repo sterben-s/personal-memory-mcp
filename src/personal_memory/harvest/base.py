@@ -1,0 +1,613 @@
+"""采集来源契约、增量游标、文本分块及入箱调度。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import ntpath
+import os
+import re
+import sqlite3
+import sys
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from fnmatch import fnmatchcase
+from itertools import groupby, islice
+from pathlib import Path, PureWindowsPath
+from typing import Any, BinaryIO, Literal, Protocol
+from uuid import uuid4
+
+from personal_memory.config import AppConfig
+from personal_memory.harvest.redactor import redact_text
+from personal_memory.index import open_db, transaction, upsert_document
+from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso
+from personal_memory.storage.markdown_io import (
+    atomic_write_text, normalize_lf, parse_markdown_file, serialize_document, slugify_filename,
+)
+
+_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
+_PROTECTED_FILE_PATTERNS = (
+    ".env", ".env.*", "*.env", "secrets.json", "credentials.json", "*accounts.json",
+    "*credentials.json", "*secrets.json", "*.pem", "*.key", "id_rsa", "id_ed25519",
+)
+_REDACTION_MARKER = re.compile(r"\[REDACTED:[A-Z_]+\]")
+
+
+@dataclass(frozen=True, slots=True)
+class HarvestTurn:
+    """来源解析器提取的一条用户或助手纯文本消息。"""
+
+    role: Literal["user", "assistant"]
+    text: str
+    event_id: str = ""
+    timestamp: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HarvestChunk:
+    """携带来源会话和项目归属的待入箱片段。"""
+
+    source_agent: str
+    session_id: str
+    project: str
+    text: str
+    event_time: str = ""
+    kind: Literal["harvest_chunk", "backfill_chunk"] = "harvest_chunk"
+
+
+@dataclass(frozen=True, slots=True)
+class HarvestCursor:
+    """已处理字节位置和物理行号，零值表示从头读取。"""
+
+    last_byte_offset: int = 0
+    last_line_no: int = 0
+    last_mtime_ns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class HarvestBatch:
+    """单个日志文件本次读到的轮次和下一个安全游标。"""
+
+    session_id: str
+    project_hint: str | Path
+    turns: Sequence[HarvestTurn]
+    cursor: HarvestCursor
+
+
+class HarvestSource(Protocol):
+    """日志适配器仅负责发现文件、增量解析和提取会话元数据。"""
+
+    source_agent: str
+
+    def iter_paths(self, cfg: AppConfig) -> Iterable[Path]:
+        """列出候选日志路径，发现阶段不读取文件正文。"""
+        ...
+
+    def read_increment(self, path: Path, cursor: HarvestCursor) -> HarvestBatch:
+        """从字节游标读取完整记录，未完整写入的尾行留到下次。"""
+        ...
+
+
+def _jsonl_records(stream: BinaryIO, end: int) -> Iterator[dict[str, Any] | None]:
+    """流式读取快照内的完整行，坏行仍占一个物理行号。"""
+    while stream.tell() < end:
+        line = stream.readline(end - stream.tell())
+        if not line.endswith(b"\n"):
+            return
+        try:
+            parsed = json.loads(line)
+        except (ValueError, RecursionError):
+            parsed = None
+        yield parsed if isinstance(parsed, dict) else None
+
+
+def header_records(path: Path, cursor: HarvestCursor, *, limit: int | None = 64) -> Iterator[dict[str, Any]]:
+    """回读已消费的记录恢复元数据，默认只查看头部。"""
+    if cursor.last_byte_offset:
+        with path.open("rb") as stream:
+            for record in islice(_jsonl_records(stream, cursor.last_byte_offset), limit):
+                if record is not None:
+                    yield record
+
+
+def read_jsonl(
+    path: Path, cursor: HarvestCursor, consume: Callable[[dict[str, Any]], None],
+) -> HarvestCursor:
+    """从游标读取新增完整行，并返回最后一条完整行的下一字节。"""
+    offset, line_no = cursor.last_byte_offset, cursor.last_line_no
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        if offset > stat.st_size:
+            offset, line_no = 0, 0
+        stream.seek(offset)
+        for record in _jsonl_records(stream, stat.st_size):
+            offset = stream.tell()
+            line_no += 1
+            if record is not None:
+                consume(record)
+    return HarvestCursor(offset, line_no, stat.st_mtime_ns)
+
+
+def _cursor_path(path: str | Path) -> str:
+    """统一为小写绝对正斜杠路径，合并同一日志的路径别名。"""
+    return Path(path).resolve().as_posix().lower()
+
+
+def _stored_prefix(conn: sqlite3.Connection, source_agent: str, path_key: str) -> bytes | None:
+    """兼容升级前的索引和只读预览，不在读取时改表。"""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'harvest_cursor_prefixes'"
+    ).fetchone() is None:
+        return None
+    row = conn.execute(
+        "SELECT digest FROM harvest_cursor_prefixes WHERE source_agent = ? AND source_file = ?",
+        (source_agent, path_key),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def _prefix_digest(path: str | Path, offset: int) -> bytes:
+    """只比较已消费的字节，短文件正常追加时不会误判轮转。"""
+    with Path(path).open("rb") as stream:
+        return hashlib.sha256(stream.read(min(512, offset))).digest()
+
+
+def read_cursor(
+    conn: sqlite3.Connection, source_agent: str, path: str | Path, *, file_size: int | None = None,
+) -> HarvestCursor:
+    """文件变短或已消费的首部被替换时，返回零值游标。"""
+    path_key = _cursor_path(path)
+    row = conn.execute(
+        """SELECT last_byte_offset, last_line_no, last_mtime_ns FROM harvest_cursors
+           WHERE source_agent = ? AND source_file = ?""",
+        (source_agent, path_key),
+    ).fetchone()
+    if row is None:
+        return HarvestCursor()
+    size = Path(path).stat().st_size if file_size is None else file_size
+    if row[0] > size:
+        return HarvestCursor()
+    digest = _stored_prefix(conn, source_agent, path_key)
+    if digest is not None and digest != _prefix_digest(path, row[0]):
+        return HarvestCursor()
+    return HarvestCursor(*row)
+
+
+def update_cursor(conn: sqlite3.Connection, source_agent: str, path: str | Path, cursor: HarvestCursor) -> None:
+    """原子更新游标、首部指纹和本地更新时间。"""
+    if min(cursor.last_byte_offset, cursor.last_line_no, cursor.last_mtime_ns) < 0:
+        raise ValueError("收割游标不能为负数。")
+    path_key = _cursor_path(path)
+    digest = _prefix_digest(path, cursor.last_byte_offset)
+    with transaction(conn):
+        conn.execute("""CREATE TABLE IF NOT EXISTS harvest_cursor_prefixes (
+            source_agent TEXT NOT NULL, source_file TEXT NOT NULL, digest BLOB NOT NULL,
+            PRIMARY KEY (source_agent, source_file),
+            FOREIGN KEY (source_agent, source_file) REFERENCES harvest_cursors(source_agent, source_file) ON DELETE CASCADE
+        ) WITHOUT ROWID""")
+        conn.execute(
+            """INSERT INTO harvest_cursors
+                   (source_agent, source_file, last_byte_offset, last_line_no, last_mtime_ns, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(source_agent, source_file) DO UPDATE SET
+                   last_byte_offset = excluded.last_byte_offset, last_line_no = excluded.last_line_no,
+                   last_mtime_ns = excluded.last_mtime_ns, updated_at = excluded.updated_at""",
+            (source_agent, path_key, cursor.last_byte_offset, cursor.last_line_no, cursor.last_mtime_ns, now_iso()),
+        )
+        conn.execute(
+            """INSERT INTO harvest_cursor_prefixes VALUES (?, ?, ?)
+               ON CONFLICT(source_agent, source_file) DO UPDATE SET digest = excluded.digest""",
+            (source_agent, path_key, digest),
+        )
+
+
+def should_exclude_path(path: str | Path, exclude_path_patterns: Iterable[str]) -> bool:
+    """按大小写无关的 glob 排除原始文件及链接指向的常见凭据文件。"""
+    original = Path(path)
+    resolved = _cursor_path(original)
+    names = (PureWindowsPath(original).name.casefold(), resolved.rsplit("/", 1)[-1])
+    if any(fnmatchcase(name, pattern) for name in names for pattern in _PROTECTED_FILE_PATTERNS):
+        return True
+    for pattern in exclude_path_patterns:
+        normalized = pattern.strip().replace("\\", "/").lower()
+        if normalized and (fnmatchcase(resolved, normalized) or fnmatchcase(resolved, f"*/{normalized}")):
+            return True
+    return False
+
+
+def infer_project_slug(cwd_or_hint: str | Path, workspace_root: str | Path) -> str:
+    """工作区内取第一级子目录，根目录及其单段同名提示归为跨项目。"""
+    raw = str(cwd_or_hint).strip()
+    if not raw:
+        return ""
+    workspace = PureWindowsPath(ntpath.normpath(str(workspace_root)))
+    short_hint = PureWindowsPath(raw)
+    if not short_hint.anchor and len(short_hint.parts) == 1 and short_hint.name.casefold() == workspace.name.casefold():
+        return ""
+    hint = PureWindowsPath(ntpath.normpath(raw))
+    candidate = hint if hint.anchor else workspace / hint
+    candidate = PureWindowsPath(ntpath.normpath(str(candidate)))
+    if candidate.is_relative_to(workspace):
+        parts = candidate.relative_to(workspace).parts
+        name = parts[0] if parts else ""
+    else:
+        name = candidate.name
+    return slugify_filename(name).lower() if name else ""
+
+
+def fold_long_code_blocks(text: str, max_lines: int = 40) -> str:
+    """折叠超过阈值的反引号或波浪线围栏，计数只包含代码行。"""
+    if max_lines < 0:
+        raise ValueError("代码块行数上限不能为负数。")
+    lines = normalize_lf(text).split("\n")
+    output = []
+    start = None
+    fence = ""
+    for index, line in enumerate(lines):
+        match = _FENCE.fullmatch(line)
+        if start is None:
+            if match and (match[1][0] == "~" or "`" not in match[2]):
+                start, fence = index, match[1]
+            else:
+                output.append(line)
+        elif match and match[1].startswith(fence) and not match[2].strip():
+            output.extend(["[代码块省略]"] if index - start - 1 > max_lines else lines[start:index + 1])
+            start = None
+    if start is not None:
+        body_lines = len(lines) - start - 1 - int(lines[-1] == "")
+        if body_lines > max_lines:
+            output.append("[代码块省略]")
+            if lines[-1] == "":
+                output.append("")
+        else:
+            output.extend(lines[start:])
+    return "\n".join(output)
+
+
+def _usable_turns(turns: Iterable[HarvestTurn]) -> list[HarvestTurn]:
+    """只保留非空有效消息，先折叠长代码块再计算字符阈值。"""
+    return [
+        replace(turn, text=fold_long_code_blocks(turn.text).strip())
+        for turn in turns if turn.role in ("user", "assistant") and turn.text.strip()
+    ]
+
+
+def _render_turns(turns: Iterable[HarvestTurn]) -> str:
+    """保留轮次角色和原有段落。"""
+    return "\n\n".join(f"{'用户' if turn.role == 'user' else '助手'}：{turn.text}" for turn in turns)
+
+
+def _split_spans(text: str, max_chars: int) -> Iterator[tuple[int, int]]:
+    """优先在临近上限的换行处分块，保留各块的字符范围。"""
+    if max_chars <= 0:
+        raise ValueError("收割分块字符上限必须大于零。")
+    start = 0
+    while start < len(text):
+        end = min(start + max_chars, len(text))
+        if end < len(text):
+            boundary = text.rfind("\n", start + max_chars // 2, end)
+            if boundary >= start:
+                end = boundary + 1
+            # 换行或硬边界都应保留完整的脱敏占位符。
+            for marker in _REDACTION_MARKER.finditer(text, max(start, end - 32), end + 32):
+                if start < marker.start() < end < marker.end():
+                    end = marker.start()
+                    break
+        if text[start:end].strip():
+            yield start, end
+        start = end
+
+
+def chunk_turns(turns: Iterable[HarvestTurn], max_chars: int = 4000) -> list[str]:
+    """转换为每块至多 max_chars 字符的会话文本。"""
+    text = _render_turns(_usable_turns(turns))
+    return [text[start:end].strip() for start, end in _split_spans(text, max_chars)]
+
+
+def _event_datetime(value: str) -> datetime | None:
+    """校验来源 ISO 时间；未标注时区的时间按本地时间解释。"""
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _timed_chunks(
+    turns: Iterable[HarvestTurn], *, fallback: datetime, cutoff: datetime,
+    agent: str, session: str, project: str, counts: Counter[str],
+) -> Iterator[HarvestChunk]:
+    """分开新旧轮次，每块保留所含轮次中最晚的有效原始时间。"""
+    timed = [(turn, _event_datetime(turn.timestamp)) for turn in turns]
+    for historical, group in groupby(timed, key=lambda item: (item[1] or fallback) < cutoff):
+        parts: list[str] = []
+        starts: list[int] = []
+        ends: list[int] = []
+        times: list[tuple[datetime, str] | None] = []
+        position = 0
+        for turn, instant in group:
+            # 在切分前脱敏每条完整消息，长凭据不会被拆开而绕过检测。
+            text, hits = redact_text(turn.text)
+            counts.update(hits)
+            part = _render_turns([replace(turn, text=text)])
+            starts.append(position)
+            position += len(part)
+            ends.append(position)
+            times.append((instant, turn.timestamp) if instant is not None else None)
+            parts.append(part)
+            position += 2
+        joined = "\n\n".join(parts)
+        for start, end in _split_spans(joined, 4000):
+            overlapping = times[bisect_right(ends, start):bisect_left(starts, end)]
+            latest = max((value for value in overlapping if value is not None), default=None)
+            yield HarvestChunk(agent, session, project, joined[start:end].strip(),
+                               latest[1] if latest else fallback.isoformat(),
+                               "backfill_chunk" if historical else "harvest_chunk")
+
+
+@contextmanager
+def _undo_created() -> Iterator[list[Path]]:
+    """入箱或事务失败时清理本批次新建文件，保留原有记忆。"""
+    created: list[Path] = []
+    try:
+        yield created
+    except BaseException as error:
+        for path in created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                error.add_note(f"无法清理本批次新建的入箱文件：{path.name}")
+        raise
+
+
+def _persist_chunks(
+    cfg: AppConfig, conn: sqlite3.Connection, chunks: Sequence[HarvestChunk], created: list[Path],
+) -> None:
+    """原子写入收割队列，仅即时队列进入白天索引。"""
+    now = datetime.now(CHINA_TZ)
+    for chunk in chunks:
+        historical = chunk.kind == "backfill_chunk"
+        directory = "backfill" if historical else "pending"
+        uid = uuid4().hex[:8]
+        agent = slugify_filename(chunk.source_agent or "agent", max_len=16)
+        rel_path = f"inbox/{directory}/{now:%Y%m%d-%H%M%S}-harvest-{agent}-{uid}.md"
+        path = cfg.memory_repo / rel_path
+        meta = {"kind": chunk.kind, "event_time": chunk.event_time}
+        if chunk.session_id:
+            meta["session_id"] = chunk.session_id
+        doc = MemoryDocument(
+            id=f"inb_{now:%Y%m%d}_{uid}", rel_path=rel_path, bucket="inbox", title="会话收割片段",
+            body=chunk.text, project=chunk.project, source_agent=chunk.source_agent, extra_meta=meta,
+        )
+        atomic_write_text(path, serialize_document(doc))
+        created.append(path)
+        if not historical:
+            indexed, digest = parse_markdown_file(path, rel_path, doc.bucket)
+            upsert_document(conn, indexed, digest, path.stat().st_mtime_ns)
+
+
+def _warn_legacy_redaction(cfg: AppConfig) -> None:
+    """旧配置可读取，但不能关闭采集脱敏。"""
+    if not cfg.harvest.redact_secrets:
+        print("警告：忽略 harvest.redact_secrets=false，采集始终强制脱敏。", file=sys.stderr)
+
+
+def _prepare_chunks(chunks: Iterable[HarvestChunk]) -> tuple[list[HarvestChunk], Counter[str]]:
+    """在持久化前统一脱敏正文及会话元数据。"""
+    counts: Counter[str] = Counter()
+
+    def redact(value: str) -> str:
+        replaced, matches = redact_text(value)
+        counts.update(matches)
+        return replaced
+
+    prepared = [
+        replace(chunk, text=redact(chunk.text), project=redact(chunk.project),
+                session_id=redact(chunk.session_id), source_agent=redact(chunk.source_agent),
+                event_time=chunk.event_time if _event_datetime(chunk.event_time) is not None else "")
+        for chunk in chunks if chunk.text.strip()
+    ]
+    return prepared, counts
+
+
+def write_harvest_chunks(
+    cfg: AppConfig, chunks: Iterable[HarvestChunk], conn: sqlite3.Connection | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """脱敏、落盘并建索引，只返回数量和分类计数，预览不写入。"""
+    _warn_legacy_redaction(cfg)
+    prepared, counts = _prepare_chunks(chunks)
+    if prepared and not dry_run:
+        connection = open_db(cfg) if conn is None else nullcontext(conn)
+        with connection as db, _undo_created() as created, transaction(db):
+            _persist_chunks(cfg, db, prepared, created)
+    return {"chunks": len(prepared), "written": 0 if dry_run else len(prepared), "redactions": dict(counts)}
+
+
+@contextmanager
+def _preview_db(cfg: AppConfig) -> Iterator[sqlite3.Connection | None]:
+    """读取已检查点的只读游标快照，避免创建 WAL 或 SHM 文件。"""
+    if not cfg.db_path.is_file():
+        yield None
+        return
+    wal = cfg.db_path.with_name(f"{cfg.db_path.name}-wal")
+    if wal.exists() and wal.stat().st_size > 32:
+        raise sqlite3.OperationalError("索引有未检查点的 WAL，请在空闲时预览收割。")
+    uri = f"{cfg.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        yield conn
+
+
+def _unique_turns(
+    conn: sqlite3.Connection | None, source: str, path_key: str, batch: HarvestBatch,
+    *, dry_run: bool, start_offset: int, excluded: set[int],
+) -> Iterator[HarvestTurn]:
+    """忽略同一会话重复追加的相同事件，保留不同事件中用户主动重复的文本。"""
+    seen: set[bytes] = set()
+    preview_has_history = dry_run and conn is not None and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'harvest_seen_events' AND type = 'table'"
+    ).fetchone()
+    for ordinal, turn in enumerate(batch.turns):
+        if ordinal in excluded:
+            continue
+        # 无事件 ID 时使用原始读取位置，同一次延期回放仍有稳定的去重键。
+        event_key = turn.event_id or (start_offset, ordinal)
+        key = json.dumps((batch.session_id, event_key, turn.role, turn.text))
+        digest = hashlib.sha256(key.encode("ascii")).digest()
+        entry = source, path_key, digest
+        if not dry_run and conn is not None:
+            if not conn.execute("INSERT OR IGNORE INTO harvest_seen_events VALUES (?, ?, ?)", entry).rowcount:
+                continue
+        else:
+            if digest in seen:
+                continue
+            seen.add(digest)
+            if preview_has_history and conn.execute(
+                "SELECT 1 FROM harvest_seen_events WHERE source_agent = ? AND source_file = ? AND event_digest = ?", entry,
+            ).fetchone():
+                continue
+        yield turn
+
+
+def run_harvest(
+    cfg: AppConfig, *, dry_run: bool = False, sources: Iterable[HarvestSource] | None = None,
+    acquire_lock: bool = True, since_days: int | None = None, backfill_days: int = 14,
+) -> dict[str, Any]:
+    """共享做梦锁采集；时间窗口外的日志可留待回溯，历史碎片单独排队。"""
+    from personal_memory.dream import DreamLock, DreamLockError
+    from personal_memory.harvest import DEFAULT_SOURCES
+
+    if backfill_days < 0 or (since_days is not None and since_days < 0):
+        raise ValueError("收割天数不能为负数。")
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(days=backfill_days)
+    since = now - timedelta(days=since_days) if since_days is not None else None
+    report = dict(status="dry_run" if dry_run else "success", dry_run=dry_run, enabled=cfg.harvest.enabled,
+                  files_scanned=0, files_advanced=0, skipped=0, chunks=0, written=0, harvested_count=0,
+                  redactions={}, errors=[])
+    if dry_run:
+        report["preview_chunks"] = []
+    if not cfg.harvest.enabled:
+        return report
+    _warn_legacy_redaction(cfg)
+    with ExitStack() as stack:
+        if acquire_lock:
+            lock = DreamLock(cfg.memory_repo, purpose="harvest")
+            try:
+                if dry_run:
+                    if lock.is_locked():
+                        report["status"] = "locked"
+                        return report
+                else:
+                    # DreamLock 在同一做梦调用上下文借用外层锁，避免重复获取。
+                    stack.enter_context(lock)
+            except DreamLockError:
+                report["status"] = "locked"
+                return report
+        _harvest_sources(cfg, DEFAULT_SOURCES if sources is None else sources, report,
+                         dry_run=dry_run, since=since, cutoff=cutoff)
+    report["harvested_count"] = report["chunks"] if dry_run else report["written"]
+    return report
+
+
+def _log_read_error(report: dict[str, Any], source_agent: str, exc: Exception) -> None:
+    """仅报告固定来源与异常类别，不输出路径、异常消息或日志内容。"""
+    source = source_agent if source_agent in ("antigravity", "claude-code", "claude-cowork", "codex") else "custom"
+    category = ("PermissionError" if isinstance(exc, PermissionError) else
+                "OSError" if isinstance(exc, OSError) else "ParseError")
+    report["errors"].append(f"{source}: {category}")
+
+
+def _harvest_sources(
+    cfg: AppConfig, sources: Iterable[HarvestSource], report: dict[str, Any], *, dry_run: bool,
+    since: datetime | None, cutoff: datetime,
+) -> None:
+    """按日志文件事务提交索引、事件指纹和增量游标。"""
+    paths = {}
+    for source in sources:
+        try:
+            for path in source.iter_paths(cfg):
+                try:
+                    if should_exclude_path(path, cfg.harvest.exclude_path_patterns):
+                        report["skipped"] += 1
+                        continue
+                    paths.setdefault((source.source_agent, _cursor_path(path)), (source, Path(path)))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    _log_read_error(report, source.source_agent, exc)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _log_read_error(report, source.source_agent, exc)
+    if not paths:
+        return
+
+    counts: Counter[str] = Counter()
+    connection = _preview_db(cfg) if dry_run else open_db(cfg)
+    with connection as conn:
+        if not dry_run:
+            conn.execute("""CREATE TABLE IF NOT EXISTS harvest_seen_events (
+                source_agent TEXT NOT NULL, source_file TEXT NOT NULL, event_digest BLOB NOT NULL,
+                PRIMARY KEY (source_agent, source_file, event_digest)
+            ) WITHOUT ROWID""")
+        for (agent, path_key), (source, path) in paths.items():
+            scope = nullcontext() if dry_run else transaction(conn)
+            with _undo_created() as created, scope:
+                try:
+                    stat = path.stat()
+                    cursor = read_cursor(conn, agent, path, file_size=stat.st_size) if conn is not None else HarvestCursor()
+                except OSError as exc:
+                    _log_read_error(report, agent, exc)
+                    continue
+                report["files_scanned"] += 1
+                if (cursor.last_byte_offset, cursor.last_mtime_ns) == (stat.st_size, stat.st_mtime_ns):
+                    # 旧游标没有指纹时，沿用进度并在首次正式运行建立基线。
+                    if not dry_run and _stored_prefix(conn, agent, path_key) is None:
+                        try:
+                            update_cursor(conn, agent, path, cursor)
+                        except OSError as exc:
+                            _log_read_error(report, agent, exc)
+                    continue
+                try:
+                    batch = source.read_increment(path, cursor)
+                except Exception as exc:
+                    # 只拦截单文件适配器异常，不掩盖索引或落盘故障。
+                    _log_read_error(report, agent, exc)
+                    continue
+                fallback = datetime.fromtimestamp(stat.st_mtime, UTC)
+                excluded = {
+                    idx for idx, turn in enumerate(batch.turns)
+                    if since is not None and (_event_datetime(turn.timestamp) or fallback) < since
+                }
+                deferred = bool(excluded) or (since is not None and not batch.turns and fallback < since)
+                # 混合日志保留旧游标供回溯；事件指纹防止已收新轮次再次入箱。
+                if not dry_run and not deferred:
+                    try:
+                        update_cursor(conn, agent, path, batch.cursor)
+                    except OSError as exc:
+                        _log_read_error(report, agent, exc)
+                        continue
+                turns = _usable_turns(_unique_turns(
+                    conn, agent, path_key, batch, dry_run=dry_run,
+                    start_offset=cursor.last_byte_offset, excluded=excluded,
+                ))
+                chars = sum(len(turn.text) for turn in turns)
+                user_turns = sum(turn.role == "user" for turn in turns)
+                if turns and (user_turns >= cfg.harvest.min_user_turns or chars >= cfg.harvest.min_chars):
+                    project = infer_project_slug(batch.project_hint, cfg.workspace_root)
+                    chunks, matches = _prepare_chunks(_timed_chunks(
+                        turns, fallback=fallback, cutoff=cutoff, agent=agent, session=batch.session_id,
+                        project=project, counts=counts,
+                    ))
+                    counts.update(matches)
+                    report["chunks"] += len(chunks)
+                    if dry_run:
+                        report["preview_chunks"].extend(asdict(chunk) for chunk in chunks)
+                    else:
+                        _persist_chunks(cfg, conn, chunks, created)
+                        report["written"] += len(chunks)
+                else:
+                    report["skipped"] += 1
+                if not deferred and (batch.cursor != cursor or stat.st_size == 0):
+                    report["files_advanced"] += 1
+    report["redactions"] = dict(counts)

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "personal-memory": {
+      "command": "personal-memory",
+      "args": ["serve"],
+      "env": {
+        "PERSONAL_MEMORY_REPO": "~/ai-memory",
+        "PERSONAL_MEMORY_AGENT": "antigravity"
+      }
+    }
+  }
+}
