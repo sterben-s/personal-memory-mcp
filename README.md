@@ -4,11 +4,7 @@
 
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB) [![MIT License](https://img.shields.io/badge/license-MIT-207247)](LICENSE) ![MCP](https://img.shields.io/badge/protocol-MCP-5B4BA2) ![Local-First](https://img.shields.io/badge/architecture-local--first-245B7C)
 
-![梦境星流首页，虚构示例数据](docs/assets/home-starlight.png)
-
-| 库藏阅读与演变脉络 | 核心提案对照审批 |
-| --- | --- |
-| [![库藏阅读，虚构示例数据](docs/assets/vault-reading.png)](docs/assets/vault-reading.png) | [![提案对照审批，虚构示例数据](docs/assets/proposals-review.png)](docs/assets/proposals-review.png) |
+![梦境星流工作台首页](docs/assets/home-starlight.jpg)
 
 [详细技术设计](docs/详细技术设计方案.md)
 
