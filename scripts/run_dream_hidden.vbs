@@ -5,9 +5,18 @@ Set args = WScript.Arguments
 If args.Count > 1 Then WScript.Quit 2
 command = "dream"
 If args.Count = 1 Then command = LCase(args(0))
-If command <> "dream" And command <> "harvest" Then WScript.Quit 2
-cliArgs = command
-If command = "dream" Then cliArgs = "dream --wait-lock 90"
+Select Case command
+    Case "harvest"
+        cliArgs = "harvest"
+    Case "dream"
+        cliArgs = "dream --wait-lock 90"
+    Case "weekly-dream"
+        cliArgs = "weekly-dream --days 7 --wait-lock 120"
+    Case "monthly-dream"
+        cliArgs = "monthly-dream --days 30 --wait-lock 120"
+    Case Else
+        WScript.Quit 2
+End Select
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 repo = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName))

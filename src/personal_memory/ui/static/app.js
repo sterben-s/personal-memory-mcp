@@ -90,7 +90,8 @@
     return m ? `${m[1]} ${m[2]}` : String(iso || "").slice(0, 10);
   };
   const kb = (b) => (b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b || 0} B`);
-  const charCount = (s) => Array.from(String(s || "").replace(/\s+/g, "")).length;
+  // 与 Python len(body.strip()) 一致，按码点计数，保留正文内部空白。
+  const charCount = (s) => Array.from(String(s || "").replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "")).length;
 
   function wrapUnits(text, maxUnits, maxLines) {
     const out = [];
@@ -120,13 +121,19 @@
     { file: "rules.md", label: "行为底线" },
   ];
 
+  const REPORT_KIND = {
+    daily: { node: "晨报", title: "日梦晨报", label: "日梦", teaser: "当日做梦晨报" },
+    weekly: { node: "周梦", title: "周梦复盘", label: "周报", teaser: "跨天周梦复盘" },
+    monthly: { node: "月梦", title: "月梦复盘", label: "月报", teaser: "跨周月梦复盘" },
+  };
+
   // ------------------------------------------------------------------ 全局状态
   const state = {
     overview: null,
     proposals: [],
     reports: [],
     relations: null,
-    weekly: null,
+    periodReports: {},
     reportsError: null,
   };
 
@@ -390,7 +397,7 @@
     let hiStrand = -1;
     let hiAmt = 0;
 
-    const data = { active: 0, backfill: 0, projects: 0, inbox: 0, archive: 0, proposals: [], reports: [], core: [], weekly: null };
+    const data = { active: 0, backfill: 0, projects: 0, inbox: 0, archive: 0, proposals: [], reports: [], core: [], periodReports: {} };
 
     function rng(seed) {
       let s = seed >>> 0;
@@ -1496,7 +1503,7 @@
 
     function reportLabel(rep) {
       if (!rep) return "晨报";
-      return `${dotDate(rep.date)} ${rep.kind === "weekly" ? "周梦" : "晨报"}`;
+      return `${dotDate(rep.date)} ${REPORT_KIND[rep.kind].node}`;
     }
 
     function buildOverlay() {
@@ -1626,14 +1633,14 @@
         const rep = t && t.report;
         anchor = () => (t ? t.end : [W * 0.9, H * 0.2]);
         at = [W * 0.54, H * 0.14];
-        const isWeekly = rep && rep.kind === "weekly";
-        const summary = isWeekly && data.weekly && data.weekly.summary ? wrapUnits(data.weekly.summary, 25, 2) : [];
+        const periodReport = rep ? data.periodReports[repKey(rep)] : null;
+        const summary = periodReport?.summary ? wrapUnits(periodReport.summary, 25, 2) : [];
         rows = rep ? [
-          { cls: "ov-kicker", text: `${reportLabel(rep)}${isWeekly && data.weekly && data.weekly.coverage ? ` · 覆盖 ${data.weekly.coverage}` : ""}` },
+          { cls: "ov-kicker", text: `${reportLabel(rep)}${periodReport?.coverage ? ` · 覆盖 ${periodReport.coverage}` : ""}` },
           { cls: "ov-title", text: wrapUnits(rep.title, 19, 1)[0] || rep.title, gap: 30 },
           ...(summary.length
             ? summary.map((s, i) => ({ cls: "ov-line", text: s, gap: i ? 20 : 24 }))
-            : [{ cls: "ov-line", text: `${isWeekly ? "跨天周梦复盘" : "当日做梦晨报"} · ${kb(rep.bytes)}`, gap: 24 }]),
+            : [{ cls: "ov-line", text: `${REPORT_KIND[rep.kind].teaser} · ${kb(rep.bytes)}`, gap: 24 }]),
           { cls: "ov-cta", text: "阅读长文 →", gap: 34, cta: true },
         ] : [
           { cls: "ov-kicker", text: "晨报" },
@@ -2294,15 +2301,25 @@
       return;
     }
 
+    const rewrite = p.mode === "rewrite";
     const body = el("div", { class: "proposal-body" });
     let editor = null;
     const status = el("p", { class: "action-error", role: "alert" });
+    const editedLabel = rewrite ? "编辑后的精简全文" : "编辑后并入的内容";
+    const modeLabel = rewrite ? el("span", { class: "proposal-rewrite" }) : null;
+    let currentChars = p.current_chars;
+    const paintMode = () => {
+      if (modeLabel) {
+        const suggestedChars = editor ? charCount(editor.value) : p.suggested_chars;
+        modeLabel.textContent = `整篇精简替换 · ${num(currentChars)} → ${num(suggestedChars)} 字`;
+      }
+    };
     if (Prop.editing) {
-      const ta = el("textarea", { class: "editor", id: "proposal-edit", spellcheck: "false", "aria-label": "编辑后并入的内容" });
+      const ta = el("textarea", { class: "editor", id: "proposal-edit", spellcheck: "false", "aria-label": editedLabel });
       ta.value = Prop.draft != null ? Prop.draft : p.suggested_markdown || "";
       ta.rows = Math.max(10, ta.value.split("\n").length + 2);
       ta.disabled = Prop.writing;
-      ta.addEventListener("input", () => { Prop.draft = ta.value; });
+      ta.addEventListener("input", () => { Prop.draft = ta.value; paintMode(); });
       editor = ta;
       body.append(ta);
     } else {
@@ -2353,9 +2370,12 @@
       if (currentRoom === "proposals" && status.isConnected) showProposals([]);
     }
 
-    const approve = el("button", { type: "button", class: "btn-line", text: Prop.editing ? "确认编辑后并入" : "同意并入核心" });
+    const approveLabel = rewrite ? "同意替换核心" : "同意并入核心";
+    const confirmLabel = rewrite ? "确认编辑后替换" : "确认编辑后并入";
+    const editLabel = rewrite ? "编辑后替换" : "编辑后并入";
+    const approve = el("button", { type: "button", class: "btn-line", text: Prop.editing ? confirmLabel : approveLabel });
     approve.addEventListener("click", () => finish("approve"));
-    const edit = el("button", { type: "button", class: `btn-text${Prop.editing ? " is-on" : ""}`, text: Prop.editing ? "取消编辑" : "编辑后并入" });
+    const edit = el("button", { type: "button", class: `btn-text${Prop.editing ? " is-on" : ""}`, text: Prop.editing ? "取消编辑" : editLabel });
     edit.addEventListener("click", () => {
       Prop.editing = !Prop.editing;
       Prop.draft = null;
@@ -2366,8 +2386,11 @@
     reject.addEventListener("click", () => finish("reject"));
     setBusy([approve, edit, reject], Prop.writing);
 
+    paintMode();
     const current = el("div", { class: "prose" }, el("p", { class: "meta", text: "正在读取核心档案…" }));
     getJSON(`core/${enc(p.target_file)}`).then((data) => {
+      currentChars = data.body_chars;
+      paintMode();
       fill(current, renderMarkdown(data.body || "（当前档案为空）"));
     }).catch(() => {
       fill(current, el("p", { class: "meta", text: "当前核心档案暂时无法读取。" }));
@@ -2378,13 +2401,14 @@
         `目标 ${p.target_file || "—"}`,
         String(p.created_at || "").slice(0, 10),
         p.source_agent ? `${p.source_agent} 提炼` : null,
+        modeLabel,
       ]),
       el("h1", { text: p.title }),
       el("hr", { class: "reader-rule" }),
       el("blockquote", { class: "evidence prose" }, el("span", { class: "evidence-label", text: "原因与证据" }), renderMarkdown(p.reason || "（未附原因）")),
       el("div", { class: "proposal-comparison" },
-        el("section", null, el("h2", { class: "section-title", text: "当前核心档案" }), current),
-        el("section", null, el("h2", { class: "section-title", text: Prop.editing ? "编辑后并入的内容" : "建议并入内容" }), body),
+        el("section", null, el("h2", { class: "section-title", text: rewrite ? "当前核心档案（将被替换）" : "当前核心档案" }), current),
+        el("section", null, el("h2", { class: "section-title", text: Prop.editing ? editedLabel : rewrite ? "精简后全文预览" : "建议并入内容" }), body),
       ),
       el("div", { class: "actions" }, approve, edit, reject),
       status,
@@ -2419,7 +2443,7 @@
       const hit = core.find((c) => c.file === m.file);
       const cached = Core.cache.get(m.file);
       const draft = Core.drafts.get(m.file);
-      const chars = draft != null ? charCount(draft) : cached ? charCount(cached.body) : hit ? hit.chars : null;
+      const chars = draft != null ? charCount(draft) : cached ? cached.body_chars : hit ? hit.chars : null;
       return el("li", null, el("a", { class: `side-item${m.file === Core.selected ? " is-active" : ""}`, href: `#/profile/${m.file}` },
         el("span", { class: "side-title", text: `${m.label}${draft != null ? " ·" : ""}` }),
         el("span", { class: "side-meta", text: `${m.file}${chars != null ? ` · ${num(chars)} 字` : ""}` })));
@@ -2448,7 +2472,8 @@
       paintCoreList();
     }
 
-    const ta = el("textarea", { class: "editor", spellcheck: "false", "aria-label": `编辑 ${meta.label}` });
+    const budget = el("span", { id: "core-budget", class: "core-budget" });
+    const ta = el("textarea", { class: "editor", spellcheck: "false", "aria-label": `编辑 ${meta.label}`, "aria-describedby": budget.id });
     ta.value = Core.drafts.has(file) ? Core.drafts.get(file) : data.body || "";
     const status = el("p", { class: "editor-status" });
     const feedback = el("p", { class: "action-error", role: "alert" });
@@ -2459,10 +2484,13 @@
       const dirty = ta.value !== (data.body || "");
       const busy = Core.writing.has(file);
       const readOnly = data.frontmatter_error || !data.content_hash;
+      const chars = dirty ? charCount(ta.value) : data.body_chars;
+      const limit = data.bootstrap_limit;
+      const over = chars > limit;
+      budget.classList.toggle("is-over", over);
+      budget.textContent = `${num(chars)} / ${num(limit)} 字${over ? " · 超出开场注入预算，尾部会被截断" : ""}`;
       status.classList.toggle("is-dirty", dirty);
-      status.textContent = readOnly ? "档案元信息需要修复，当前仅供阅读。" : dirty
-        ? `已修改 · 未保存 · ${num(charCount(ta.value))} 字`
-        : `与记忆仓一致 · ${num(charCount(ta.value))} 字`;
+      status.textContent = readOnly ? "档案元信息需要修复，当前仅供阅读。" : dirty ? "已修改 · 未保存" : "与记忆仓一致";
       ta.readOnly = readOnly;
       ta.disabled = busy;
       save.disabled = !dirty || busy || readOnly || !reload.hidden;
@@ -2496,8 +2524,9 @@
       refresh();
       try {
         const saved = await requestJSON(`/api/core/${enc(file)}`, "PUT", { body, content_hash: data.content_hash });
-        data = { ...data, body, updated_at: saved.updated_at || data.updated_at,
-          content_hash: saved.content_hash || data.content_hash };
+        const chars = charCount(body);
+        data = { ...data, body, body_chars: chars, over_budget: chars > data.bootstrap_limit,
+          updated_at: saved.updated_at || data.updated_at, content_hash: saved.content_hash || data.content_hash };
         Core.cache.set(file, data);
         Core.drafts.delete(file);
         ta.value = body;
@@ -2519,7 +2548,7 @@
     refresh();
 
     fill(box,
-      metaLine(["核心档案", `core/${file}`, `更新于 ${stamp(data.updated_at)}`, data.title ? `「${data.title}」` : null]),
+      metaLine(["核心档案", `core/${file}`, `更新于 ${stamp(data.updated_at)}`, data.title ? `「${data.title}」` : null, budget]),
       el("h1", { text: meta.label }),
       el("hr", { class: "reader-rule" }),
       ta,
@@ -2530,14 +2559,14 @@
   }
 
   // =====================================================================
-  //  静室 · 晨报（周梦与日梦）
+  //  静室 · 晨报、周报、月报
   // =====================================================================
   const Rep = { cache: new Map(), selected: null, seq: 0 };
   const repKey = (r) => `${r.date}/${r.kind}`;
 
-  function extractWeekly(content) {
+  function extractPeriodReport(content) {
     const cover = /覆盖日期[：:]\s*(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})/.exec(content || "");
-    const sec = /##\s*本周主线\s*\n+([^\n#][^\n]*)/.exec(content || "");
+    const sec = /##\s*本[周月]主线\s*\n+([^\n#][^\n]*)/.exec(content || "");
     const para = sec ? sec[1] : (String(content || "").split("\n").find((l) => l.trim() && !/^[#\-*>|]/.test(l.trim())) || "");
     const first = para.split(/(?<=。)/)[0] || para;
     return { summary: first.trim(), coverage: cover ? `${dotDate(cover[1])} – ${dotDate(cover[2])}` : "",
@@ -2554,10 +2583,10 @@
     if (cur) Rep.selected = repKey(cur);
 
     fill(side, ...(reports.length ? reports.map((r) => el("li", null, el("a", {
-      class: `side-item${r === cur ? " is-active" : ""}${r.kind === "weekly" ? "" : " is-cool"}`, href: `#/reports/${r.date}/${r.kind}`,
+      class: `side-item${r === cur ? " is-active" : ""}${r.kind === "daily" ? " is-cool" : ""}`, href: `#/reports/${r.date}/${r.kind}`,
     },
-    el("span", { class: "side-title", text: `${dotDate(r.date)}  ${r.kind === "weekly" ? "周梦复盘" : "日梦晨报"}` }),
-    el("span", { class: "side-meta", text: `${r.kind === "weekly" ? "周梦" : "日梦"} · ${kb(r.bytes)}` })))) : [el("li", { class: "side-group", text: "暂无晨报" })]));
+    el("span", { class: "side-title", text: `${dotDate(r.date)}  ${REPORT_KIND[r.kind].title}` }),
+    el("span", { class: "side-meta", text: `${REPORT_KIND[r.kind].label} · ${kb(r.bytes)}` })))) : [el("li", { class: "side-group", text: "暂无报告" })]));
 
     if (!cur) {
       fill(reader, el("div", { class: "reader-empty", text: state.reportsError || "暂无做梦晨报。" }));
@@ -2571,7 +2600,7 @@
       try {
         content = (await getJSON(`report?date=${enc(cur.date)}&kind=${enc(cur.kind)}`)).content || "";
       } catch (err) {
-        if (my === Rep.seq) fill(reader, el("div", { class: "reader-empty" }, "这份晨报暂时打不开。", el("span", { class: "meta", text: err.message })));
+        if (my === Rep.seq) fill(reader, el("div", { class: "reader-empty" }, "这份报告暂时打不开。", el("span", { class: "meta", text: err.message })));
         return;
       }
       if (my !== Rep.seq) return;
@@ -2581,12 +2610,13 @@
     const h1Index = lines.findIndex((l) => /^#\s+/.test(l));
     const title = h1Index >= 0 ? lines[h1Index].replace(/^#\s+/, "").trim() : cur.title;
     const body = h1Index >= 0 ? lines.filter((_, i) => i !== h1Index).join("\n") : content;
-    const wk = cur.kind === "weekly" ? extractWeekly(content) : null;
+    const periodic = cur.kind !== "daily";
+    const summary = periodic ? extractPeriodReport(content) : null;
     fill(reader,
       metaLine([
-        el("span", { class: cur.kind === "weekly" ? "warm" : "cool", text: cur.kind === "weekly" ? "周梦" : "日梦晨报" }),
+        el("span", { class: periodic ? "warm" : "cool", text: periodic ? REPORT_KIND[cur.kind].label : REPORT_KIND.daily.title }),
         cur.date,
-        wk && wk.coverage ? `覆盖 ${wk.coverage}` : null,
+        summary?.coverage ? `覆盖 ${summary.coverage}` : null,
         kb(cur.bytes),
       ]),
       el("h1", { text: title }),
@@ -2659,16 +2689,16 @@
           el("td", { text: String(r.proposals_count) }),
           el("td", { text: num(r.tokens_used) }),
           el("td", { text: r.duration_seconds != null ? `${r.duration_seconds} s` : "—" }))))),
-      el("h2", { class: "section-title", text: "周梦记录" }),
-      weeklyRecords(),
+      el("h2", { class: "section-title", text: "周梦与月梦记录" }),
+      periodRecords(),
     );
   }
 
-  function weeklyRecords() {
-    const records = state.reports.filter((report) => report.kind === "weekly");
-    if (!records.length) return el("p", { class: "meta", text: state.reportsError || "暂无周梦记录。" });
+  function periodRecords() {
+    const records = state.reports.filter((report) => report.kind !== "daily");
+    if (!records.length) return el("p", { class: "meta", text: state.reportsError || "暂无周梦或月梦记录。" });
     return el("ul", { class: "related" }, records.map((report) => el("li", null,
-      el("a", { class: "related-item", href: `#/reports/${report.date}/weekly` }, report.title,
+      el("a", { class: "related-item", href: `#/reports/${repKey(report)}` }, report.title,
         el("span", { class: "meta", text: report.date })))));
   }
 
@@ -2772,7 +2802,7 @@
   function paintRange() {
     const days = state.overview?.daily_range;
     const dates = [days?.first, days?.last, ...state.reports.map((report) => report.date),
-      ...(state.weekly?.dates || [])].filter(Boolean).sort();
+      ...Object.values(state.periodReports).flatMap((report) => report.dates)].filter(Boolean).sort();
     $("#sky-range").textContent = dates.length ? `${dotDate(dates[0])} ··· ${dotDate(dates.at(-1))}` : "— ··· —";
   }
 
@@ -2796,18 +2826,20 @@
       throw err;
     }
     Rep.cache.clear();
-    state.weekly = null;
-    Sky.setData({ reports: state.reports, weekly: null });
+    state.periodReports = {};
+    Sky.setData({ reports: state.reports, periodReports: state.periodReports });
     paintRange();
-    const weekly = state.reports.find((report) => report.kind === "weekly");
-    if (weekly) {
-      getJSON(`report?date=${enc(weekly.date)}&kind=weekly`).then(({ content }) => {
-        if (!state.reports.includes(weekly)) return;
-        Rep.cache.set(repKey(weekly), content);
-        state.weekly = extractWeekly(content);
-        Sky.setData({ weekly: state.weekly });
+    for (const kind of ["weekly", "monthly"]) {
+      const latest = state.reports.find((report) => report.kind === kind);
+      if (!latest) continue;
+      getJSON(`report?date=${enc(latest.date)}&kind=${kind}`).then(({ content }) => {
+        if (!state.reports.includes(latest)) return;
+        const key = repKey(latest);
+        Rep.cache.set(key, content);
+        state.periodReports[key] = extractPeriodReport(content);
+        Sky.setData({ periodReports: state.periodReports });
         paintRange();
-      }).catch(() => { /* 打开晨报时会重新读取并显示接口错误。 */ });
+      }).catch(() => { /* 打开报告时会重新读取并显示接口错误。 */ });
     }
   }
 

@@ -43,12 +43,15 @@ def normalize_lf(text: str) -> str:
 
 def atomic_write_text(path: Path, text: str) -> bytes:
     """原子替换文件并返回本次写入的 UTF-8 无 BOM、LF 字节。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
     normalized = normalize_lf(text)
     if normalized and not normalized.endswith("\n"):
         normalized += "\n"
-    data = normalized.encode("utf-8")
+    return atomic_write_bytes(path, normalized.encode("utf-8"))
 
+
+def atomic_write_bytes(path: Path, data: bytes) -> bytes:
+    """原子替换文件，用于落盘正文以及按原始字节回滚。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_path = path.with_name(tmp_name)
     try:

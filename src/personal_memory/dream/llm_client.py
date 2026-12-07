@@ -149,9 +149,10 @@ class DeepSeekClient:
         except (KeyError, IndexError, TypeError, ValueError):
             raise LLMClientError("做梦服务未返回有效的 token 用量，已保留本次预算占用。") from None
         self.tokens_used += used - reserved
-        if used > reserved:
+        # 服务端总用量可含思考 token，单次预留只用于发出请求前估算。
+        if self.tokens_used > cfg.dream.max_tokens_per_run:
             self._usage_overrun = True
-            raise TokenBudgetExceeded("服务端报告的用量超出单次预留，已停止发送后续请求。")
+            raise TokenBudgetExceeded("累计 token 用量超出本次运行总预算，已停止发送后续请求。")
         try:
             choice = result["choices"][0]
             content = choice["message"]["content"]

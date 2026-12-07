@@ -27,6 +27,7 @@ from personal_memory.index import (
     transaction,
     upsert_document,
 )
+from personal_memory.index.indexer import record_project_search_hits
 from personal_memory.models import CHINA_TZ, is_expired, now_iso, validate_valid_until
 from personal_memory.storage.markdown_io import atomic_write_text, make_summary, parse_markdown_file, serialize_document, slugify_filename
 from personal_memory.storage.repo import (
@@ -39,7 +40,8 @@ from personal_memory.storage.repo import (
 )
 
 _READ_MAX_CHARS = 6000
-_CORE_SUMMARY_MAX_CHARS = 800
+CORE_SUMMARY_MAX_CHARS = 800
+_CORE_SUMMARY_MAX_CHARS = CORE_SUMMARY_MAX_CHARS
 _DECISION_SUMMARY_MAX_CHARS = 140
 _RECALL_HINT = "调用 memory_read 读取并唤醒。"
 _SUMMARY_FIELDS = ("id", "rel_path", "title", "summary")
@@ -154,7 +156,7 @@ def _safe_summary(row: sqlite3.Row) -> str:
 
 def _summary(row: sqlite3.Row, *, core: bool = False) -> dict[str, Any]:
     """核心优先保留正文；项目卡沿用索引摘要。"""
-    text = _clip_at_boundary(_safe_text(row["body"]), _CORE_SUMMARY_MAX_CHARS) if core else _safe_summary(row)
+    text = _clip_at_boundary(_safe_text(row["body"]), CORE_SUMMARY_MAX_CHARS) if core else _safe_summary(row)
     return {**{field: row[field] for field in _SUMMARY_FIELDS},
             "title": _safe_text(row["title"]), "summary": text}
 
@@ -344,6 +346,7 @@ def search_response(
         entry["snippet"] = hit.snippet[:max(0, cfg.search.snippet_max_chars)]
         if not _append_with_budget(payload, "hits", entry, "snippet", limit):
             break
+    record_project_search_hits(cfg, (row["id"] for row in payload["hits"] if row["bucket"] == "projects"))
     return payload
 
 
@@ -428,8 +431,9 @@ def memory_write(
     source_agent = _safe_agent(source_agent)
     repo = cfg.memory_repo
     if target == "core":
-        # 每日提案是共享文件，用索引写事务串行化读改写。
-        with open_db(cfg) as conn, transaction(conn):
+        from personal_memory.dream.lock import DreamLock
+
+        with DreamLock(repo, purpose="harvest"), open_db(cfg) as conn, transaction(conn):
             path = append_core_proposal(repo, title, content, source_agent, tags, valid_until=deadline)
         rel_path = to_rel_posix(repo, path)
         return {
@@ -538,7 +542,27 @@ def memory_proposals(cfg: AppConfig, action: str, proposal_id: str = "", edited_
         return {"status": "ok", "proposals": proposals, "pending_count": len(proposals)}
     if action not in ("approve", "reject") or not proposal_id.strip():
         raise ValueError("审批必须指定 approve/reject 和具体提案 ID。")
-    with open_db(cfg) as conn, transaction(conn):
-        result = resolve_core_proposal(cfg.memory_repo, proposal_id, action, _safe_text(edited_content))
-    sync_index(cfg)
+    from subprocess import CalledProcessError
+
+    from personal_memory.dream.lock import DreamLock
+    from personal_memory.storage.git_ops import git_commit_paths
+
+    written: dict[str, bytes | None] = {}
+    with DreamLock(cfg.memory_repo, purpose="harvest"):
+        with open_db(cfg) as conn, transaction(conn):
+            result = resolve_core_proposal(cfg.memory_repo, proposal_id, action, _safe_text(edited_content), written_blobs=written)
+        sync_index(cfg)
+        if result["mode"] == "rewrite" and (cfg.memory_repo / ".git").exists():
+            try:
+                git_commit_paths(cfg.memory_repo, written, f"MCP：{result['message']}", expected_blobs=written)
+            except (OSError, RuntimeError, ValueError, CalledProcessError):
+                result["message"] += "Git 快照未能完成，文件和索引已保存。"
+        if result["mode"] == "rewrite" and action == "approve" and cfg.publish.enabled:
+            try:
+                from personal_memory.storage.publish import publish_memory_snapshot
+
+                if publish_memory_snapshot(cfg)["errors"]:
+                    result["message"] += "部分开场快照未能同步。"
+            except Exception:
+                result["message"] += "开场快照未能同步。"
     return result

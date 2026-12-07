@@ -15,11 +15,13 @@ from personal_memory.config import AppConfig
 from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso, validate_valid_until
 from personal_memory.storage.git_ops import ensure_git_repo, git_commit_all
 from personal_memory.storage.markdown_io import (
+    atomic_write_bytes,
     atomic_write_text,
     make_summary,
     normalize_lf,
     parse_markdown_file,
     serialize_document,
+    sha256_text,
     slugify_filename,
 )
 
@@ -577,12 +579,16 @@ def append_core_proposal(
     reason: str = "",
     *,
     valid_until: str = "",
+    mode: str = "append",
 ) -> Path:
     """将核心层变更转为待人工审批提案。"""
     path, _ = append_core_proposal_with_bytes(
-        repo_root, title, content, source_agent, tags, target_file, reason, valid_until=valid_until,
+        repo_root, title, content, source_agent, tags, target_file, reason, valid_until=valid_until, mode=mode,
     )
     return path
+
+
+_PROPOSAL_MODES = {"append": "追加", "rewrite": "整篇精简替换"}
 
 
 def append_core_proposal_with_bytes(
@@ -596,8 +602,15 @@ def append_core_proposal_with_bytes(
     *,
     now: datetime | None = None,
     valid_until: str = "",
+    mode: str = "append",
+    source_body_hash: str = "",
 ) -> tuple[Path, bytes]:
     """追加待审批提案，并返回实际交给原子写的字节。"""
+    if mode not in _PROPOSAL_MODES:
+        raise ValueError("合并模式仅接受 append 或 rewrite。")
+    if source_body_hash and (mode != "rewrite" or not re.fullmatch(r"[0-9a-f]{64}", source_body_hash)):
+        raise ValueError("原正文指纹无效。")
+    source_version = f"- **原正文指纹**：{source_body_hash}\n" if source_body_hash else ""
     deadline = f"- **建议有效期**：{validate_valid_until(valid_until)}\n" if valid_until else ""
     if target_file not in SEED_CORE_FILES:
         raise ValueError("目标文件不在核心文件白名单中。")
@@ -626,6 +639,7 @@ def append_core_proposal_with_bytes(
         f"- **审批状态**：`pending`\n"
         f"- **提案 ID**：`{proposal_id}`\n"
         f"- **目标文件**：`{target_file}`\n"
+        f"- **合并模式**：{_PROPOSAL_MODES[mode]}\n{source_version}"
         f"- **原因**：{' '.join(reason.split())}\n{deadline}\n"
         f"### 建议内容\n\n{suggestion}\n"
     )
@@ -700,13 +714,18 @@ def _proposal_entries(repo_root: Path) -> Iterator[tuple[dict[str, Any], str, tu
                         reason = legacy_reason[1].strip()
                         suggestion = suggestion[legacy_reason.end():].lstrip()
             suggestion = re.sub(r"(?m)^\\## 提案：", "## 提案：", suggestion)
+            plain_mode = re.search(r"(?m)^- 合并模式[：:]\s*([^\n]+)", metadata)
+            mode_label = fields.get("合并模式", plain_mode[1] if plain_mode else "").strip().strip("`")
             entry = {
                 "proposal_id": proposal_id, "rel_path": rel_path, "target_file": target_file or "preferences.md",
+                "mode": "rewrite" if mode_label in ("rewrite", _PROPOSAL_MODES["rewrite"]) else "append",
                 "title": heading[1].strip(), "reason": reason, "suggested_markdown": suggestion,
                 "created_at": fields.get("提出时间", "").strip(), "status": state[1],
             }
             if deadline := fields.get("建议有效期"):
                 entry["valid_until"] = deadline
+            if source_body_hash := fields.get("原正文指纹"):
+                entry["source_body_hash"] = source_body_hash.strip()
             yield entry, text, (heading.end() + state.start(1), heading.end() + state.end(1))
 
 
@@ -721,6 +740,13 @@ def list_pending_proposals(repo_root: Path) -> list[dict[str, Any]]:
                 entry[field] = redact_text(entry[field])[0]
             pending.append(entry)
     return pending
+
+
+list_core_proposals = list_pending_proposals
+
+
+class StaleCoreProposalError(ValueError):
+    """原正文已变化，整篇替换须基于当前正文重新生成。"""
 
 
 def resolve_core_proposal(
@@ -744,6 +770,8 @@ def resolve_core_proposal(
     proposal_path = root / entry["rel_path"]
     _check_managed_path(proposal_path)
     target_path = None
+    mode = entry["mode"]
+    core_written = None
     if action == "approve":
         from personal_memory.harvest.redactor import redact_text
 
@@ -758,37 +786,60 @@ def resolve_core_proposal(
         target = root / target_path
         _check_managed_path(target)
         if target.exists():
+            if mode == "rewrite":
+                core_before = target.read_bytes()
             doc, _ = parse_markdown_file(target, target_path, "core")
             if doc.extra_meta.get("frontmatter_error"):
                 raise ValueError("请先修复核心文件的 Frontmatter。")
+        elif mode == "rewrite":
+            raise StaleCoreProposalError("核心档案已不存在，无法整篇替换。")
         else:
             doc = MemoryDocument(
                 f"core_{target.stem}", target_path, "core", SEED_CORE_FILES[target_file][0], "",
                 tier="hot", pinned=True, salience=1.0,
             )
-        lines = content.splitlines()
-        # 已是列表的建议可直接附加；否则将其整理成单个条目。
-        item = content if re.match(r"^[-*+]\s", lines[0]) else "- " + "\n".join(
-            [lines[0], *(f"  {line}" if line else "" for line in lines[1:])]
-        )
-        if f"\n\n{item}\n\n" not in f"\n\n{doc.body.rstrip()}\n\n":
-            doc.body = "\n\n".join(part for part in (doc.body.rstrip(), item) if part)
+        new_body = None
+        if mode == "rewrite":
+            source_hash = entry.get("source_body_hash")
+            if source_hash and source_hash != sha256_text(doc.body.strip()):
+                raise StaleCoreProposalError("核心档案正文已变化，请拒绝旧提案并重新生成。")
+            if target.read_bytes() != core_before:
+                raise StaleCoreProposalError("核心档案在审批期间已变化，请重新载入。")
+            new_body = content
+        else:
+            lines = content.splitlines()
+            # 已是列表的建议可直接附加；否则将其整理成单个条目。
+            item = content if re.match(r"^[-*+]\s", lines[0]) else "- " + "\n".join(
+                [lines[0], *(f"  {line}" if line else "" for line in lines[1:])]
+            )
+            if f"\n\n{item}\n\n" not in f"\n\n{doc.body.rstrip()}\n\n":
+                new_body = "\n\n".join(part for part in (doc.body.rstrip(), item) if part)
+        if new_body is not None:
+            doc.body = new_body
             doc.updated_at = now_iso()
-            written = atomic_write_text(target, serialize_document(doc))
-            if written_paths is not None:
-                written_paths.append(target_path)
-            if written_blobs is not None:
-                written_blobs[target_path] = written
+            core_written = atomic_write_text(target, serialize_document(doc))
 
     status = "approved" if action == "approve" else "rejected"
-    written = atomic_write_text(proposal_path, text[:start] + status + text[end:])
+    try:
+        written = atomic_write_text(proposal_path, text[:start] + status + text[end:])
+    except OSError:
+        if mode == "rewrite" and core_written is not None and target.read_bytes() == core_written:
+            atomic_write_bytes(target, core_before)
+        raise
+    if core_written is not None:
+        if written_paths is not None:
+            written_paths.append(target_path)
+        if written_blobs is not None:
+            written_blobs[target_path] = core_written
     if written_paths is not None:
         written_paths.append(entry["rel_path"])
     if written_blobs is not None:
         written_blobs[entry["rel_path"]] = written
     return {
         "status": status, "proposal_id": proposal_id, "proposal_path": entry["rel_path"],
-        "target_path": target_path, "message": "提案已批准并合入。" if action == "approve" else "提案已拒绝。",
+        "target_path": target_path, "mode": mode,
+        "message": {"approved": "提案已批准并替换核心正文。" if mode == "rewrite" else "提案已批准并合入。",
+                    "rejected": "提案已拒绝。"}[status],
     }
 
 

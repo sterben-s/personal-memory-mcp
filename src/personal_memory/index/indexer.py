@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 
 from personal_memory.config import AppConfig
@@ -237,6 +238,24 @@ def record_access(
         return _record_access(cfg_or_conn, doc_id, reactivated)
     with open_db(cfg_or_conn) as conn:
         return _record_access(conn, doc_id, reactivated)
+
+
+def record_project_search_hits(cfg: AppConfig, doc_ids: Iterable[str]) -> None:
+    """记录实际返回的项目卡，不改变检索排序使用的访问次数。"""
+    ids = tuple(dict.fromkeys(doc_ids))
+    if not ids:
+        return
+    try:
+        with open_db(cfg) as conn, transaction(conn):
+            timestamp = now_iso()
+            conn.executemany("""
+                INSERT INTO project_search_hits (doc_id, last_hit)
+                SELECT id, ? FROM documents WHERE id = ? AND bucket = 'projects' AND status = 'active'
+                ON CONFLICT(doc_id) DO UPDATE SET last_hit = excluded.last_hit
+            """, ((timestamp, doc_id) for doc_id in ids))
+    except sqlite3.OperationalError:
+        # 统计写入失败时，仍返回已经找到的搜索结果。
+        return
 
 
 def get_document_row(conn: sqlite3.Connection, id_or_path: str) -> sqlite3.Row | None:

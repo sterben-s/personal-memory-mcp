@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from personal_memory.config import AppConfig
+from personal_memory.dream.compact import compaction_summary, plan_core_compaction
 from personal_memory.dream.decay import _local_time, _repo_path
 from personal_memory.dream.llm_client import DeepSeekClient, LLMClient, LLMClientError, estimate_prompt_tokens
 from personal_memory.dream.lock import DreamLock, DreamLockError
@@ -76,6 +77,24 @@ class _Source:
 
 
 @dataclass(frozen=True, slots=True)
+class _Period:
+    command: str
+    label: str
+    mainline: str
+    narrative_key: str
+    episode_prompt: str
+    overview_prompt: str
+    archive_suggestions: Callable[[AppConfig, list[_Source], datetime], list[dict[str, Any]]] | None = None
+
+
+_WEEKLY = _Period("weekly-dream", "周梦", "本周主线", "weekly_narrative", _EPISODIC_PROMPT, _OVERVIEW_PROMPT)
+
+
+def _episode_window(day: date, cross_week: bool) -> date:
+    return day - timedelta(days=day.weekday()) if cross_week else day
+
+
+@dataclass(frozen=True, slots=True)
 class _Batch:
     project: str
     sources: list[_Source]
@@ -130,44 +149,53 @@ def _entry(source: _Source, *, summary: bool = False) -> dict[str, str]:
     return entry
 
 
-def _stage_a(sources: list[_Source], limit: int, workspace: str, issues: list[str]) -> list[_Batch]:
+def _stage_a(sources: list[_Source], limit: int, workspace: str, issues: list[str], period: _Period) -> list[_Batch]:
+    monthly = period.command == "monthly-dream"
     groups: dict[str, list[_Source]] = defaultdict(list)
     for source in sources:
         project = source.doc.project
-        if project and project.casefold() != workspace.casefold():
+        if monthly:
+            groups[""].append(source)
+        elif project and project.casefold() != workspace.casefold():
             groups[project].append(source)
     batches = []
     for project, group in sorted(groups.items()):
-        if len(group) < 3 or len({s.day for s in group}) < 2:
+        if len(group) < (2 if monthly else 3):
             continue
-        # 按日期交错放入批次，让超长项目的各批仍能看到上下文的演变。
-        by_date: dict[date | None, list[_Source]] = defaultdict(list)
+        # 按日期或自然周交错放入批次，让拆分后的各批仍能看到演变。
+        windows: dict[date, list[_Source]] = defaultdict(list)
         for source in group:
-            by_date[source.day].append(source)
-        ordered = [rows[i] for i in range(max(map(len, by_date.values())))
-                   for rows in by_date.values() if i < len(rows)]
+            windows[_episode_window(source.day, monthly)].append(source)
+        if len(windows) < 2:
+            continue
+        ordered = [rows[i] for i in range(max(map(len, windows.values())))
+                   for rows in windows.values() if i < len(rows)]
         batch, rows = [], []
+
+        def render(items: list[dict]) -> str:
+            return _json({"project": _redact(project), "episodic": items})
+
+        def flush() -> None:
+            if len({_episode_window(s.day, monthly) for s in batch}) >= 2:
+                batches.append(_Batch(project, batch, render(rows)))
+
         for source in ordered:
             row = _entry(source)
-            prompt = _json({"project": _redact(project), "episodic": [*rows, row]})
-            if estimate_prompt_tokens(_EPISODIC_PROMPT, prompt) > limit:
-                if len({s.day for s in batch}) >= 2:
-                    batches.append(_Batch(project, batch, _json({"project": _redact(project), "episodic": rows})))
+            if estimate_prompt_tokens(period.episode_prompt, render([*rows, row])) > limit:
+                flush()
                 batch, rows = [], []
-                prompt = _json({"project": _redact(project), "episodic": [row]})
-                if estimate_prompt_tokens(_EPISODIC_PROMPT, prompt) > limit:
-                    issues.append(f"{_redact(project)} 有单条情景超出输入预算，已保留原卡。")
+                if estimate_prompt_tokens(period.episode_prompt, render([row])) > limit:
+                    issues.append(f"{_redact(project) or '全月情景'}有单条情景超出输入预算，已保留原卡。")
                     continue
             batch.append(source)
             rows.append(row)
-        if len({s.day for s in batch}) >= 2:
-            batches.append(_Batch(project, batch, _json({"project": _redact(project), "episodic": rows})))
+        flush()
     return batches
 
 
 def _overview_prompt(
     daily: list[_Source], projects: list[_Source], core: list[_Source], episodic: list[_Source],
-    pending: list[dict], start: date, end: date, limit: int,
+    pending: list[dict], start: date, end: date, limit: int, period: _Period,
 ) -> tuple[str, dict[str, date], int, bool]:
     """优先发送所有日志、项目卡和完整核心，再按权重填入情景摘要。"""
     fixed = {"date_range": [start.isoformat(), end.isoformat()], "confirmed_core": {
@@ -188,14 +216,14 @@ def _overview_prompt(
         return _json({**fixed, "daily": excerpts(logs), "projects": excerpts(cards), "episodic": summaries})
 
     prompt = render(max_body, [])
-    clipped = estimate_prompt_tokens(_OVERVIEW_PROMPT, prompt) > limit
+    clipped = estimate_prompt_tokens(period.overview_prompt, prompt) > limit
     if clipped:
         lower, upper = 0, max_body
-        if estimate_prompt_tokens(_OVERVIEW_PROMPT, render(lower, [])) > limit:
-            raise DreamSchemaError("全周资料的目录与核心正文已超过宏观输入预算，请缩短天数。")
+        if estimate_prompt_tokens(period.overview_prompt, render(lower, [])) > limit:
+            raise DreamSchemaError("资料目录与核心正文已超过全景输入预算，请缩短天数。")
         while lower < upper:
             middle = (lower + upper + 1) // 2
-            if estimate_prompt_tokens(_OVERVIEW_PROMPT, render(middle, [])) <= limit:
+            if estimate_prompt_tokens(period.overview_prompt, render(middle, [])) <= limit:
                 lower = middle
             else:
                 upper = middle - 1
@@ -204,7 +232,7 @@ def _overview_prompt(
 
     summaries = []
     ranked = sorted(episodic, key=lambda s: (
-        s.doc.pinned, s.doc.source_agent == "weekly-dream", not s.doc.project, s.doc.salience, s.day,
+        s.doc.pinned, s.doc.source_agent in {"weekly-dream", period.command}, not s.doc.project, s.doc.salience, s.day,
     ), reverse=True)
     by_day: dict[date | None, _Source] = {}
     for source in ranked:
@@ -213,7 +241,7 @@ def _overview_prompt(
     for source in [*by_day.values(), *(s for s in ranked if s.doc.id not in anchors)]:
         row = _entry(source, summary=True)
         trial = render(max_body, [*summaries, row])
-        if estimate_prompt_tokens(_OVERVIEW_PROMPT, trial) <= limit:
+        if estimate_prompt_tokens(period.overview_prompt, trial) <= limit:
             summaries.append(row)
             prompt = trial
             if source.day is not None:
@@ -221,13 +249,13 @@ def _overview_prompt(
     return prompt, evidence, len(summaries), clipped
 
 
-def _response(raw: str | Mapping[str, Any]) -> Mapping[str, Any]:
+def _response(raw: str | Mapping[str, Any], label: str) -> Mapping[str, Any]:
     try:
         result = json.loads(_unwrap_json_fence(raw), object_pairs_hook=_object, parse_constant=_invalid_constant) if isinstance(raw, str) else raw
     except (ValueError, RecursionError):
-        raise DreamSchemaError("周梦返回的 JSON 无效。") from None
+        raise DreamSchemaError(f"{label}返回的 JSON 无效。") from None
     if not isinstance(result, Mapping):
-        raise DreamSchemaError("周梦必须返回 JSON 对象。")
+        raise DreamSchemaError(f"{label}必须返回 JSON 对象。")
     return result
 
 
@@ -246,7 +274,9 @@ def _text_fields(item: Mapping[str, Any], limit: int) -> tuple[str, str]:
     return title, body
 
 
-def _episode_plan(result: Mapping[str, Any], batch: _Batch, timestamp: str, dirty: set[str]) -> list[_Episode]:
+def _episode_plan(
+    result: Mapping[str, Any], batch: _Batch, timestamp: str, dirty: set[str], period: _Period,
+) -> list[_Episode]:
     known = {s.doc.id: s for s in batch.sources}
     used: set[str] = set()
     merged = []
@@ -255,19 +285,28 @@ def _episode_plan(result: Mapping[str, Any], batch: _Batch, timestamp: str, dirt
         if len(ids) < 2 or any(ref not in known or ref in used for ref in ids):
             raise DreamSchemaError("情景合并需要同批至少两个有效且未重复使用的旧 ID。")
         sources = [known[ref] for ref in ids]
-        if len({s.day for s in sources}) < 2:
-            raise DreamSchemaError("情景合并必须有不同日期的来源。")
+        monthly = period.command == "monthly-dream"
+        if len({_episode_window(s.day, monthly) for s in sources}) < 2:
+            raise DreamSchemaError("月梦情景合并必须有不同自然周的来源。" if monthly else "情景合并必须有不同日期的来源。")
         if any(s.doc.rel_path in dirty for s in sources):
             raise _DirtyDreamPath("情景旧卡有未提交的改动。")
         title, body = _text_fields(item, 1400)
+        valid_until = _episode_deadline(item)
+        if monthly:
+            deadlines = {s.doc.valid_until for s in sources}
+            if len(deadlines) != 1:
+                raise DreamSchemaError("月梦情景合并要求原卡有效期一致。")
+            valid_until = next(iter(deadlines))
         uid = uuid4().hex[:12]
         day = timestamp[:10]
         path = f"episodic/{day}-{slugify_filename(title, max_len=40)}-{uid}.md"
+        projects = {s.doc.project for s in sources}
+        project = next(iter(projects)) if len(projects) == 1 else ""
         merged.append(_Episode(sources, MemoryDocument(
             id=f"mem_{day.replace('-', '')}_{uid}", rel_path=path, bucket="episodic", title=title, body=body,
-            project=batch.project, source_agent="weekly-dream", pinned=any(s.doc.pinned for s in sources),
+            project=project, source_agent=period.command, pinned=any(s.doc.pinned for s in sources),
             salience=max(s.doc.salience for s in sources), tags=sorted({tag for s in sources for tag in s.doc.tags}),
-            supersedes=ids, created_at=timestamp, updated_at=timestamp, valid_until=_episode_deadline(item),
+            supersedes=ids, created_at=timestamp, updated_at=timestamp, valid_until=valid_until,
         )))
         used.update(ids)
     return merged
@@ -349,7 +388,7 @@ def _core_plan(
 
 def _apply(
     cfg: AppConfig, repo: Path, now: datetime, episodes: list[_Episode], projects: list[_Source],
-    merges: list[dict], updates: list[dict], proposals: list[dict], proposal_before: bytes | None,
+    merges: list[dict], updates: list[dict], proposals: list[dict], proposal_before: bytes | None, period: _Period,
 ) -> dict[str, bytes]:
     """先核对所读原件，再以索引写事务和文件回滚保护本次整合。"""
     timestamp = now.isoformat(timespec="seconds")
@@ -359,7 +398,7 @@ def _apply(
             def save(doc: MemoryDocument, before: bytes | None) -> None:
                 path = _repo_path(repo, doc.rel_path)
                 if _snapshot(path) != before:
-                    raise _DirtyDreamPath("周梦来源在写入前已被他人修改。")
+                    raise _DirtyDreamPath(f"{period.label}来源在写入前已被他人修改。")
                 text = serialize_document(doc)
                 files[doc.rel_path] = atomic_write_text(path, text)
                 undo.callback(_restore_owned, path, before, files, doc.rel_path)
@@ -384,8 +423,9 @@ def _apply(
                 ref = item["primary_id"]
                 old = by_id[ref].doc
                 secondary = [by_id[key] for key in item["secondary_ids"]]
-                meta = {**old.extra_meta, "weekly_merged_projects": sorted({
-                    *old.extra_meta.get("weekly_merged_projects", []), *(s.doc.project for s in secondary),
+                field = f"{period.command.split('-')[0]}_merged_projects"
+                meta = {**old.extra_meta, field: sorted({
+                    *old.extra_meta.get(field, []), *(s.doc.project for s in secondary),
                 })}
                 primary_docs[ref] = replace(old, extra_meta=meta,
                     pinned=old.pinned or any(s.doc.pinned for s in secondary),
@@ -398,7 +438,7 @@ def _apply(
             for item in [*merges, *updates]:
                 ref = item.get("primary_id") or item["project_id"]
                 primary = primary_docs.get(ref, by_id[ref].doc)
-                label = "周梦合并" if "secondary_ids" in item else "周梦更新"
+                label = period.label + ("合并" if "secondary_ids" in item else "更新")
                 addition = f"## {label}（{now.date()}）— {item['title']}\n\n{item['content']}"
                 history = _project_body_without_status(primary.body).strip()
                 body = "\n\n".join(filter(None, (_project_status(item["content"], item["title"]), history, addition)))
@@ -417,8 +457,9 @@ def _apply(
                     if _snapshot(path) != files.get(rel, proposal_before):
                         raise _DirtyDreamPath("当天提案文件在写入期间已被他人修改。")
                     _, files[rel] = append_core_proposal_with_bytes(
-                        repo, proposal["title"], proposal["suggested_markdown"], source_agent="weekly-dream",
+                        repo, proposal["title"], proposal["suggested_markdown"], source_agent=period.command,
                         target_file=proposal["target_file"], reason=proposal["reason"], now=now,
+                        mode=proposal.get("mode", "append"), source_body_hash=proposal.get("source_body_hash", ""),
                     )
                     if index == 0:
                         undo.callback(_restore_owned, path, proposal_before, files, rel)
@@ -426,19 +467,31 @@ def _apply(
     return files
 
 
-def _write_report(path: Path, report: dict) -> None:
-    lines = [f"# {path.name[:10]} 周梦", "", f"- 覆盖日期：{report['window_start']} 至 {report['window_end']}",
+def _write_report(path: Path, report: dict, period: _Period) -> None:
+    lines = [f"# {path.name[:10]} {period.label}", "", f"- 覆盖日期：{report['window_start']} 至 {report['window_end']}",
              f"- 耗时：{report['duration_seconds']} 秒，模型请求 {report['model_calls']} 次，Token {report['tokens_used']}",
-             f"- 数据快照：{report['git_commit_sha'] or '无'}", "", "## 本周主线", "", report["weekly_narrative"]]
+             f"- 数据快照：{report['git_commit_sha'] or '无'}"]
+    if "archive_suggestions" in report:
+        lines.append(f"- 整合情景 {len(report['episodic_merges'])} 组，收拢项目 {len(report['project_merges'])} 组，"
+                     f"建议归档 {len(report['archive_suggestions'])} 张，待审核心精简 {len(report['core_compactions'])} 条")
+    lines.extend(("", f"## {period.mainline}", "", report[period.narrative_key]))
     sections = {
         "情景合并精简": [f"{row['title']} · {', '.join(row['supersedes_ids'])} → {row['new_id']}"
                      for row in report["episodic_merges"]],
         "收拢的分身项目卡": [f"{', '.join(row['secondary_ids'])} → {row['primary_id']} · {row['reason']}"
                          for row in report["project_merges"]],
-        "项目更新": [f"{row['project_id']} · {row['title']}" for row in report["project_updates"]],
-        "待审核心提案": [f"[{row['title']}](../{row['path']}) · {row['target_file']}" for row in report["core_proposals"]],
-        "处理说明": report["issues"],
     }
+    if "archive_suggestions" in report:
+        sections["建议归档的低活跃项目清单"] = [
+            f"[{row['title']}](../{row['path']}) · 最近更新 {row['updated_at'][:10]}"
+            for row in report["archive_suggestions"]
+        ]
+    else:
+        sections["项目更新"] = [f"{row['project_id']} · {row['title']}" for row in report["project_updates"]]
+        sections["待审核心提案"] = [f"[{row['title']}](../{row['path']}) · {row['target_file']}" for row in report["core_proposals"]]
+    sections["核心精简提案"] = [f"[{row['target_file']}](../{row['path']}) · {row['current_chars']} → {row['suggested_chars']} 字"
+                                  for row in report["core_compactions"]]
+    sections["处理说明"] = [*report["issues"], *report.get("skipped", [])]
     for title, items in sections.items():
         lines.extend(("", f"## {title}", "", *(f"- {item}" for item in items or ["无"])))
     atomic_write_text(path, _redact("\n".join(lines)))
@@ -448,7 +501,16 @@ def run_weekly_dream(
     cfg: AppConfig, *, days: int = 7, dry_run: bool = False, wait_lock_seconds: float = 0,
     llm_client: LLMClient | None = None, now: datetime | None = None,
 ) -> dict[str, Any]:
-    """以最新已经结束的本地自然日为窗口右端，实际运行与夜梦互斥。"""
+    """以最近已结束的自然日为窗口右端，整合一周的记忆。"""
+    return _run_periodic_dream(cfg, _WEEKLY, days=days, dry_run=dry_run, wait_lock_seconds=wait_lock_seconds,
+                               llm_client=llm_client, now=now)
+
+
+def _run_periodic_dream(
+    cfg: AppConfig, period: _Period, *, days: int, dry_run: bool, wait_lock_seconds: float,
+    llm_client: LLMClient | None, now: datetime | None,
+) -> dict[str, Any]:
+    """共用周梦与月梦的预算、事务、快照和报告流程。"""
     if not 1 <= days <= 366 or not math.isfinite(wait_lock_seconds) or wait_lock_seconds < 0:
         raise ValueError("--days 须为 1 至 366 的整数，--wait-lock 须为有限非负秒数。")
     started = time.monotonic()
@@ -456,10 +518,11 @@ def run_weekly_dream(
     start, end = current.date() - timedelta(days=days), current.date() - timedelta(days=1)
     repo = cfg.memory_repo.resolve()
     proposal_rel = f"proposals/{current.date()}-core-proposal.md"
-    report_rel = f"logs/{current.date()}-weekly-dream-report.md"
+    report_rel = f"logs/{current.date()}-{period.command}-report.md"
     report = {"status": "dry_run" if dry_run else "running", "window_start": start.isoformat(),
-              "window_end": end.isoformat(), "preview": {}, "weekly_narrative": "", "episodic_merges": [],
-              "project_merges": [], "project_updates": [], "core_proposals": [], "issues": [], "changed_paths": [],
+              "window_end": end.isoformat(), "preview": {}, period.narrative_key: "", "episodic_merges": [],
+              "project_merges": [], "project_updates": [], "core_proposals": [], "core_compactions": [],
+              "issues": [], "changed_paths": [],
               "model_calls": 0, "tokens_used": 0, "duration_seconds": 0.0, "git_commit_sha": None, "report_path": None}
     issues = report["issues"]
     lock = DreamLock(repo)
@@ -488,23 +551,28 @@ def run_weekly_dream(
                                              for bucket in ("daily", "projects", "core", "episodic")]
             all_ids = [s.doc.id for s in (*daily, *projects, *episodic)]
             if len(set(all_ids)) != len(all_ids):
-                raise DreamSchemaError("记忆文档存在重复 ID，周梦无法安全整合。")
+                raise DreamSchemaError(f"记忆文档存在重复 ID，{period.label}无法安全整合。")
             proposal_before = _snapshot(_repo_path(repo, proposal_rel))
             pending = list_pending_proposals(repo)
             plan_budget = cfg.dream.max_tokens_per_run - _OUTPUT_RESERVE
-            batches = _stage_a(episodic, min(_EPISODIC_LIMIT, plan_budget), cfg.workspace_root.name, issues)
+            batches = _stage_a(episodic, min(_EPISODIC_LIMIT, plan_budget), cfg.workspace_root.name, issues, period)
             overview_limit = min(_OVERVIEW_LIMIT, plan_budget)
-            overview, evidence, summary_count, clipped = _overview_prompt(daily, projects, core, episodic, pending, start, end, overview_limit)
+            overview, evidence, summary_count, clipped = _overview_prompt(
+                daily, projects, core, episodic, pending, start, end, overview_limit, period,
+            )
             report["preview"] = {"daily": len(daily), "projects": len(projects), "confirmed_core": len(core),
                 "active_episodic": len(episodic), "episodic_summaries": summary_count, "overview_clipped": clipped,
-                "overview_input_tokens": estimate_prompt_tokens(_OVERVIEW_PROMPT, overview),
+                "overview_input_tokens": estimate_prompt_tokens(period.overview_prompt, overview),
                 "episodic_batches": [{"project": _redact(b.project), "count": len(b.sources),
-                    "input_tokens": estimate_prompt_tokens(_EPISODIC_PROMPT, b.prompt)} for b in batches]}
+                    "input_tokens": estimate_prompt_tokens(period.episode_prompt, b.prompt)} for b in batches]}
+            if dry_run and period.archive_suggestions:
+                compaction = plan_core_compaction(cfg, repo, pending, dry_run=True)
+                report["preview"]["core_compaction_candidates"] = sum(row["status"] == "candidate" for row in compaction["checks"])
             if not dry_run:
                 if not cfg.dream.enabled and llm_client is None:
                     raise LLMClientError("配置已关闭模型做梦。")
                 if llm_client is None and urlsplit(cfg.dream.base_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
-                    raise LLMClientError("周梦只使用已配置的本机模型端点。")
+                    raise LLMClientError(f"{period.label}只使用已配置的本机模型端点。")
                 path = _repo_path(repo, report_rel)
                 client = llm_client or DeepSeekClient(cfg)
                 initial_used = client.tokens_used
@@ -512,7 +580,7 @@ def run_weekly_dream(
                 def complete(system: str, prompt: str) -> Mapping[str, Any]:
                     report["model_calls"] += 1
                     try:
-                        return _response(client.complete(system, prompt))
+                        return _response(client.complete(system, prompt), period.label)
                     finally:
                         report["tokens_used"] = client.tokens_used - initial_used
 
@@ -520,33 +588,54 @@ def run_weekly_dream(
                 for batch in batches:
                     try:
                         if cfg.dream.max_tokens_per_run - report["tokens_used"] < (
-                            estimate_prompt_tokens(_EPISODIC_PROMPT, batch.prompt) + report["preview"]["overview_input_tokens"] + 2 * _OUTPUT_RESERVE
+                            estimate_prompt_tokens(period.episode_prompt, batch.prompt) + report["preview"]["overview_input_tokens"] + 2 * _OUTPUT_RESERVE
                         ):
                             issues.append("已保留全景整理的模型预算，其余情景批次保留原卡。")
                             break
-                        episodes.extend(_episode_plan(complete(_EPISODIC_PROMPT, batch.prompt), batch, current.isoformat(timespec="seconds"), dirty))
+                        episodes.extend(_episode_plan(complete(period.episode_prompt, batch.prompt), batch,
+                                                      current.isoformat(timespec="seconds"), dirty, period))
                     except (DreamSchemaError, LLMClientError, _DirtyDreamPath) as exc:
-                        issues.append(f"情景批次 {_redact(batch.project)} 已跳过：{_redact(str(exc))}")
+                        issues.append(f"情景批次 {_redact(batch.project) or period.label} 已跳过：{_redact(str(exc))}")
                 if episodes:
                     replaced_ids = {ref for row in episodes for ref in row.doc.supersedes}
                     summaries = [_Source(row.doc, b"", max(s.day for s in row.sources)) for row in episodes]
                     overview, evidence, summary_count, clipped = _overview_prompt(
                         daily, projects, core, [*summaries, *(s for s in episodic if s.doc.id not in replaced_ids)],
-                        pending, start, end, overview_limit,
+                        pending, start, end, overview_limit, period,
                     )
                     report["preview"].update(episodic_summaries=summary_count, overview_clipped=clipped,
-                                             overview_input_tokens=estimate_prompt_tokens(_OVERVIEW_PROMPT, overview))
-                result = complete(_OVERVIEW_PROMPT, overview)
-                narrative = _text(result, "weekly_narrative")
+                                             overview_input_tokens=estimate_prompt_tokens(period.overview_prompt, overview))
+                result = complete(period.overview_prompt, overview)
+                narrative = _text(result, period.narrative_key)
                 if not 300 <= len(re.sub(r"\s", "", narrative)) <= 800:
-                    raise DreamSchemaError("周梦主线须为 300 至 800 字。")
-                merges, updates = _project_plan(result, projects, dirty, issues)
-                proposals = _core_plan(result, evidence, core, pending, issues)
+                    raise DreamSchemaError(f"{period.label}主线须为 300 至 800 字。")
+                if period.archive_suggestions:
+                    merges, updates = _project_plan({**result, "project_updates": []}, projects, dirty, issues)
+                    merged_ids = {ref for row in merges for ref in [row["primary_id"], *row["secondary_ids"]]}
+                    report["archive_suggestions"] = period.archive_suggestions(
+                        cfg, [source for source in projects if source.doc.id not in merged_ids], current,
+                    )
+                    proposals = []
+                else:
+                    merges, updates = _project_plan(result, projects, dirty, issues)
+                    proposals = _core_plan(result, evidence, core, pending, issues)
                 if proposals and proposal_rel in dirty:
                     issues.append("当天提案文件有未提交改动，保留原文件并跳过新增提案。")
                     proposals = []
-                files = _apply(cfg, repo, current, episodes, projects, merges, updates, proposals, proposal_before)
-                report.update(weekly_narrative=narrative, changed_paths=sorted(files),
+                compaction = plan_core_compaction(cfg, repo, pending, proposal_dirty=proposal_rel in dirty, llm_client=client)
+                report["model_calls"] += compaction["model_calls"]
+                report["tokens_used"] = client.tokens_used - initial_used
+                for check in compaction["checks"]:
+                    if check["status"] in ("failed", "blocked", "budget"):
+                        issues.append(f"核心精简 {check['target_file']}：{check['reason']}")
+                    elif period.archive_suggestions and check["status"] == "skipped":
+                        report.setdefault("skipped", []).append(f"核心精简 {check['target_file']}：{check['reason']}")
+                rewrites = compaction["proposals"]
+                files = _apply(cfg, repo, current, episodes, projects, merges, updates,
+                               [*proposals, *rewrites], proposal_before, period)
+                report[period.narrative_key] = narrative
+                report.update(changed_paths=sorted(files),
+                    core_compactions=[compaction_summary(row, proposal_rel) for row in rewrites],
                     episodic_merges=[{"new_id": row.doc.id, "path": row.doc.rel_path, "title": row.doc.title,
                                       "supersedes_ids": row.doc.supersedes} for row in episodes],
                     project_merges=[{k: v for k, v in row.items() if k != "content"} for row in merges],
@@ -554,7 +643,7 @@ def run_weekly_dream(
                     core_proposals=[{"title": row["title"], "target_file": row["target_file"], "path": proposal_rel} for row in proposals])
                 if git_repo and files:
                     try:
-                        report["git_commit_sha"] = git_commit_paths(repo, files, f"weekly-dream({current.date()})", expected_blobs=files)
+                        report["git_commit_sha"] = git_commit_paths(repo, files, f"{period.command}({current.date()})", expected_blobs=files)
                     except (OSError, RuntimeError, ValueError, CalledProcessError):
                         issues.append("Git 快照未能完成，已保留落盘结果。")
                 if cfg.publish.enabled:
@@ -567,7 +656,7 @@ def run_weekly_dream(
                     except Exception:
                         issues.append("规则快照未能发布，已保留数据仓结果。")
                 report.update(status="partial" if issues else "success", duration_seconds=round(time.monotonic() - started, 2))
-                _write_report(path, report)
+                _write_report(path, report, period)
                 report["report_path"] = report_rel
         except DreamLockError:
             report["status"] = "locked"
@@ -577,7 +666,7 @@ def run_weekly_dream(
             issues.append(_redact(str(exc)))
         except (OSError, UnicodeError, sqlite3.Error, CalledProcessError):
             report["status"] = "failed"
-            issues.append("无法读取、写入或索引周梦数据，请核对数据仓。")
+            issues.append(f"无法读取、写入或索引{period.label}数据，请核对数据仓。")
     if report["report_path"] is None:
         report["duration_seconds"] = round(time.monotonic() - started, 2)
     return report

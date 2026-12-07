@@ -23,7 +23,7 @@
 | --- | --- |
 | 四端 Stdio MCP | Antigravity、Claude Code、Codex、Claude Desktop 共用数据仓。可选把开场快照写入支持规则文件的客户端，其他场景调用 `memory_bootstrap`。 |
 | 中文双路检索 | 用 jieba 分词和 SQLite FTS5 `trigram` 召回，融合相关性、重要度和项目等信号。默认返回有预算上限的摘要。 |
-| 白天收割、夜间做梦、周梦 | 增量读取选定的本地会话日志并脱敏。夜间生成每日日志、情景记忆和项目更新。周梦按日期窗口整理跨天重复与关联。 |
+| 白天收割、日梦、周梦、月梦 | 增量读取选定的本地会话日志并脱敏。日梦生成每日日志、情景记忆和项目更新，周梦收拢跨天重复，月梦沉淀跨周经验并盘点低活跃项目。 |
 | 有效期与冷库 | 用 `valid_until` 记项目临时事项的期限。做梦时沉降过期或低活跃条目，旧内容可从冷库检索。 |
 | 记忆演变脉络 | 通过 `supersedes` 保留旧结论和替代关系，按项目查看变更链。 |
 | 梦境星流工作台 | 回环地址上的暗夜星流、搜索、库藏、提案、侧写、晨报和体检。星流动画由浏览器帧驱动，以 60 FPS 为设计目标，支持减少动态效果。Windows 可在登录后常驻。 |
@@ -34,7 +34,7 @@
 Agent / SDK ── Stdio MCP ─┐
 浏览器 ── 本机 HTTP ──────┼── Markdown 数据仓 ⟷ SQLite WAL / FTS5
 CLI / Windows 计划任务 ───┘          ▲
-本地会话 ── 可选收割 / 脱敏 ── 待整理 ── 可选做梦 / 周梦
+本地会话 ── 可选收割 / 脱敏 ── 待整理 ── 可选日梦 / 周梦 / 月梦
 ```
 
 ```text
@@ -51,7 +51,7 @@ CLI / Windows 计划任务 ───┘          ▲
 ├── proposals/               核心变更提案
 ├── archive/                 冷库
 ├── protocols/               客户端协作协议
-├── logs/                    晨报、周报
+├── logs/                    晨报、周报、月报
 └── .index/                  派生 SQLite 索引与运行状态
 ```
 
@@ -106,16 +106,29 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_clients.ps1 -DryRun -
 
 ### 4. 按需配置收割与做梦
 
-在数据仓的 `config.toml` 中参照 [配置模板](config.example.toml) 设置来源、排除规则和模型端点。确认会话目录后将 `[harvest].enabled` 设为 `true`。准备好支持 JSON 响应与用量统计的 OpenAI 兼容端点后，再为 `[dream]` 填入 `base_url`、`model` 并启用。远程端点需要 HTTPS，真实密钥由 `DEEPSEEK_API_KEY` 环境变量或仓外密钥文件提供。周梦仅使用回环端点。
+在数据仓的 `config.toml` 中参照 [配置模板](config.example.toml) 设置来源、排除规则和模型端点。确认会话目录后将 `[harvest].enabled` 设为 `true`。准备好支持 JSON 响应与用量统计的 OpenAI 兼容端点后，再为 `[dream]` 填入 `base_url`、`model` 并启用。远程端点需要 HTTPS，真实密钥由 `DEEPSEEK_API_KEY` 环境变量或仓外密钥文件提供。周梦、月梦和核心精简仅使用回环端点。
 
 ```text
 personal-memory harvest --since-days 7 --dry-run
 personal-memory dream --dry-run --skip-harvest --no-backfill
 personal-memory dream --wait-lock 60 --no-backfill --json
 personal-memory weekly-dream --days 7 --dry-run
+personal-memory monthly-dream --days 30 --dry-run
+personal-memory compact-core --dry-run
 ```
 
-Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 查看白天收割和夜间做梦的任务。确认数据仓和模型配置后再正式注册。周梦由 CLI 手动运行，也可使用自己的本地调度器。可选的 `[publish]` 设置控制是否更新客户端开场快照。
+每份核心档案的开场摘要最多纳入 800 个字符。`compact-core` 默认筛选超出 800 字的正文，以 680 字为精简目标。可重复指定 `--file` 强制检查选定档案。独立精简、周梦和月梦都可以在本机模型端点生成待审的整篇替换提案。侧写编辑器实时显示字数，提案页并排展示当前档案和精简后全文，确认或编辑后可替换。
+
+Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 预览四个本地任务。确认数据仓和模型配置后，去掉 `-DryRun` 完成注册，可用 `-Action Status` 查看状态。周、月时刻可用 `-WeeklyDay`、`-WeeklyTime`、`-MonthlyDay` 和 `-MonthlyTime` 自定义。默认按 Windows 本地时间触发。
+
+| 计划任务 | 默认节奏 |
+| --- | --- |
+| 会话收割 | 每天 00:00、09:00、12:00、15:00、18:00、21:00 |
+| 日梦 | 每天 01:00 |
+| 周梦 | 每周六 13:00 |
+| 月梦 | 每月 20 日 15:00 |
+
+三类做梦任务允许错过触发后补跑和失败重试。工作台的「晨报」可阅读晨报、周报和月报，首页节点标出最新报告类型。月报的低活跃项目只供人工评估。可选的 `[publish]` 设置控制是否更新客户端开场快照。
 
 ## MCP 工具速查
 
@@ -137,7 +150,8 @@ Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 查看
 | `serve` / `ui` | 启动 Stdio MCP 或本机工作台。 |
 | `search "关键词" --json` | 检索活跃记忆，加 `--archive` 搜索冷库。 |
 | `rebuild-index` | 从 Markdown 重建检索索引。 |
-| `harvest` / `dream` / `weekly-dream` | 分别执行会话收割、日梦和周梦。先用 `--dry-run` 预览。 |
+| `harvest` / `dream` / `weekly-dream` / `monthly-dream` | 分别执行会话收割、日梦、周梦和月梦。先用 `--dry-run` 预览。 |
+| `compact-core` | 为超出开场预算的核心档案生成整篇替换提案。`--dry-run` 只预览筛选结果。 |
 | `publish-snapshot --dry-run` | 预览客户端开场快照的同步。 |
 
 ## 安全与隐私

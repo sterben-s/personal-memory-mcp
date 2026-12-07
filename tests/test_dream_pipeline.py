@@ -854,7 +854,7 @@ def test_deepseek_request_budget_and_retries(memory_cfg: AppConfig, monkeypatch:
     assert delays == [1, 2, 4]
 
 
-def test_deepseek_errors_hide_credentials_and_account_for_actual_usage(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deepseek_transport_errors_hide_credentials(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = memory_cfg
     cfg.dream.api_key_env = "PERSONAL_MEMORY_TEST_DREAM_KEY"
     cfg.dream.max_tokens_per_run = 100
@@ -867,10 +867,46 @@ def test_deepseek_errors_hide_credentials_and_account_for_actual_usage(memory_cf
         DeepSeekClient(cfg, transport=transport).complete("s", "u")
     assert "fixture-credential" not in str(exc.value)
     assert exc.value.__suppress_context__
-    over = DeepSeekClient(cfg, transport=lambda *_: b'{"usage":{"total_tokens":101},"choices":[]}')
-    with pytest.raises(TokenBudgetExceeded):
-        over.complete("s", "u")
-    assert over.tokens_used == 101
+
+
+@pytest.mark.parametrize("second_usage", [10_000, 13_000, 13_001])
+def test_deepseek_reasoning_usage_uses_cumulative_run_budget(memory_cfg, monkeypatch, second_usage):
+    cfg = memory_cfg
+    cfg.dream.api_key_env = "PERSONAL_MEMORY_TEST_DREAM_KEY"
+    cfg.dream.max_tokens_per_run = 23_000
+    monkeypatch.setenv(cfg.dream.api_key_env, "fixture-credential")
+    reported = iter([10_000, second_usage, 35])
+    reservations = []
+
+    def transport(request, timeout):
+        reservations.append(34 + json.loads(request.data)["max_tokens"])
+        used = next(reported)
+        return json.dumps({"usage": {"total_tokens": used}, "choices": [
+            {"message": {"content": "{}"}, "finish_reason": "stop"},
+        ]}).encode()
+
+    client = DeepSeekClient(cfg, transport=transport)
+    assert client.complete("s", "u") == "{}"
+    assert client.tokens_used == 10_000 > reservations[0] == 8_226
+    if second_usage > 13_000:
+        with pytest.raises(TokenBudgetExceeded, match="运行总预算"):
+            client.complete("s", "u")
+    else:
+        assert client.complete("s", "u") == "{}"
+    assert client.tokens_used == 10_000 + second_usage
+    assert reservations == [8_226, 8_226]
+    if second_usage < 13_000:
+        assert client.complete("s", "u") == "{}"
+        assert client.tokens_used == 10_000 + second_usage + 35
+    else:
+        if second_usage > 13_000:
+            cfg.dream.max_tokens_per_run += 1_000  # 熔断后须显式重置本轮预算。
+        with pytest.raises(TokenBudgetExceeded, match="剩余 token 预算不足"):
+            client.complete("s", "u")
+        assert len(reservations) == 2
+        client.reset_budget()
+        assert client.complete("s", "u") == "{}"
+        assert client.tokens_used == 35
 
 
 def test_output_schema_cleans_supported_fields_and_rejects_invalid_objects() -> None:
@@ -987,7 +1023,8 @@ def test_b06_persists_fair_rotation_under_replenished_backlog(
 ) -> None:
     """紧预算下第一轮先服务 alpha，重建客户端后 zeta 获得下一轮优先权。"""
     cfg = memory_cfg
-    cfg.dream.max_tokens_per_run = 8_000
+    # 留出核心提案准入提示的篇幅，仍只够在每轮处理一个项目的片段。
+    cfg.dream.max_tokens_per_run = 8_300
     cfg.dream.api_key_env = "PERSONAL_MEMORY_TEST_DREAM_KEY"
     monkeypatch.setenv(cfg.dream.api_key_env, "fixture-credential")
     _, zeta_path = write_inbox_note(cfg.memory_repo, "旧短片", "旧片等候处理。", project="zeta")
@@ -1300,7 +1337,9 @@ def test_core_proposal_prompt_asks_for_user_portraits_and_reserves_rules_for_bou
     assert "人物侧写" in guidance and "为什么在乎" in guidance and "新场景自行判断" in guidance
     assert "禁止写操作守则或 SOP 指令句" in guidance
     assert "只有 rules.md 写清楚行为底线和授权红线" in guidance
-    assert "单个项目或工具的具体交互和功能设计要求只留在 episodic_items 或项目卡" in guidance
+    assert "跨多个项目复用、长期稳定的原则、习惯和边界" in guidance
+    assert "多个独立场景的直接表态印证" in guidance
+    assert "单一项目、某个工具的局部规范或一时的做法时，留在情景条目或项目卡" in guidance
 
 
 def test_v151_unscoped_batches_cap_count_and_tokens(memory_cfg: AppConfig) -> None:
@@ -1583,7 +1622,10 @@ def test_v14_structured_proposals_approve_reject_and_count(memory_cfg: AppConfig
     approval, rejection = list_pending_proposals(repo)
     assert count_pending_proposals(repo) == 2
     assert approval["proposal_id"] != rejection["proposal_id"] and approval["proposal_id"].startswith("prop_")
-    assert approval.keys() == {"proposal_id", "rel_path", "target_file", "title", "reason", "suggested_markdown", "created_at", "status"}
+    assert approval.keys() == {
+        "proposal_id", "rel_path", "target_file", "mode", "title", "reason", "suggested_markdown", "created_at", "status",
+    }
+    assert approval["mode"] == rejection["mode"] == "append"
     assert (approval["target_file"], approval["reason"], approval["suggested_markdown"], approval["status"]) == (
         "preferences.md", "多次确认交付形式。", "草稿条目。", "pending",
     )

@@ -27,8 +27,9 @@ from personal_memory.config import AppConfig
 from personal_memory.dream import DreamLock, DreamLockError
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index.db import open_db, transaction
-from personal_memory.index.indexer import get_document_row, sync_index
+from personal_memory.index.indexer import get_document_row, record_project_search_hits, sync_index
 from personal_memory.index.search import search_memories
+from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
 from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, now_iso
 from personal_memory.storage.git_ops import git_commit_paths
 from personal_memory.storage.markdown_io import (
@@ -39,7 +40,8 @@ from personal_memory.storage.markdown_io import (
     serialize_document,
 )
 from personal_memory.storage.repo import (
-    infer_bucket, iter_markdown_stats, list_pending_proposals, reactivate_archived_doc, resolve_core_proposal,
+    StaleCoreProposalError, infer_bucket, iter_markdown_stats, list_pending_proposals, reactivate_archived_doc,
+    resolve_core_proposal,
 )
 
 __all__ = [
@@ -358,7 +360,7 @@ def build_overview(
     processed = _count_processed_backfill(repo, cache=backfill_cache)
     total_backfill = remaining + processed
     try:
-        pending = load_proposals(repo)
+        pending = list_pending_proposals(repo)
     except (OSError, ValueError):
         # 提案区暂时读不了不应拖垮整个概览，角标先按 0 显示。
         pending = []
@@ -384,7 +386,7 @@ def build_overview(
             runs.append(run)
         core = [
             {"id": row[0], "file": Path(row[1]).name, "title": row[2], "summary": _public_summary(row[5], row[3], 140),
-             "updated_at": row[4], "chars": len(row[5])}
+             "updated_at": row[4], "chars": len(row[5].strip())}
             for row in conn.execute(
                 "SELECT id, rel_path, title, summary, updated_at, body FROM documents "
                 "WHERE bucket = 'core' AND status = 'active' ORDER BY rel_path"
@@ -427,9 +429,22 @@ def build_overview(
 # ====================================================================== 提案与晨报
 
 def load_proposals(repo: Path) -> list[dict[str, Any]]:
-    """直接使用存储层的 v1.4 待审列表。"""
+    """列出待审提案，并附上对照栏所需的正文字数。"""
     safe_repo_path(repo, "proposals")
-    return sorted(list_pending_proposals(repo), key=lambda entry: entry["created_at"], reverse=True)
+    proposals = list_pending_proposals(repo)
+    counts: dict[str, int] = {}
+    for entry in proposals:
+        filename = entry["target_file"]
+        if filename in CORE_FILES and filename not in counts:
+            rel = f"core/{filename}"
+            try:
+                doc, _ = parse_markdown_file(safe_repo_path(repo, rel), rel, "core")
+                counts[filename] = len(doc.body.strip())
+            except (OSError, UnicodeError, UnsafePathError):
+                counts[filename] = 0
+        entry["current_chars"] = counts.get(filename, 0)
+        entry["suggested_chars"] = len(entry["suggested_markdown"].strip())
+    return sorted(proposals, key=lambda entry: entry["created_at"], reverse=True)
 
 
 def resolve_proposal(
@@ -447,6 +462,8 @@ def resolve_proposal(
         try:
             with open_db(cfg) as conn, transaction(conn):
                 result = resolve_core_proposal(repo, proposal_id, action, edited, written_blobs=written)
+        except StaleCoreProposalError as exc:
+            raise RequestError(409, str(exc)) from None
         except ValueError:
             raise RequestError(409, "提案无法处理，可能已经审批或内容无效。") from None
         result["message"] = _sync_and_snapshot(cfg, result["message"], written, background=background,
@@ -456,8 +473,10 @@ def resolve_proposal(
 
 # ====================================================================== 晨报
 
-_REPORT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(-weekly)?-dream-report\.md", re.IGNORECASE)
-_REPORT_SUFFIX = {"daily": "-dream-report.md", "weekly": "-weekly-dream-report.md"}
+_REPORT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-(weekly|monthly))?-dream-report\.md", re.IGNORECASE)
+_REPORT_SUFFIX = {"daily": "-dream-report.md", "weekly": "-weekly-dream-report.md", "monthly": "-monthly-dream-report.md"}
+_REPORT_LABEL = {"daily": "晨报", "weekly": "周梦", "monthly": "月梦"}
+_REPORT_ORDER = {"daily": 0, "weekly": 1, "monthly": 2}
 _REPORT_MAX_BYTES = 512 * 1024
 
 
@@ -480,13 +499,13 @@ def list_reports(cfg: AppConfig) -> dict[str, Any]:
             except OSError:
                 continue
             first_line = next((line for line in head.splitlines() if line.strip()), "")
-            kind = "weekly" if match[2] else "daily"
-            label = "周梦" if kind == "weekly" else "晨报"
+            kind = (match[2] or "daily").lower()
+            label = _REPORT_LABEL[kind]
             reports.append({
                 "date": match[1], "kind": kind, "title": first_line.lstrip("# ").strip() or f"{match[1]} {label}",
                 "bytes": size, "rel_path": path.relative_to(cfg.memory_repo).as_posix(),
             })
-    reports.sort(key=lambda item: (item["date"], item["kind"]), reverse=True)
+    reports.sort(key=lambda item: (item["date"], _REPORT_ORDER[item["kind"]]), reverse=True)
     return {"reports": reports}
 
 
@@ -734,6 +753,7 @@ def search_docs(cfg: AppConfig, query: str, category: str = "all", project: str 
                 snippet=_public_summary(row["body"], hit.snippet, 200),
                 score=round(hit.score, 5), hit_count=hit.hit_count,
             ))
+        record_project_search_hits(cfg, (row["id"] for row in items if row["bucket"] == "projects"))
         return {"query": query, "category": category, "items": items, "limit": _MAX_LIST_ITEMS}
 
     # 无关键词：按分类浏览。分类只取固定键，SQL 片段来自下方白名单。
@@ -858,9 +878,12 @@ def read_core(cfg: AppConfig, filename: str) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError("核心档案不存在，请先初始化数据仓。")
     doc, digest = parse_markdown_file(path, rel, "core")
+    body_chars = len(doc.body.strip())
     return {
         "file": filename, "rel_path": rel, "title": doc.title, "body": doc.body, "content_hash": digest,
         "updated_at": doc.updated_at, "frontmatter_error": bool(doc.extra_meta.get("frontmatter_error")),
+        "body_chars": body_chars, "bootstrap_limit": CORE_SUMMARY_MAX_CHARS,
+        "over_budget": body_chars > CORE_SUMMARY_MAX_CHARS,
     }
 
 

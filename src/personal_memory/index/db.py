@@ -127,10 +127,11 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
         _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 3:
             with transaction(conn):
                 # 在写锁内二次核对，避免多进程同时迁移旧库。
-                if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version < 2:
                     for statement in _SCHEMA.split(";"):
                         if statement.strip():
                             conn.execute(statement)
@@ -138,7 +139,14 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
                     conn.execute("ALTER TABLE documents ADD COLUMN related_ids_json TEXT NOT NULL DEFAULT '[]'")
                     # 首次同步重读旧 Markdown 元数据，全文索引和访问统计原位保留。
                     conn.execute("UPDATE documents SET file_mtime_ns = -1")
-                    conn.execute("PRAGMA user_version = 2")
+                if version < 3:
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS project_search_hits (
+                            doc_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                            last_hit TEXT NOT NULL
+                        )
+                    """)
+                    conn.execute("PRAGMA user_version = 3")
     except BaseException:
         conn.close()
         raise

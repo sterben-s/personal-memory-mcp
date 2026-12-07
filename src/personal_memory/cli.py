@@ -51,11 +51,22 @@ def _parser() -> argparse.ArgumentParser:
     dream.add_argument("--backfill-days", type=int, default=None, help="本轮最多按完整自然日倒序回溯的天数（0 表示不限，默认读配置）")
     dream.add_argument("--wait-lock", type=float, default=0.0, help="遇锁时最多等待秒数，默认 0 不等待")
     dream.add_argument("--json", action="store_true", help="输出 JSON")
-    weekly = commands.add_parser("weekly-dream", help="收拢跨天情景与项目分身，生成周梦复盘")
-    weekly.add_argument("--days", type=int, default=7, help="纳入最近已结束的自然日，默认 7 天")
-    weekly.add_argument("--dry-run", action="store_true", help="只统计输入规模，不调用模型或写盘")
-    weekly.add_argument("--wait-lock", type=float, default=0, help="遇锁最多等待的秒数，默认 0")
-    weekly.add_argument("--json", action="store_true", help="输出 JSON")
+    for command, default_days, description in (
+        ("weekly-dream", 7, "收拢跨天情景与项目分身，生成周梦复盘"),
+        ("monthly-dream", 30, "整合跨周情景，盘点项目与核心档案，生成月报"),
+    ):
+        periodic = commands.add_parser(command, help=description)
+        periodic.add_argument("--days", type=int, default=default_days, help=f"纳入最近已结束的自然日，默认 {default_days} 天")
+        periodic.add_argument("--dry-run", action="store_true", help="只统计输入规模，不调用模型或写盘")
+        periodic.add_argument("--wait-lock", type=float, default=0, help="遇锁最多等待的秒数，默认 0")
+        periodic.add_argument("--json", action="store_true", help="输出 JSON")
+    compact = commands.add_parser("compact-core", help="为核心档案生成待审的整篇精简替换提案")
+    compact.add_argument("--file", action="append", help="强制检查指定核心文件，可重复指定")
+    compact.add_argument("--threshold", type=int, help="筛选阈值，默认 800 字")
+    compact.add_argument("--target-chars", type=int, help="建议正文的目标字数，默认 680 字")
+    compact.add_argument("--dry-run", action="store_true", help="只预览筛选结果，不请求模型或写盘")
+    compact.add_argument("--wait-lock", type=float, default=0, help="遇锁最多等待的秒数，默认 0")
+    compact.add_argument("--json", action="store_true", help="输出 JSON")
     pub = commands.add_parser("publish-snapshot", help="将当前开场个人记忆快照同步至三端全局规则")
     pub.add_argument("--dry-run", action="store_true", help="只预览拟更新目标，不写入文件")
     pub.add_argument("--force", action="store_true", help="忽略 publish.enabled 开关强制发布")
@@ -235,15 +246,21 @@ def _run_phase2(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0 if status in ("success", "partial", "dry_run", "locked") else 1
 
 
-def _run_weekly(cfg: AppConfig, args: argparse.Namespace) -> int:
-    """输出周梦预览规模或实际整合结果。"""
-    from personal_memory.dream.weekly import run_weekly_dream
+def _run_periodic(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """输出周梦或月梦的预览规模及实际整合结果。"""
+    if args.command == "monthly-dream":
+        from personal_memory.dream.monthly import run_monthly_dream
 
-    result = run_weekly_dream(cfg, days=args.days, dry_run=args.dry_run, wait_lock_seconds=args.wait_lock)
+        run, label, report_label = run_monthly_dream, "月梦", "月报"
+    else:
+        from personal_memory.dream.weekly import run_weekly_dream
+
+        run, label, report_label = run_weekly_dream, "周梦", "周报"
+    result = run(cfg, days=args.days, dry_run=args.dry_run, wait_lock_seconds=args.wait_lock)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
-        print(f"周梦 · {result['status']} · {result['window_start']} 至 {result['window_end']}")
+        print(f"{label} · {result['status']} · {result['window_start']} 至 {result['window_end']}")
         if args.dry_run and (preview := result["preview"]):
             batches = preview["episodic_batches"]
             print(f"每日日志 {preview['daily']} 篇 · 项目 {preview['projects']} 张 · 核心 {preview['confirmed_core']} 篇 · "
@@ -253,7 +270,7 @@ def _run_weekly(cfg: AppConfig, args: argparse.Namespace) -> int:
             if preview['overview_clipped']:
                 print("部分日志或项目正文因全景预算采用首尾节选。")
         if path := result["report_path"]:
-            print(f"周报 · {path}")
+            print(f"{report_label} · {path}")
         for issue in result["issues"]:
             print(issue, file=sys.stderr)
     return 0 if result["status"] in ("success", "partial", "dry_run") else 1
@@ -304,8 +321,32 @@ def main(argv: list[str] | None = None) -> int:
             cfg = load_config(args.config, args.repo)
             if args.command in ("harvest", "dream"):
                 return _run_phase2(cfg, args)
-            if args.command == "weekly-dream":
-                return _run_weekly(cfg, args)
+            if args.command in ("weekly-dream", "monthly-dream"):
+                return _run_periodic(cfg, args)
+            if args.command == "compact-core":
+                from personal_memory.dream.compact import DEFAULT_TARGET_CHARS, run_core_compaction
+                from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
+
+                result = run_core_compaction(
+                    cfg, target_files=args.file, threshold_chars=CORE_SUMMARY_MAX_CHARS if args.threshold is None else args.threshold,
+                    target_chars=DEFAULT_TARGET_CHARS if args.target_chars is None else args.target_chars,
+                    dry_run=args.dry_run, wait_lock_seconds=args.wait_lock,
+                )
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                else:
+                    print(f"核心精简 · {result['status']} · 待审提案 {len(result['proposals'])} 条")
+                    for check in result["checks"]:
+                        chars = check["body_chars"]
+                        note = check.get("reason", "可精简" if args.dry_run else "已生成待审提案")
+                        print(f"{check['target_file']} · {chars if chars is not None else '—'} 字 · {note}")
+                    for proposal in result["proposals"]:
+                        print(f"{proposal['target_file']} · {proposal['current_chars']} → {proposal['suggested_chars']} 字")
+                    for issue in result["issues"]:
+                        print(issue, file=sys.stderr)
+                    if result["git_commit_sha"]:
+                        print(f"数据快照 · {result['git_commit_sha']}")
+                return 0 if result["status"] in ("success", "dry_run") else 1
             if args.command == "publish-snapshot":
                 from personal_memory.storage.publish import publish_memory_snapshot
 
