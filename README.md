@@ -22,10 +22,10 @@
 | 能力 | 用途 |
 | --- | --- |
 | 四端 Stdio MCP | Antigravity、Claude Code、Codex、Claude Desktop 共用数据仓。可选把开场快照写入支持规则文件的客户端，其他场景调用 `memory_bootstrap`。 |
-| 中文双路检索 | 用 jieba 分词和 SQLite FTS5 `trigram` 召回，融合相关性、重要度和项目等信号。默认返回有预算上限的摘要。 |
+| 中文混合检索 | 默认使用 jieba 分词和 SQLite FTS5 `trigram`，可选叠加语义向量召回。融合相关性、重要度和项目等信号，返回有预算上限的摘要。 |
 | 白天收割、日梦、周梦、月梦 | 增量读取选定的本地会话日志并脱敏。日梦生成每日日志、情景记忆和项目更新，周梦收拢跨天重复，月梦沉淀跨周经验并盘点低活跃项目。 |
 | 有效期与冷库 | 用 `valid_until` 记项目临时事项的期限。做梦时沉降过期或低活跃条目，旧内容可从冷库检索。 |
-| 记忆演变脉络 | 通过 `supersedes` 保留旧结论和替代关系，按项目查看变更链。 |
+| 记忆演变脉络 | 通过 `supersedes` 保留替代关系，通过 `related_ids` 或 `[[wikilink]]` 记录引用及反向引用。 |
 | 梦境星流工作台 | 回环地址上的暗夜星流、搜索、库藏、提案、侧写、晨报和体检。星流动画由浏览器帧驱动，以 60 FPS 为设计目标，支持减少动态效果。Windows 可在登录后常驻。 |
 
 ## 架构与数据目录
@@ -132,6 +132,12 @@ Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 预览
 
 三类做梦任务允许错过触发后补跑和失败重试。工作台的「晨报」可阅读晨报、周报和月报，首页节点标出最新报告类型。月报的低活跃项目只供人工评估。可选的 `[publish]` 设置控制是否更新客户端开场快照。
 
+### 5. 可选：启用语义检索
+
+默认关闭，无需安装向量依赖。使用本地后端时，在源码仓运行 `python -m pip install -e ".[embed]"`。参考配置模板启用 `[embedding]`，然后运行 `personal-memory embed` 构建索引。默认使用 FastEmbed 内置的中文模型 `BAAI/bge-small-zh-v1.5`（512 维）。首次使用可能下载模型文件，默认保存在 `~/.cache/personal-memory/fastembed`，不使用系统临时目录；可通过 `cache_dir` 覆盖。已有配置若明确填写了旧模型，不会自动改写；如需切换，请修改配置后再次运行 `personal-memory embed`，`--force` 可重新计算全部文档向量。
+
+使用 OpenAI 兼容向量服务不需要安装可选依赖；配置地址须使用 HTTPS 或本机回环 HTTP。服务会收到脱敏后的待嵌入文本与查询，脱敏不等于匿名化。数据须留在本机时，不要配置远程服务。没有可用向量或后端失败时，继续使用原有全文检索。
+
 ## MCP 工具速查
 
 | 工具 | 用途 |
@@ -151,7 +157,8 @@ Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 预览
 | `init` / `doctor` | 初始化独立仓库及索引，或检查依赖、配置和索引是否健康。 |
 | `serve` / `ui` | 启动 Stdio MCP 或本机工作台。 |
 | `search "关键词" --json` | 检索活跃记忆，加 `--archive` 搜索冷库。 |
-| `rebuild-index` | 从 Markdown 重建检索索引。 |
+| `rebuild-index` | 从 Markdown 重建全文索引和关联。 |
+| `embed [--force]` | 启用向量功能后，增量构建向量缓存；`--force` 重新计算全部。 |
 | `harvest` / `dream` / `weekly-dream` / `monthly-dream` | 分别执行会话收割、日梦、周梦和月梦。先用 `--dry-run` 预览。 |
 | `compact-core` | 为超出开场预算的核心档案生成整篇替换提案。`--dry-run` 只预览筛选结果。 |
 | `publish-snapshot --dry-run` | 预览客户端开场快照的同步。 |

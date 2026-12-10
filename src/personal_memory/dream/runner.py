@@ -28,6 +28,7 @@ from personal_memory.dream.prompts import (
 )
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index import open_db, sync_index, transaction
+from personal_memory.index.embeddings import sync_embeddings_best_effort
 from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso
 from personal_memory.storage.git_ops import GitSnapshotConflictError, git_commit_paths, git_worktree_status
 from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document, sha256_text
@@ -158,6 +159,7 @@ def _apply_batch(
     now: datetime,
     dirty_before: dict[str, str],
     expected_blobs: dict[str, bytes | None],
+    related_whitelist: set[str],
 ) -> dict[str, list[str]]:
     """完成整批写入后冻结快照版本，普通写入异常时恢复已改文件。"""
     repo = cfg.memory_repo.resolve()
@@ -229,6 +231,16 @@ def _apply_batch(
                 updated_ids.add(note.id)
 
             _repo_path(repo, "episodic")
+            related_candidates = {ref for item in response["episodic_items"] for ref in item.get("related_ids", [])}
+            valid_related = set()
+            for ref in related_candidates & related_whitelist & active.keys():
+                old = active[ref]
+                try:
+                    current, _ = parse_markdown_file(_repo_path(repo, old.rel_path), old.rel_path, old.bucket)
+                except FileNotFoundError:
+                    continue
+                if current.id == ref and not current.extra_meta.get("frontmatter_error"):
+                    valid_related.add(ref)
             replaced_ids: dict[str, None] = {}
             for item in response["episodic_items"]:
                 target_project = project or item["project"]
@@ -249,6 +261,7 @@ def _apply_batch(
                     repo, item["title"], item["content"], project=target_project, source_agent="dream",
                     salience=item["salience"], tags=item["tags"], supersedes=ids,
                     timestamp=historical_at or timestamp, valid_until=item["valid_until"],
+                    related_ids=[ref for ref in item.get("related_ids", []) if ref in valid_related],
                     extra_meta={"source_kind": "backfill", "event_time": historical_at} if backfill else None,
                 )
                 undo.callback(_restore_owned, path, None, blobs, note.rel_path)
@@ -352,8 +365,18 @@ def _record_run(cfg: AppConfig, report: dict[str, Any], *, finished_at: str | No
 def _write_report(cfg: AppConfig, report: dict[str, Any], day: str) -> None:
     """将本次操作与待审批入口写入晨报。"""
     path = _repo_path(cfg.memory_repo, f"logs/{day}-dream-report.md")
+    try:
+        previous = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        previous = ""
+    # 同一轮若因快照冲突重写报告，只替换本轮，不能重复追加或覆盖早先的轮次。
+    if "_report_prefix" not in report:
+        report["_report_prefix"] = previous
+    previous = report["_report_prefix"]
+    heading = (f"## 续跑记录（{report['report_time']} · {report['queue_source']}）"
+               if previous else f"# {day} 做梦晨报")
     lines = [
-        f"# {day} 做梦晨报", "", f"- 状态：{report['status']}", f"- 收割数：{report['harvested_count']}",
+        heading, "", f"- 状态：{report['status']}", f"- 收割数：{report['harvested_count']}",
         f"- 消化数：{len(report['processed'])}", f"- Token 用量：{report['tokens_used']}",
         f"- 待审提案数：{len(report['proposals'])}", "- [待审提案目录](../proposals/)",
     ]
@@ -366,10 +389,12 @@ def _write_report(cfg: AppConfig, report: dict[str, Any], day: str) -> None:
         "沉降失败": [f"{item['rel_path']}：{item['reason']}" for item in report["decay_failures"]],
         "待审核心提案": [f"[{rel}](../{rel})" for rel in dict.fromkeys(report["proposals"])],
     }
+    level = "###" if previous else "##"
     for title, items in categories.items():
-        lines.extend(("", f"## {title}（{len(items)}）", ""))
+        lines.extend(("", f"{level} {title}（{len(items)}）", ""))
         lines.extend(f"- {item}" for item in items or ["无"])
-    atomic_write_text(path, "\n".join(lines))
+    prefix = previous.rstrip("\n") + "\n\n---\n\n" if previous else ""
+    atomic_write_text(path, prefix + "\n".join(lines))
     report["report_path"] = path.relative_to(cfg.memory_repo.resolve()).as_posix()
 
 
@@ -594,13 +619,15 @@ def _extract(
                     if client.tokens_used - start_used > limit:
                         raise TokenBudgetExceeded("累计 token 用量超出预算。")
                     response = parse_dream_output(raw)
-                    label = json.loads(current.prompt)["project"]
+                    context = json.loads(current.prompt)
+                    label = context["project"]
                     if label and (any(item["project"] not in ("", label) for item in response["episodic_items"])
                                   or any(item["project"] != label for item in response["project_updates"])):
                         raise DreamSchemaError("条目归属与当前项目不匹配。")
                     protected = _protected_worktree(cfg, dirty_before, expected_blobs)
                     changes = _apply_batch(cfg, current.project, current.fragments, active.get(current.project, {}),
-                                           response, now, protected, expected_blobs)
+                                           response, now, protected, expected_blobs,
+                                           {item["id"] for item in context["active_memories"]})
                 except TokenBudgetExceeded:
                     _mark_partial(report, budget_message)
                 except LLMClientError:
@@ -725,6 +752,8 @@ def run_dream(
         "created": [], "daily": [], "updated": [], "superseded": [], "proposals": [], "processed": [], "archived": [],
         "preview": [], "index": None, "git_commit_sha": None, "report_path": None, "error_message": None,
         "issues": [], "decay_failures": [], "changed_paths": [],
+        "report_time": current.strftime("%H:%M:%S"),
+        "queue_source": "即时队列与历史回溯" if effective_include_backfill else "即时队列",
     }
     expected_blobs: dict[str, bytes | None] = {}
     lock = DreamLock(cfg.memory_repo)
@@ -806,5 +835,8 @@ def run_dream(
                 report["published"] = publish_memory_snapshot(cfg)
             except Exception:
                 report["published"] = {"status": "error", "errors": ["规则快照同步失败，数据仓已保留。"]}
+        report.pop("_report_prefix", None)
+        if report["status"] in ("success", "partial"):
+            sync_embeddings_best_effort(cfg)
         _record_run(cfg, report, finished_at=now_iso())
         return report

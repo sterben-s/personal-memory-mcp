@@ -24,6 +24,27 @@ class SearchConfig:
 
 
 @dataclass(slots=True)
+class EmbeddingConfig:
+    """可选的文档向量与混合检索配置。"""
+
+    enabled: bool = False
+    provider: str = "local"
+    model: str = "BAAI/bge-small-zh-v1.5"
+    base_url: str = "http://127.0.0.1:11434/v1"
+    api_key_env: str = "EMBEDDING_API_KEY"
+    api_key_file: Path = field(
+        default_factory=lambda: Path.home() / ".config" / "personal-memory" / "embedding-api-key"
+    )
+    cache_dir: Path | None = None
+    batch_size: int = 32
+    timeout_seconds: int = 30
+    rrf_k: int = 60
+    vector_weight: float = 1.0
+    min_score: float = 0.25
+    max_chars: int = 1500
+
+
+@dataclass(slots=True)
 class DreamConfig:
     """离线做梦模型配置（Phase 2 使用，不存明文密钥）。"""
 
@@ -110,6 +131,7 @@ class AppConfig:
     decay: DecayConfig = field(default_factory=DecayConfig)
     harvest: HarvestConfig = field(default_factory=HarvestConfig)
     publish: PublishConfig = field(default_factory=PublishConfig)
+    embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
 
     @property
     def index_dir(self) -> Path:
@@ -125,15 +147,20 @@ class AppConfig:
 
     def resolve_dream_api_key(self) -> str | None:
         """按约定顺序读取做梦模型 API Key：环境变量优先，其次外置单文件。"""
-        env_val = os.environ.get(self.dream.api_key_env, "").strip()
-        if env_val:
-            return env_val
-        key_file = self.dream.api_key_file
-        if key_file and key_file.is_file():
-            text = key_file.read_text(encoding="utf-8").strip()
-            if text:
-                return text
-        return None
+        return _resolve_api_key(self.dream.api_key_env, self.dream.api_key_file)
+
+    def resolve_embedding_api_key(self) -> str | None:
+        """优先从环境变量读取向量服务密钥，其次读取外置文件。"""
+        return _resolve_api_key(self.embedding.api_key_env, self.embedding.api_key_file)
+
+
+def _resolve_api_key(env: str, key_file: Path) -> str | None:
+    env_val = os.environ.get(env, "").strip()
+    if env_val:
+        return env_val
+    if key_file and key_file.is_file():
+        return key_file.read_text(encoding="utf-8").strip() or None
+    return None
 
 
 def _as_path(raw: str | Path | None, fallback: Path) -> Path:
@@ -170,6 +197,7 @@ def load_config(
 
     paths_tbl = raw.get("paths", {})
     search_tbl = raw.get("search", {})
+    embedding_tbl = raw.get("embedding", {})
     dream_tbl = raw.get("dream", {})
     decay_tbl = raw.get("decay", {})
     harvest_tbl = raw.get("harvest", {})
@@ -186,6 +214,7 @@ def load_config(
 
     workspace_root = _as_path(paths_tbl.get("workspace_root"), DEFAULT_WORKSPACE_ROOT)
     search_defaults = SearchConfig()
+    embedding_defaults = EmbeddingConfig()
     dream_defaults = DreamConfig()
     publish_defaults = PublishConfig()
 
@@ -204,6 +233,21 @@ def load_config(
             bootstrap_max_tokens=int(search_tbl.get("bootstrap_max_tokens", search_defaults.bootstrap_max_tokens)),
             search_max_tokens=int(search_tbl.get("search_max_tokens", search_defaults.search_max_tokens)),
             snippet_max_chars=int(search_tbl.get("snippet_max_chars", search_defaults.snippet_max_chars)),
+        ),
+        embedding=EmbeddingConfig(
+            enabled=bool(embedding_tbl.get("enabled", embedding_defaults.enabled)),
+            provider=str(embedding_tbl.get("provider", embedding_defaults.provider)),
+            model=str(embedding_tbl.get("model", embedding_defaults.model)),
+            base_url=str(embedding_tbl.get("base_url", embedding_defaults.base_url)),
+            api_key_env=str(embedding_tbl.get("api_key_env", embedding_defaults.api_key_env)),
+            api_key_file=_as_path(embedding_tbl.get("api_key_file"), embedding_defaults.api_key_file),
+            cache_dir=_opt_path(embedding_tbl.get("cache_dir"), embedding_defaults.cache_dir),
+            batch_size=int(embedding_tbl.get("batch_size", embedding_defaults.batch_size)),
+            timeout_seconds=int(embedding_tbl.get("timeout_seconds", embedding_defaults.timeout_seconds)),
+            rrf_k=int(embedding_tbl.get("rrf_k", embedding_defaults.rrf_k)),
+            vector_weight=float(embedding_tbl.get("vector_weight", embedding_defaults.vector_weight)),
+            min_score=float(embedding_tbl.get("min_score", embedding_defaults.min_score)),
+            max_chars=int(embedding_tbl.get("max_chars", embedding_defaults.max_chars)),
         ),
         dream=DreamConfig(
             enabled=bool(dream_tbl.get("enabled", dream_defaults.enabled)),

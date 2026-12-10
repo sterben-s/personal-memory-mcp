@@ -26,6 +26,9 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--no-git", action="store_true", help="跳过 Git 初始化和快照")
     commands.add_parser("serve", help="启动 Stdio MCP 服务")
     commands.add_parser("rebuild-index", help="从 Markdown 重新构建全文索引")
+    embed = commands.add_parser("embed", help="构建或增量补齐文档向量索引")
+    embed.add_argument("--force", action="store_true", help="重新计算全部文档向量")
+    embed.add_argument("--json", action="store_true", help="输出 JSON")
     search = commands.add_parser("search", help="检索记忆摘要")
     search.add_argument("query", help="查询文本")
     search.add_argument("--top-k", type=int, help="最多返回的条数，默认使用配置值")
@@ -359,6 +362,23 @@ def main(argv: list[str] | None = None) -> int:
                         f"未变={len(result['unchanged'])}，跳过={len(result['skipped'])}"
                     )
                 return 0 if result["status"] in ("ok", "dry_run", "disabled") else 1
+            if args.command == "embed":
+                from personal_memory.index.embeddings import sync_embeddings
+
+                if not cfg.embedding.enabled:
+                    print("向量功能未启用，请先设置 embedding.enabled = true。", file=sys.stderr)
+                    return 1
+                try:
+                    stats = sync_embeddings(cfg, force=args.force)
+                except Exception as exc:
+                    print(f"向量索引构建失败（{type(exc).__name__}），请检查配置、可选依赖或服务状态。", file=sys.stderr)
+                    return 1
+                if args.json:
+                    print(json.dumps(stats, ensure_ascii=False))
+                else:
+                    print(f"向量索引 · {stats['model']} · 文档 {stats['total_docs']} 篇，"
+                          f"新算 {stats['embedded']}，跳过 {stats['skipped']}，移除 {stats['removed']}")
+                return 0
             if args.command == "search":
                 _show_search(cfg, args)
             else:

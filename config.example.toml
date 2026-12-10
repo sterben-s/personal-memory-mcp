@@ -9,6 +9,23 @@ bootstrap_max_tokens = 4000
 search_max_tokens = 2400
 snippet_max_chars = 240
 
+[embedding]
+# 本地后端需安装 embed 可选依赖。选择 openai-compatible 时，配置的服务会收到待嵌入文本和查询。
+enabled = false
+provider = "local"
+model = "BAAI/bge-small-zh-v1.5"
+base_url = "http://127.0.0.1:11434/v1"
+api_key_env = "EMBEDDING_API_KEY"
+# api_key_file = "~/.config/personal-memory/embedding-api-key"
+# 留空或省略时使用以下持久缓存目录；首次加载时自动创建。
+# cache_dir = "~/.cache/personal-memory/fastembed"
+batch_size = 32
+timeout_seconds = 30
+rrf_k = 60
+vector_weight = 1.0
+min_score = 0.25
+max_chars = 1500
+
 [dream]
 # 准备好 OpenAI-compatible 服务后，填写地址和模型，再改为 true。
 # 使用远程服务须用 HTTPS。服务端会收到脱敏后的上下文。

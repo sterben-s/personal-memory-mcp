@@ -1657,6 +1657,25 @@ def test_reports_listed_newest_first_and_readable(repo_cfg: AppConfig) -> None:
     assert {"date": "2026-11-29", "content": "# 2026-11-29 做梦晨报\n\n- 状态：failed\n"}.items() <= report.items()
 
 
+@pytest.mark.parametrize("size,truncated", [(600 * 1024, False), (2 * 1024 * 1024 + 20, True)])
+def test_large_daily_report_returns_bounded_utf8_preview(repo_cfg: AppConfig, size: int, truncated: bool) -> None:
+    day = "2026-11-30"
+    head = "# 做梦晨报\n\n"
+    body = head + "续" * (size // 3) + "末尾标记\n"
+    path = repo_cfg.memory_repo / "logs" / f"{day}-dream-report.md"
+    atomic_write_text(path, body)
+    with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
+        report = server.get(f"/api/report?date={day}")
+    assert report["content"].startswith(head)
+    assert report["truncated"] is truncated
+    if truncated:
+        assert "末尾标记" not in report["content"] and "�" not in report["content"]
+        assert len(report["content"].encode("utf-8")) <= 2 * 1024 * 1024
+    else:
+        assert report["content"] == body
+    assert path.read_text(encoding="utf-8") == body
+
+
 def test_weekly_report_can_be_listed_and_read_on_same_date_as_daily(repo_cfg: AppConfig) -> None:
     day = "2026-11-30"
     logs = repo_cfg.memory_repo / "logs"

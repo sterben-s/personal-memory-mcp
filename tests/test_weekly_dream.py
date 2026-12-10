@@ -124,6 +124,25 @@ def test_weekly_merges_projects_and_episodes_and_only_proposes_core(weekly_fixtu
     assert parse_markdown_file(repo / "projects/alpha-alias.md", "projects/alpha-alias.md", "projects")[0].status == "superseded"
 
 
+def test_weekly_links_only_to_existing_ids_in_episode_batch(weekly_fixture):
+    cfg, ids, paths, daily_ids = weekly_fixture
+    response = _episode(ids[:2])
+    response["merged_episodic"][0].update(related_ids=[ids[0], ids[2], daily_ids[0], "虚构编号"], tags=["offline"])
+
+    class RemovingClient(MockLLMClient):
+        def complete(self, system_prompt, user_prompt):
+            if "merged_episodic" in system_prompt:
+                paths[2].unlink()
+            return super().complete(system_prompt, user_prompt)
+
+    report = run_weekly_dream(cfg, now=_NOW, llm_client=RemovingClient([(response, 20), (_overview(), 50)]))
+    assert report["status"] == "success", report
+    rel = report["episodic_merges"][0]["path"]
+    merged, _ = parse_markdown_file(cfg.memory_repo / rel, rel, "episodic")
+    assert merged.related_ids == [ids[0]]
+    assert "offline" in merged.tags
+
+
 @pytest.mark.parametrize(("deadline", "expected"), [
     ("2030-06-20", "2030-06-20"), ("2030-02-29", ""), ("2030-06-20T22:00:00Z", ""), ([], ""),
 ])

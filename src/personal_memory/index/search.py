@@ -1,13 +1,17 @@
-"""中文双路召回、融合排序与片段生成。"""
+"""中文词法召回、可选语义召回及融合排序。"""
 
 from __future__ import annotations
 
+import heapq
 import json
+import logging
 import math
 import sqlite3
 from datetime import datetime
+from itertools import chain
 
 from personal_memory.config import AppConfig
+from personal_memory.index import embeddings
 from personal_memory.index.db import open_db, transaction
 from personal_memory.index.indexer import sync_index
 from personal_memory.index.tokenizer import build_fts_query, tokenize_text
@@ -24,6 +28,39 @@ _HIT_COLUMNS = """
 _STATS_JOIN = "LEFT JOIN access_stats AS a ON a.doc_id = d.id"
 _ACTIVE_FILTER = "(d.bucket IN ('core', 'projects', 'episodic', 'daily', 'inbox') AND d.status = 'active')"
 _ARCHIVE_FILTER = "d.bucket = 'archive'"
+_LOG = logging.getLogger(__name__)
+
+
+def _semantic_rows(
+    conn: sqlite3.Connection, cfg: AppConfig, query: str, scope: str, params: tuple[str, ...], limit: int,
+    backend: embeddings.EmbeddingBackend | None,
+) -> list[sqlite3.Row]:
+    settings = cfg.embedding
+    if not (settings.enabled or backend is not None) or not math.isfinite(settings.vector_weight) or settings.vector_weight <= 0:
+        return []
+    model_key = embeddings.embedding_model_key(cfg, backend)
+    rows = conn.execute(f"""
+        SELECT {_HIT_COLUMNS}, e.vector_blob, e.dim FROM document_embeddings AS e
+        JOIN documents AS d ON d.id = e.doc_id {_STATS_JOIN}
+        WHERE e.model_name = ? AND e.content_sha256 = d.content_sha256 AND {embeddings.USABLE_VECTOR} AND {scope}
+        ORDER BY d.id
+    """, (model_key, *params))
+    first = rows.fetchone()
+    if first is None:
+        return []
+
+    try:
+        backend = backend if backend is not None else embeddings.create_embedding_backend(cfg)
+        vector = backend.embed_query(query[:settings.max_chars])
+        scores = embeddings.cosine_scores(vector, (
+            (row, row["vector_blob"]) for row in chain((first,), rows) if row["dim"] == len(vector)
+        ))
+        ranked = heapq.nlargest(limit, ((row, score) for row, score in scores if score >= settings.min_score),
+                               key=lambda item: item[1])
+        return [row for row, _ in ranked]
+    except Exception as exc:
+        _LOG.warning("语义检索不可用（%s），已回退到全文检索。", type(exc).__name__)
+        return []
 
 
 def _match_rows(
@@ -87,8 +124,9 @@ def search_memories(
     only_archive: bool = False,
     *,
     bucket: str = "",
+    embedding_backend: embeddings.EmbeddingBackend | None = None,
 ) -> list[SearchHit]:
-    """同步索引后召回记忆，按双路排名和业务权重返回命中。"""
+    """同步索引后融合词法与可选的语义召回，并保留原业务排序。"""
     query = query.replace("\x00", " ").strip()
     if not query or top_k <= 0:
         return []
@@ -131,17 +169,21 @@ def search_memories(
         if long_query:
             phrase = build_fts_query([query], "AND")
             trigram = _match_rows(conn, "documents_trigram", "bm25(documents_trigram)", phrase, scope, params, limit)
-        elif not fts:
+        vector_scope = f"{scope} AND d.project = ?" if project else scope
+        vector_params = (*params, project) if project else params
+        semantic = _semantic_rows(conn, cfg, query, vector_scope, vector_params, max(top_k * 6, 30), embedding_backend)
+        if not long_query and not fts and not trigram:
             fallback = _short_query_rows(conn, query, scope, params, limit)
 
-    # 同一路按首次出现顺序计排名，缺席的召回路贡献为零。
-    candidates = dict(fts)
-    rrf = {doc_id: 1.0 / (60 + rank) for rank, doc_id in enumerate(fts, start=1)}
-    for rank, row in enumerate(trigram, start=1):
-        doc_id = row["id"]
-        candidates.setdefault(doc_id, row)
-        rrf[doc_id] = rrf.get(doc_id, 0.0) + 0.7 / (60 + rank)
-    candidates.update((row["id"], row) for row in fallback)
+    # 保留原双路的常数和权重，向量路使用其独立配置。
+    candidates = {row["id"]: row for row in fallback}
+    rrf: dict[str, float] = {}
+    for rows, weight, rrf_k in ((fts.values(), 1.0, 60), (trigram, 0.7, 60),
+                               (semantic, cfg.embedding.vector_weight, max(0, cfg.embedding.rrf_k))):
+        for rank, row in enumerate(rows, start=1):
+            doc_id = row["id"]
+            candidates.setdefault(doc_id, row)
+            rrf[doc_id] = rrf.get(doc_id, 0.0) + weight / (rrf_k + rank)
 
     scores: dict[str, float] = {}
     for doc_id, row in candidates.items():
@@ -153,7 +195,10 @@ def search_memories(
             scores[doc_id] *= 0.1
 
     hits: list[SearchHit] = []
-    ordered = sorted(scores, key=lambda doc_id: (candidates[doc_id]["expired_episode"], -scores[doc_id]))
+    literal_order = {row["id"]: rank for rank, row in enumerate(fallback)}
+    ordered = sorted(scores, key=lambda doc_id: (
+        candidates[doc_id]["expired_episode"], literal_order.get(doc_id, len(literal_order)), -scores[doc_id],
+    ))
     for doc_id in ordered[:top_k]:
         row = candidates[doc_id]
         hits.append(

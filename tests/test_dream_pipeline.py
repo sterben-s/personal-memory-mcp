@@ -708,6 +708,24 @@ def test_n01_cli_dry_run_preserves_local_preview_when_harvest_fails(
     assert _snapshot(cfg.memory_repo) == before and not cfg.index_dir.exists()
 
 
+def test_second_dream_run_appends_to_same_day_report(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    write_inbox_note(cfg.memory_repo, "晨间材料", "虚构晨间材料。", project="alpha")
+    morning = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(_response(), 37)]), now=_NOW)
+    assert morning["status"] == "success"
+    path = cfg.memory_repo / morning["report_path"]
+    original = path.read_bytes()
+    write_inbox_note(cfg.memory_repo, "午间材料", "虚构午间材料。", project="alpha")
+    noon = run_dream(cfg, skip_harvest=True, include_backfill=False,
+                     llm_client=MockLLMClient([(_response(), 53)]), now=_NOW.replace(hour=12, minute=34, second=56))
+    assert noon["status"] == "success" and noon["report_path"] == morning["report_path"]
+    assert path.read_bytes().startswith(original)
+    report = path.read_text(encoding="utf-8")
+    assert "---\n\n## 续跑记录（12:34:56 · 即时队列）" in report
+    assert "Token 用量：37" in report and "Token 用量：53" in report
+    assert b"\r" not in path.read_bytes()
+
+
 def test_default_dream_config_uses_disabled_local_endpoint(memory_cfg: AppConfig, tmp_path: Path) -> None:
     """构造默认配置和读取缺字段的 TOML 时使用相同回退值。"""
     config_file = tmp_path / "partial.toml"

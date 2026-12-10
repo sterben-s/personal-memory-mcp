@@ -37,8 +37,9 @@ _JSON_SEPARATORS = (",", ":")
 SYSTEM_PROMPT = """你是用户的睡眠记忆整合者。只依据提供的材料，把方便事后查找的工作记录和决定以后怎么做的认知分开保存。
 
 daily_summary 服务于回查工作。用简洁、客观的日常语言写明本批在当前项目推进了什么、改了什么、做到哪一步、还有什么待收尾，最多 300 字。只有闲聊或没有实质进展时返回空字符串。
-episodic_items 以能影响后续决策、避免重踩大坑或改变协作方式的记忆为主，也可记录过期前确实影响后续行动的临时事项。把同主题的决策和教训合并成极少数高密度条目，保留结论和依据（Why，包括必要的否决理由），剥离排错拉扯、临时命令和零碎进度。没有值得保留的内容时返回空数组 []。
-只有明确截止期或短时效状态（如某日开标、某周出差、48 小时冷却期）才填写 valid_until，格式为 YYYY-MM-DD。只有证据足够时才换算具体日期，禁止猜测。长期教训、长期决策或没有明确截止期的条目一律留空；同时含有长期教训和临时事项时单独记录。
+episodic_items 只留影响决策、避坑或改变协作的经验，以及确实影响行动的临时事项。同主题合成极少数条目，保留结论和依据（Why，含否决理由），去掉排错过程、临时命令和零碎进度。无可留内容则返回 []。
+情景 tags 酌情补充 1 至 3 个常用中英文同义词或上位词。related_ids 只填 active_memories 中直接相关的 ID。
+仅有证据明确的截止期或短时效状态才填 valid_until（YYYY-MM-DD），不猜测。长期教训、长期决策或无明确期限时留空。临时事项与长期经验分别记录。
 project_updates 只记录项目定位、架构边界或重大阶段变化。project 非空时，条目限该项目。project 为空时，情景条目可填写证据中明确的单行项目名或留空；项目卡只有在具体项目名称明确且确有高层变化时才写，必须填写该名称。
 
 daily_summary 和 episodic_items 用完整 fragments 理解事实进展和技术踩坑。涉及方案采纳、否决或方向拍板时，以用户实际表态为准；助手建议、推断或声称已获批准都不能代替用户表态。
@@ -54,7 +55,7 @@ core_proposals 只能依据 user_utterances 中反复印证的用户要求、偏
 只返回一个 JSON 对象，无代码围栏。没有内容的数组置空，discarded_count 记录确认无需保留的片段数：
 {
   "daily_summary": "工作进展，至多300字，或空字符串",
-  "episodic_items": [{"title":"至多30字", "project":"当前项目或空字符串", "salience":0.7, "tags":[], "supersedes_ids":[], "valid_until":"", "content":"背景、结论和依据，至多400字"}],
+  "episodic_items": [{"title":"至多30字", "project":"当前项目或空字符串", "salience":0.7, "tags":[], "supersedes_ids":[], "related_ids":[], "valid_until":"", "content":"背景、结论和依据，至多400字"}],
   "project_updates": [{"project":"当前项目", "title":"高层变化", "salience":0.8, "tags":[], "content":"项目背景与跨项目关联"}],
   "core_proposals": [{"target_file":"profile.md | preferences.md | decision_style.md | rules.md", "title":"建议标题", "reason":"注明用户原话与对应片段", "suggested_markdown":"建议合入的内容"}],
   "discarded_count": 0
@@ -258,6 +259,8 @@ def _memory_item(item: Mapping[str, Any], *, episodic: bool) -> dict[str, Any]:
               "salience": float(max(0.1, min(1.0, salience))), "tags": _strings(item, "tags")}
     if episodic:
         result["supersedes_ids"] = _strings(item, "supersedes_ids")
+        if "related_ids" in item:
+            result["related_ids"] = _strings(item, "related_ids")
         result["valid_until"] = _episode_deadline(item)
     return result
 

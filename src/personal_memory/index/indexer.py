@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable
+from contextlib import nullcontext
 from pathlib import Path
 
 from personal_memory.config import AppConfig
 from personal_memory.index.db import open_db, transaction
+from personal_memory.index.links import rebuild_document_links, refresh_document_links
 from personal_memory.index.tokenizer import segment_for_fts
 from personal_memory.models import MemoryDocument, now_iso, validate_valid_until
 from personal_memory.storage.markdown_io import make_summary, parse_markdown_file
@@ -73,7 +75,10 @@ def _delete_document(conn: sqlite3.Connection, doc_id: str) -> None:
 def delete_document(conn: sqlite3.Connection, doc_id: str) -> None:
     """按 ID 原子删除文档、全文索引、访问统计及向量缓存。"""
     with transaction(conn):
+        old = conn.execute("SELECT id, rel_path, title FROM documents WHERE id = ?", (doc_id,)).fetchone()
         _delete_document(conn, doc_id)
+        if old is not None:
+            refresh_document_links(conn, doc_id, changed_targets=(tuple(old),))
 
 
 def _static_metadata(doc: MemoryDocument) -> tuple[str, str]:
@@ -117,7 +122,13 @@ def upsert_document(
 ) -> None:
     """原子更新同 ID 文档及双路索引，保留该 ID 的访问统计。"""
     with transaction(conn):
+        new_target = (doc.id, doc.rel_path, doc.title)
+        previous = tuple(tuple(row) for row in conn.execute(
+            "SELECT id, rel_path, title FROM documents WHERE id = ? OR rel_path = ?", (doc.id, doc.rel_path),
+        ))
         _upsert_document(conn, doc, content_sha256, file_mtime_ns)
+        changed = () if previous == (new_target,) else (*previous, new_target)
+        refresh_document_links(conn, doc.id, changed_targets=changed)
 
 
 def _read_stable_document(path: Path, rel_path: str, bucket: str) -> tuple[MemoryDocument, str, int]:
@@ -136,9 +147,11 @@ def _read_stable_document(path: Path, rel_path: str, bucket: str) -> tuple[Memor
     raise OSError(f"扫描期间文件持续变更：{rel_path}")
 
 
-def _sync(cfg: AppConfig, *, full_verify: bool, rebuild: bool) -> dict[str, int]:
+def _sync(
+    cfg: AppConfig, *, full_verify: bool, rebuild: bool, conn: sqlite3.Connection | None = None,
+) -> dict[str, int]:
     """在单个写事务内完成扫描与替换，避免并发同步覆盖较新的索引。"""
-    with open_db(cfg) as conn, transaction(conn):
+    with (open_db(cfg) if conn is None else nullcontext(conn)) as conn, transaction(conn):
         existing = {
             row["rel_path"]: row
             for row in conn.execute("SELECT id, rel_path, file_mtime_ns, content_sha256 FROM documents")
@@ -193,6 +206,9 @@ def _sync(cfg: AppConfig, *, full_verify: bool, rebuild: bool) -> dict[str, int]
                     (mtime, *_static_metadata(doc), doc.id),
                 )
 
+        if rebuild or upserted or deleted or any(row["file_mtime_ns"] == -1 for row in existing.values()):
+            rebuild_document_links(conn)
+
         return {
             "scanned": scanned,
             "upserted": upserted,
@@ -202,9 +218,11 @@ def _sync(cfg: AppConfig, *, full_verify: bool, rebuild: bool) -> dict[str, int]
         }
 
 
-def sync_index(cfg: AppConfig, full_verify: bool = False) -> dict[str, int]:
+def sync_index(
+    cfg: AppConfig, full_verify: bool = False, *, conn: sqlite3.Connection | None = None,
+) -> dict[str, int]:
     """同步新增、变更和删除的文档，完整校验时也重读时间戳未变的文件。"""
-    return _sync(cfg, full_verify=full_verify, rebuild=False)
+    return _sync(cfg, full_verify=full_verify, rebuild=False, conn=conn)
 
 
 def rebuild_index(cfg: AppConfig) -> dict[str, int]:

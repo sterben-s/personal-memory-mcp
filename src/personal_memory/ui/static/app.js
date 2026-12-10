@@ -1952,6 +1952,7 @@
     listSeq: 0,
     docSeq: 0,
     routeSeq: 0,
+    dataVersion: 0,
   };
 
   function paintVaultList() {
@@ -2016,14 +2017,76 @@
       : el("a", { class: cls, href: `#/vault/doc/${enc(card.id)}`, title: card.title }, kids);
   }
 
-  function renderDoc(doc) {
-    const box = $("#vault-detail");
-    const rel = doc.relations || { supersedes: [], superseded_by: [], related: [] };
+  function relatedDocs(items) {
+    if (!items.length) return null;
+    return el("ul", { class: "related" }, items.map((c) => el("li", null,
+      el("a", { class: "related-item", href: `#/vault/doc/${enc(c.id)}` },
+        el("span", { class: "related-kind", text: BUCKET[c.bucket] || c.bucket }),
+        el("span", { text: c.title || c.id }),
+        el("span", { class: "meta", text: [c.project, dashDate(c.date)].filter(Boolean).join(" · ") })))));
+  }
+
+  function legacyDocRelations(doc) {
+    const rel = doc.relations || {};
     const older = [...(rel.supersedes || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)));
     const newer = [...(rel.superseded_by || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)));
     const shownOlder = older.slice(-4);
     const cur = { id: doc.id, title: doc.title, date: (doc.updated_at || "").slice(0, 10) };
+    const related = relatedDocs(rel.related || []);
+    const lineage = older.length || newer.length
+      ? el("ol", { class: "timeline" },
+        older.length > shownOlder.length ? el("li", null, el("div", { class: "tl-node" }, el("span", { class: "tl-dot" }), el("span", { class: "tl-date", text: "…" }), el("span", { class: "tl-title", text: `更早 ${older.length - shownOlder.length} 张` }))) : null,
+        shownOlder.map((c) => el("li", null, timelineNode(c, "old"))),
+        el("li", null, timelineNode(cur, "current")),
+        newer.map((c) => el("li", null, timelineNode(c, "new"))))
+      : el("p", { class: "meta", text: "这条记忆还没有演变链：它既未合并旧卡，也未被新卡取代。" });
 
+    return [
+      el("h2", { class: "section-title" }, "演变与关联脉络", el("span", { class: "meta", text: `前序 ${older.length} · 后继 ${newer.length} · 关联 ${(rel.related || []).length}` })),
+      lineage,
+      related ? el("div", { class: "related-wrap" }, el("p", { class: "meta", text: "关联记忆" }), related) : null,
+    ];
+  }
+
+  function docLinks(doc) {
+    if (!doc.links) return legacyDocRelations(doc);
+
+    const successors = new Map((doc.links.superseded_by || []).map((link) => [link.id, link]));
+    for (const link of doc.relations?.superseded_by || []) {
+      if (!successors.has(link.id)) successors.set(link.id, link);
+    }
+    const groups = [
+      ["outgoing", "关联引用"],
+      ["backlinks", "被以下记忆引用"],
+      ["supersedes", "替代了旧记忆"],
+      ["superseded_by", "已被新记忆替代"],
+    ];
+    const explicitIds = new Set();
+    const sections = [];
+    for (const [key, label] of groups) {
+      const links = key === "superseded_by" ? [...successors.values()] : (doc.links[key] || []);
+      if (!links.length) continue;
+      const rows = links.map((link) => {
+        explicitIds.add(link.id);
+        const kind = key === "outgoing" ? (link.link_type === "wikilink" ? "双链" : "关联") : null;
+        return el("li", null, el("a", { class: "related-item", href: `#/vault/doc/${enc(link.id)}` },
+          el("span", { text: link.title || link.id }),
+          kind ? el("span", { class: `related-kind${link.link_type === "related" ? " warm" : ""}`, text: kind }) : null));
+      });
+      sections.push(el("section", { class: "doc-link-group" },
+        el("h3", { text: label }), el("ul", { class: "related" }, rows)));
+    }
+    const recommendations = relatedDocs((doc.relations?.related || []).filter((c) => !explicitIds.has(c.id)));
+    if (!sections.length) return recommendations ? [el("h2", { class: "section-title", text: "关联记忆" }), recommendations] : null;
+
+    return el("section", { class: "doc-links", "aria-labelledby": "doc-links-heading" },
+      el("h2", { class: "section-title", id: "doc-links-heading", text: "关联脉络" }),
+      sections,
+      recommendations ? el("section", { class: "doc-link-group" }, el("h3", { text: "更多关联记忆" }), recommendations) : null);
+  }
+
+  function renderDoc(doc) {
+    const box = $("#vault-detail");
     const statusText = doc.status === "superseded" ? "已过时" : doc.bucket === "archive" || doc.status === "archived" ? "冷库" : null;
     const actions = el("div", { class: "actions" });
     const addAction = (kind, label, confirmation) => {
@@ -2037,21 +2100,6 @@
     if (doc.can_supersede) addAction("supersede", "标记过时", "确定标记过时？这条记忆将退出正常召回。");
     if (doc.can_archive) addAction("archive", "归档至冷库", "确定将这条记忆移至冷库？之后可从冷库捞回。");
     if (doc.can_reactivate) addAction("reactivate", "从冷库捞回");
-
-    const lineage = older.length || newer.length
-      ? el("ol", { class: "timeline" },
-        older.length > shownOlder.length ? el("li", null, el("div", { class: "tl-node" }, el("span", { class: "tl-dot" }), el("span", { class: "tl-date", text: "…" }), el("span", { class: "tl-title", text: `更早 ${older.length - shownOlder.length} 张` }))) : null,
-        shownOlder.map((c) => el("li", null, timelineNode(c, "old"))),
-        el("li", null, timelineNode(cur, "current")),
-        newer.map((c) => el("li", null, timelineNode(c, "new"))))
-      : el("p", { class: "meta", text: "这条记忆还没有演变链：它既未合并旧卡，也未被新卡取代。" });
-
-    const related = (rel.related || []).length
-      ? el("ul", { class: "related" }, rel.related.map((c) => el("li", null, el("a", { class: "related-item", href: `#/vault/doc/${enc(c.id)}` },
-        el("span", { class: "related-kind", text: BUCKET[c.bucket] || c.bucket }),
-        el("span", { text: c.title || c.id }),
-        el("span", { class: "meta", text: [c.project, dashDate(c.date)].filter(Boolean).join(" · ") })))))
-      : null;
 
     fill(box,
       metaLine([
@@ -2068,9 +2116,7 @@
       (doc.tags || []).length ? el("div", { class: "tags" }, doc.tags.slice(0, 10).map((t) => el("span", { class: "tag", text: t }))) : null,
       el("hr", { class: "reader-rule" }),
       el("div", { class: "prose" }, renderMarkdown(doc.body || "（正文为空）")),
-      el("h2", { class: "section-title" }, "演变与关联脉络", el("span", { class: "meta", text: `前序 ${older.length} · 后继 ${newer.length} · 关联 ${(rel.related || []).length}` })),
-      lineage,
-      related ? el("div", { class: "related-wrap" }, el("p", { class: "meta", text: "关联记忆" }), related) : null,
+      docLinks(doc),
       actions.childElementCount ? actions : null,
     );
   }
@@ -2079,27 +2125,39 @@
     if (Vault.writing.has(doc.id) || (confirmation && !window.confirm(confirmation))) return;
     Vault.writing.add(doc.id);
     setBusy(actions.querySelectorAll("button"), true);
+    let result;
     try {
-      const result = await postJSON("/api/doc/" + kind, { id: doc.id });
-      Vault.docs.set(doc.id, { ...result.doc, relations: doc.relations });
-      Vault.rels.clear();
-      state.relations = null;
-      Vault.loadedKey = null;
-      Vault.listSeq++;
-      toast(result.message);
+      result = await postJSON("/api/doc/" + kind, { id: doc.id });
     } catch (err) {
       toast("操作未完成", err.message, true);
-      return;
     } finally {
       Vault.writing.delete(doc.id);
       setBusy(actions.querySelectorAll("button"), false);
-      if (!actions.isConnected && currentRoom === "vault" && Vault.selected === doc.id && Vault.mode === "list") {
-        renderDoc(Vault.docs.get(doc.id) || doc);
-      }
     }
-    if (currentRoom === "vault" && Vault.mode === "list") {
-      if (Vault.selected === doc.id) await openDoc(doc.id);
-      await loadVaultList();
+    const selected = Vault.selected;
+    const reading = currentRoom === "vault" && Vault.mode === "list";
+    if (!result) {
+      if (reading && !actions.isConnected && Vault.docs.get(selected)?.id === doc.id) await openDoc(selected);
+      return;
+    }
+
+    // 文档可能出现在其他详情的关联里，失效整个库藏缓存及写入前发出的读取。
+    Vault.dataVersion++;
+    Vault.docs.clear();
+    Vault.rels.clear();
+    state.relations = null;
+    Vault.loadedKey = null;
+    Vault.listSeq++;
+    toast(result.message);
+    if (reading) {
+      const moved = selected === doc.rel_path && result.doc?.rel_path !== doc.rel_path;
+      if (moved && location.hash === `#/vault/doc/${enc(selected)}`) {
+        history.replaceState(history.state, "", `#/vault/doc/${enc(doc.id)}`);
+      }
+      if (selected) await openDoc(moved ? doc.id : selected);
+      if (currentRoom === "vault" && Vault.mode === "list") await loadVaultList();
+    } else if (currentRoom === "vault") {
+      await showLineage();
     }
     refreshOverview().catch(() => {});
   }
@@ -2109,14 +2167,16 @@
     paintVaultList();
     const box = $("#vault-detail");
     const my = ++Vault.docSeq;
+    const version = Vault.dataVersion;
     let doc = Vault.docs.get(id);
     if (!doc) {
       fill(box, el("p", { class: "skeleton", text: "正在展开这条记忆…" }));
       try {
         doc = (await getJSON(`doc?id=${enc(id)}`)).doc;
+        if (version !== Vault.dataVersion) return;
         Vault.docs.set(id, doc);
       } catch (err) {
-        if (my === Vault.docSeq) fill(box, el("div", { class: "reader-empty" }, "没能打开这条记忆。", el("span", { class: "meta", text: err.message })));
+        if (version === Vault.dataVersion && my === Vault.docSeq) fill(box, el("div", { class: "reader-empty" }, "没能打开这条记忆。", el("span", { class: "meta", text: err.message })));
         return;
       }
     }
@@ -2154,6 +2214,7 @@
   }
 
   async function showLineage() {
+    const version = Vault.dataVersion;
     const key = Vault.project || "";
     const box = $("#lineage-chains");
     const select = $("#lineage-project");
@@ -2163,11 +2224,13 @@
       try {
         rel = await getJSON(`relations${key ? `?project=${enc(key)}` : ""}`);
       } catch (err) {
-        if (Vault.project === key) fill(box, el("li", { class: "list-more", text: err.message }));
+        if (version === Vault.dataVersion && Vault.project === key) fill(box, el("li", { class: "list-more", text: err.message }));
         return;
       }
     }
+    if (version !== Vault.dataVersion) return;
     Vault.rels.set(key, rel);
+    if (!key) state.relations = rel;
     if (currentRoom !== "vault" || Vault.mode !== "lineage" || Vault.project !== key) return;
     if (rel.index_error) toast("索引刷新失败", rel.index_error);
     const projects = (state.relations && state.relations.projects) || rel.projects || [];
@@ -2217,12 +2280,13 @@
 
   async function showVault(parts) {
     const my = ++Vault.routeSeq;
+    const ref = parts[0] === "doc" ? parts[1] : null;
     if (parts[0] === "lineage") {
       Vault.mode = "lineage";
       Vault.project = parts[1] || "";
     } else {
       Vault.mode = "list";
-      if (parts[0] === "doc" && parts[1]) Vault.selected = parts[1];
+      if (ref) Vault.selected = ref;
     }
     paintVaultBar();
     await ready;
@@ -2232,9 +2296,19 @@
     if (Vault.mode === "lineage") { await showLineage(); return; }
     await loadVaultList();
     if (my !== Vault.routeSeq || currentRoom !== "vault") return;
-    const target = parts[0] === "doc" && parts[1] ? parts[1] : Vault.selected || (Vault.items[0] && Vault.items[0].id);
-    if (target) await openDoc(target);
-    else fill($("#vault-detail"), el("div", { class: "reader-empty", text: "选择左侧一条记忆，在这里静读。" }));
+    const target = ref || Vault.selected || Vault.items[0]?.id;
+    if (!target) {
+      fill($("#vault-detail"), el("div", { class: "reader-empty", text: "选择左侧一条记忆，在这里静读。" }));
+      return;
+    }
+    await openDoc(target);
+    if (ref && my === Vault.routeSeq && currentRoom === "vault") {
+      const reader = $("#vault-detail");
+      const top = reader.getBoundingClientRect().top;
+      if (top < $(".room-bar").getBoundingClientRect().bottom || top >= window.innerHeight) {
+        reader.scrollIntoView({ block: "start" });
+      }
+    }
   }
 
   $$("#vault-cats .seg-item").forEach((b) => b.addEventListener("click", () => {
@@ -2632,6 +2706,32 @@
     return el("span", { class: `state state-${kind}`, text });
   }
 
+  function embeddingHealth(embedding) {
+    const { enabled, provider, model, embedded_count: cached, total_docs: total } = embedding || {};
+    const mode = { local: "本地离线 ONNX", "openai-compatible": "兼容接口" }[provider] || "—";
+    const validCounts = Number.isFinite(cached) && cached >= 0 && Number.isFinite(total) && total >= 0;
+    const percent = validCounts && total > 0 ? cached / total * 100 : 0;
+    const coverage = validCounts && Number.isFinite(percent)
+      ? `${num(cached)} / ${num(total)}（${Number(percent.toFixed(1))}%）`
+      : "—";
+    const command = el("code", { text: "personal-memory embed" });
+    const hint = !embedding ? "当前服务未提供向量状态。"
+      : !enabled ? ["启用后可运行 ", command, " 构建索引。"]
+        : !validCounts ? null
+          : cached < total ? ["运行 ", command, " 补齐向量索引。"]
+            : total === 0 ? "暂无已索引文档。" : null;
+
+    return el("section", { class: "embedding-health", "aria-labelledby": "embedding-health-heading" },
+      el("div", { class: "embedding-head" },
+        el("h2", { class: "section-title", id: "embedding-health-heading", text: "语义混合检索" }),
+        stateTag(enabled ? "ok" : "warn", enabled ? "已开启" : "未开启")),
+      el("dl", { class: "embedding-details" },
+        el("div", null, el("dt", { text: "后端" }), el("dd", { text: mode })),
+        el("div", null, el("dt", { text: "模型" }), el("dd", { text: model || "—" })),
+        el("div", null, el("dt", { text: "向量覆盖率" }), el("dd", { text: coverage }))),
+      hint ? el("p", { class: "embedding-hint" }, hint) : null);
+  }
+
   function renderHealth() {
     const box = $("#health-reader");
     const ov = state.overview;
@@ -2666,6 +2766,8 @@
         el("div", { class: "stat" }, el("span", { class: "stat-label", text: "待审提案" }),
           el("span", { class: "stat-value", text: two(pendingProposals().length) }),
           el("span", { class: "stat-sub", text: pendingProposals().length ? "前往提案静室审阅" : "已清零" }))),
+
+      embeddingHealth(ov.embedding),
 
       el("h2", { class: "section-title", text: "历史倒序回溯" }),
       el("div", { class: "progress-row" },
@@ -2845,6 +2947,8 @@
 
   Sky.resize();
   const ready = Promise.allSettled([refreshOverview(), refreshProposals(), refreshReports()]);
-  getJSON("relations").then((data) => { state.relations = data; }).catch(() => {});
+  getJSON("relations").then((data) => {
+    if (Vault.dataVersion === 0 && !state.relations) state.relations = data;
+  }).catch(() => {});
   route();
 })();

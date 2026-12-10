@@ -28,6 +28,7 @@ from personal_memory.index import (
     upsert_document,
 )
 from personal_memory.index.indexer import record_project_search_hits
+from personal_memory.index.links import get_document_links
 from personal_memory.models import CHINA_TZ, is_expired, now_iso, validate_valid_until
 from personal_memory.storage.markdown_io import atomic_write_text, make_summary, parse_markdown_file, serialize_document, slugify_filename
 from personal_memory.storage.repo import (
@@ -40,6 +41,7 @@ from personal_memory.storage.repo import (
 )
 
 _READ_MAX_CHARS = 6000
+_READ_MAX_TOKENS = 6400
 CORE_SUMMARY_MAX_CHARS = 800
 _CORE_SUMMARY_MAX_CHARS = CORE_SUMMARY_MAX_CHARS
 _DECISION_SUMMARY_MAX_CHARS = 140
@@ -382,11 +384,28 @@ def _read_content(body: str, rel_path: str) -> str:
     return body[:end].rstrip() + notice
 
 
+def _attach_read_links(payload: dict, conn: sqlite3.Connection) -> None:
+    """只用剩余预算附加链接，不改动原有正文或元数据。"""
+    if _estimate_tokens(payload) >= _READ_MAX_TOKENS:
+        return
+    links = get_document_links(conn, payload["id"])
+    payload["links"] = {group: [] for group in links}
+    if _estimate_tokens(payload) > _READ_MAX_TOKENS:
+        del payload["links"]
+        return
+    for group, rows in links.items():
+        selected = payload["links"][group]
+        for row in rows:
+            selected.append({key: row[key] for key in ("id", "rel_path", "title", "link_type")})
+            if _estimate_tokens(payload) > _READ_MAX_TOKENS:
+                selected.pop()
+                break
+
+
 def memory_read(cfg: AppConfig, id_or_path: str) -> dict:
     """按 ID 或相对路径读取记忆，并在同一事务记录访问和冷层唤醒。"""
-    for attempt in range(2):
-        if attempt:
-            sync_index(cfg)
+    for _ in range(2):
+        sync_index(cfg)
         with open_db(cfg) as conn, transaction(conn):
             row = get_document_row(conn, id_or_path)
             if row is None:
@@ -407,19 +426,22 @@ def memory_read(cfg: AppConfig, id_or_path: str) -> dict:
                 row = get_document_row(conn, doc.id)
 
             hit_count = record_access(conn, row["id"], reactivated=reactivated)
-            return {
+            payload = {
                 **{key: row[key] for key in ("id", "rel_path", "bucket", "title", "tier", "status", "project")},
                 "tags": json.loads(row["tags_json"]),
                 "hit_count": hit_count,
                 "reactivated": reactivated,
                 "content": _read_content(row["body"], row["rel_path"]),
             }
+            _attach_read_links(payload, conn)
+            return payload
     raise FileNotFoundError(f"找不到记忆：{id_or_path}")
 
 
 def memory_write(
     cfg: AppConfig, target: str, title: str, content: str, salience: float = 0.6,
     tags: list[str] | None = None, project: str = "", source_agent: str = "", valid_until: str | None = None,
+    related_ids: list[str] | None = None,
 ) -> dict:
     """写入 Markdown 并立即更新索引，核心变更一律转换为待审提案。"""
     deadline = "" if valid_until is None else validate_valid_until(valid_until)
@@ -429,12 +451,15 @@ def memory_write(
     project = _safe_project(project)
     tags = [_safe_text(tag) for tag in tags] if tags is not None else None
     source_agent = _safe_agent(source_agent)
+    if related_ids is not None and (not isinstance(related_ids, list) or not all(isinstance(ref, str) for ref in related_ids)):
+        raise ValueError("related_ids 必须是字符串数组。")
+    related = list(dict.fromkeys(value for ref in related_ids or [] if (value := _safe_text(ref).strip())))
     repo = cfg.memory_repo
     if target == "core":
         from personal_memory.dream.lock import DreamLock
 
         with DreamLock(repo, purpose="harvest"), open_db(cfg) as conn, transaction(conn):
-            path = append_core_proposal(repo, title, content, source_agent, tags, valid_until=deadline)
+            path = append_core_proposal(repo, title, content, source_agent, tags, valid_until=deadline, related_ids=related)
         rel_path = to_rel_posix(repo, path)
         return {
             "status": "queued_for_approval", "id": None, "rel_path": rel_path,
@@ -445,11 +470,13 @@ def memory_write(
         with open_db(cfg) as conn, transaction(conn):
             doc, path = upsert_project_note(
                 repo, project.strip(), title, content, salience, tags, source_agent, valid_until=valid_until,
+                related_ids=related,
             )
             _index_file(conn, path, doc.rel_path, doc.bucket)
     else:
         writer = write_inbox_note if target == "inbox" else write_episodic_note
-        doc, path = writer(repo, title, content, salience, tags, project, source_agent, valid_until=deadline)
+        doc, path = writer(repo, title, content, salience, tags, project, source_agent, valid_until=deadline,
+                           related_ids=related)
         with open_db(cfg) as conn, transaction(conn):
             _index_file(conn, path, doc.rel_path, doc.bucket)
 

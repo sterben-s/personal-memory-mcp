@@ -54,13 +54,16 @@ def create_server(cfg: AppConfig) -> MCPServer:
     def memory_write(
         target: Literal["inbox", "project", "episodic", "core"], title: str, content: str,
         salience: float = 0.6, tags: list[str] | None = None, project: str = "", source_agent: str = "",
-        valid_until: str | None = None,
+        valid_until: str | None = None, related_ids: list[str] | None = None,
     ) -> ToolResponse:
         """写入记忆或追加项目背景，核心层写入转为待审批提案。
 
         临时事项可提供 YYYY-MM-DD 或 ISO 时间戳。空字符串表示长期有效，省略则保留已有项目卡的有效期。
+        可用 related_ids 关联已知记忆 ID。
         """
-        return _tool_result(tools.memory_write(cfg, target, title, content, salience, tags, project, source_agent, valid_until))
+        return _tool_result(tools.memory_write(
+            cfg, target, title, content, salience, tags, project, source_agent, valid_until, related_ids,
+        ))
 
     @server.tool(structured_output=True)
     def memory_deep_recall(query: str, top_k: int | None = None) -> ToolResponse:

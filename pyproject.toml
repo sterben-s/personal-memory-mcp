@@ -28,6 +28,7 @@ Repository = "https://github.com/sterben-s/personal-memory-mcp"
 Issues = "https://github.com/sterben-s/personal-memory-mcp/issues"
 
 [project.optional-dependencies]
+embed = ["fastembed>=0.6.0", "numpy>=1.26.0"]
 dream = [
     "openai>=1.60.0",
 ]

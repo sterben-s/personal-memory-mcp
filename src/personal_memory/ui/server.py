@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -27,7 +28,9 @@ from personal_memory.config import AppConfig
 from personal_memory.dream import DreamLock, DreamLockError
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index.db import open_db, transaction
+from personal_memory.index.embeddings import get_embedding_stats
 from personal_memory.index.indexer import get_document_row, record_project_search_hits, sync_index
+from personal_memory.index.links import get_document_links
 from personal_memory.index.search import search_memories
 from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
 from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, now_iso
@@ -407,6 +410,7 @@ def build_overview(
             "backfill": remaining,
             "pending_proposals": len(pending),
         }
+        overview["embedding"] = get_embedding_stats(conn, cfg)
         first_day, last_day = conn.execute(
             "SELECT MIN(substr(created_at, 1, 10)), MAX(substr(created_at, 1, 10)) FROM documents "
             "WHERE bucket = 'daily' OR (bucket = 'archive' AND id GLOB 'daily_*')"
@@ -477,7 +481,7 @@ _REPORT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-(weekly|monthly))?-dream-repo
 _REPORT_SUFFIX = {"daily": "-dream-report.md", "weekly": "-weekly-dream-report.md", "monthly": "-monthly-dream-report.md"}
 _REPORT_LABEL = {"daily": "晨报", "weekly": "周梦", "monthly": "月梦"}
 _REPORT_ORDER = {"daily": 0, "weekly": 1, "monthly": 2}
-_REPORT_MAX_BYTES = 512 * 1024
+_REPORT_MAX_BYTES = 2 * 1024 * 1024
 
 
 def list_reports(cfg: AppConfig) -> dict[str, Any]:
@@ -492,10 +496,8 @@ def list_reports(cfg: AppConfig) -> dict[str, Any]:
             try:
                 safe_repo_path(cfg.memory_repo, f"logs/{path.name}")
                 size = path.stat().st_size
-                if size > _REPORT_MAX_BYTES:
-                    head = ""
-                else:
-                    head = redact_text(path.read_text(encoding="utf-8-sig", errors="replace"))[0][:200]
+                with path.open("rb") as report:
+                    head = redact_text(report.read(4096).decode("utf-8-sig", errors="replace"))[0][:200]
             except OSError:
                 continue
             first_line = next((line for line in head.splitlines() if line.strip()), "")
@@ -516,9 +518,12 @@ def read_report(cfg: AppConfig, date: str, kind: str = "daily") -> dict[str, Any
     path = safe_repo_path(cfg.memory_repo, f"logs/{date}{_REPORT_SUFFIX[kind]}")
     if not path.is_file():
         raise FileNotFoundError("该日期没有晨报。")
-    if path.stat().st_size > _REPORT_MAX_BYTES:
-        raise RequestError(413, "晨报文件过大，暂不在控制台展示。")
-    return {"date": date, "kind": kind, "content": normalize_lf(path.read_text(encoding="utf-8-sig"))}
+    with path.open("rb") as report:
+        raw = report.read(_REPORT_MAX_BYTES + 1)
+    truncated = len(raw) > _REPORT_MAX_BYTES
+    decoder = codecs.getincrementaldecoder("utf-8-sig")()
+    content = decoder.decode(raw[:_REPORT_MAX_BYTES], final=not truncated)
+    return {"date": date, "kind": kind, "content": normalize_lf(content), "truncated": truncated}
 
 
 # ====================================================================== 记忆读取
@@ -613,7 +618,10 @@ def read_doc(cfg: AppConfig, ref: str) -> dict[str, Any]:
     with open_db(cfg) as conn, transaction(conn, immediate=False):
         stat = conn.execute("SELECT hit_count FROM access_stats WHERE doc_id = ?", (doc.id,)).fetchone()
         payload = _doc_payload(doc, int(stat[0]) if stat else 0)
-        payload["relations"] = _doc_relations(doc, _relation_rows(cfg, conn))
+        existing = _relation_rows(cfg, conn)
+        payload["relations"] = _doc_relations(doc, existing)
+        payload["links"] = {group: [row for row in rows if row["id"] in existing]
+                            for group, rows in get_document_links(conn, doc.id).items()}
     return {"doc": payload}
 
 

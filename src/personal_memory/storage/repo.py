@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -292,6 +293,7 @@ def write_inbox_note(
     session_id: str = "",
     *,
     valid_until: str = "",
+    related_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path]:
     """无锁原子写入独立 UUID 碎片到 inbox/pending/。"""
     now = datetime.now(CHINA_TZ)
@@ -308,8 +310,9 @@ def write_inbox_note(
     if session_id:
         extra["session_id"] = session_id
 
+    doc_id = f"inb_{now:%Y%m%d}_{uid}"
     doc = MemoryDocument(
-        id=f"inb_{now.strftime('%Y%m%d')}_{uid}",
+        id=doc_id,
         rel_path=rel_path,
         bucket="inbox",
         title=title.strip() or "未命名碎片",
@@ -325,6 +328,7 @@ def write_inbox_note(
         updated_at=ts,
         extra_meta=extra,
         valid_until=valid_until,
+        related_ids=list(dict.fromkeys(ref for ref in related_ids or [] if ref != doc_id)),
     )
     atomic_write_text(target, serialize_document(doc))
     return doc, target
@@ -341,10 +345,12 @@ def write_episodic_note(
     supersedes: list[str] | None = None,
     *,
     valid_until: str = "",
+    related_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path]:
     """写入一条结构化情景记忆到 episodic/。"""
     doc, path, _ = write_episodic_note_with_bytes(
         repo_root, title, content, salience, tags, project, source_agent, supersedes, valid_until=valid_until,
+        related_ids=related_ids,
     )
     return doc, path
 
@@ -363,6 +369,7 @@ def write_episodic_note_with_bytes(
     updated_at: str | None = None,
     extra_meta: dict[str, Any] | None = None,
     valid_until: str = "",
+    related_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path, bytes]:
     """写入情景记忆，并返回实际交给原子写的字节。"""
     now = datetime.now(CHINA_TZ)
@@ -374,8 +381,9 @@ def write_episodic_note_with_bytes(
     target = repo_root / "episodic" / filename
     rel_path = f"episodic/{filename}"
 
+    doc_id = f"mem_{day_prefix.replace('-', '')}_{uid}"
     doc = MemoryDocument(
-        id=f"mem_{day_prefix.replace('-', '')}_{uid}",
+        id=doc_id,
         rel_path=rel_path,
         bucket="episodic",
         title=title.strip() or "未命名记忆",
@@ -392,6 +400,7 @@ def write_episodic_note_with_bytes(
         updated_at=updated_at or ts,
         extra_meta=dict(extra_meta or {}),
         valid_until=valid_until,
+        related_ids=list(dict.fromkeys(ref for ref in related_ids or [] if ref != doc_id)),
     )
     return doc, target, atomic_write_text(target, serialize_document(doc))
 
@@ -456,10 +465,12 @@ def upsert_project_note(
     source_agent: str = "unknown",
     *,
     valid_until: str | None = None,
+    related_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path]:
     """新增或增量追加项目跨端背景卡（projects/<project-slug>.md）。"""
     doc, path, _ = upsert_project_note_with_bytes(
         repo_root, project, title, content, salience, tags, source_agent, valid_until=valid_until,
+        related_ids=related_ids,
     )
     return doc, path
 
@@ -519,6 +530,7 @@ def upsert_project_note_with_bytes(
     timestamp: str | None = None,
     historical_at: str | None = None,
     valid_until: str | None = None,
+    related_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path, bytes]:
     """更新项目背景卡；已有卡片的回溯更新只追加历史，不修改元数据。"""
     rel_path = project_note_rel_path(repo_root, project, title)
@@ -542,6 +554,8 @@ def upsert_project_note_with_bytes(
         existing.updated_at = ts
         existing.salience = max(existing.salience, max(0.1, min(1.0, float(salience))))
         existing.tags = sorted(set(existing.tags) | set(tags or []))
+        if related_ids:
+            existing.related_ids = list(dict.fromkeys(ref for ref in [*existing.related_ids, *related_ids] if ref != existing.id))
         existing.status = "active"
         if valid_until is not None:
             existing.valid_until = valid_until
@@ -563,6 +577,7 @@ def upsert_project_note_with_bytes(
         source_agent=source_agent.strip() or "unknown",
         tags=sorted(set(tags or []) | {"project"}),
         valid_until=valid_until or "",
+        related_ids=list(dict.fromkeys(ref for ref in related_ids or [] if ref != f"proj_{proj_slug}")),
         created_at=historical_at or ts,
         updated_at=historical_at or ts,
     )
@@ -580,10 +595,12 @@ def append_core_proposal(
     *,
     valid_until: str = "",
     mode: str = "append",
+    related_ids: list[str] | None = None,
 ) -> Path:
     """将核心层变更转为待人工审批提案。"""
     path, _ = append_core_proposal_with_bytes(
         repo_root, title, content, source_agent, tags, target_file, reason, valid_until=valid_until, mode=mode,
+        related_ids=related_ids,
     )
     return path
 
@@ -604,6 +621,7 @@ def append_core_proposal_with_bytes(
     valid_until: str = "",
     mode: str = "append",
     source_body_hash: str = "",
+    related_ids: list[str] | None = None,
 ) -> tuple[Path, bytes]:
     """追加待审批提案，并返回实际交给原子写的字节。"""
     if mode not in _PROPOSAL_MODES:
@@ -612,6 +630,7 @@ def append_core_proposal_with_bytes(
         raise ValueError("原正文指纹无效。")
     source_version = f"- **原正文指纹**：{source_body_hash}\n" if source_body_hash else ""
     deadline = f"- **建议有效期**：{validate_valid_until(valid_until)}\n" if valid_until else ""
+    links = f"- **关联记忆 ID**：{json.dumps(related_ids, ensure_ascii=False)}\n" if related_ids else ""
     if target_file not in SEED_CORE_FILES:
         raise ValueError("目标文件不在核心文件白名单中。")
     now = now or datetime.now(CHINA_TZ)
@@ -640,7 +659,7 @@ def append_core_proposal_with_bytes(
         f"- **提案 ID**：`{proposal_id}`\n"
         f"- **目标文件**：`{target_file}`\n"
         f"- **合并模式**：{_PROPOSAL_MODES[mode]}\n{source_version}"
-        f"- **原因**：{' '.join(reason.split())}\n{deadline}\n"
+        f"- **原因**：{' '.join(reason.split())}\n{deadline}{links}\n"
         f"### 建议内容\n\n{suggestion}\n"
     )
 
@@ -722,6 +741,13 @@ def _proposal_entries(repo_root: Path) -> Iterator[tuple[dict[str, Any], str, tu
                 "title": heading[1].strip(), "reason": reason, "suggested_markdown": suggestion,
                 "created_at": fields.get("提出时间", "").strip(), "status": state[1],
             }
+            if raw_links := fields.get("关联记忆 ID"):
+                try:
+                    refs = json.loads(raw_links)
+                except ValueError:
+                    refs = None
+                if isinstance(refs, list):
+                    entry["related_ids"] = [ref for ref in refs if isinstance(ref, str)]
             if deadline := fields.get("建议有效期"):
                 entry["valid_until"] = deadline
             if source_body_hash := fields.get("原正文指纹"):
@@ -814,8 +840,11 @@ def resolve_core_proposal(
             )
             if f"\n\n{item}\n\n" not in f"\n\n{doc.body.rstrip()}\n\n":
                 new_body = "\n\n".join(part for part in (doc.body.rstrip(), item) if part)
-        if new_body is not None:
-            doc.body = new_body
+        links = list(dict.fromkeys(ref for ref in [*doc.related_ids, *entry.get("related_ids", [])] if ref != doc.id))
+        if new_body is not None or links != doc.related_ids:
+            if new_body is not None:
+                doc.body = new_body
+            doc.related_ids = links
             doc.updated_at = now_iso()
             core_written = atomic_write_text(target, serialize_document(doc))
 

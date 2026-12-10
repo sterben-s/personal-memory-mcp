@@ -127,7 +127,7 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
         _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 3:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 5:
             with transaction(conn):
                 # 在写锁内二次核对，避免多进程同时迁移旧库。
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -146,7 +146,28 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
                             last_hit TEXT NOT NULL
                         )
                     """)
-                    conn.execute("PRAGMA user_version = 3")
+                if version < 4:
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS document_links (
+                            src_id    TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                            dst_id    TEXT NOT NULL,
+                            link_type TEXT NOT NULL,
+                            raw_ref   TEXT NOT NULL DEFAULT '',
+                            PRIMARY KEY (src_id, dst_id, link_type)
+                        )
+                    """)
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_document_links_dst ON document_links(dst_id)")
+                if version < 5:
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS embedding_cache_profile (
+                            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                            model_key TEXT NOT NULL,
+                            dim INTEGER NOT NULL CHECK (dim > 0)
+                        )
+                    """)
+                    # 首次同步重算受围栏解析修正影响的边，旧向量暂留，待下次构建替换。
+                    conn.execute("UPDATE documents SET file_mtime_ns = -1")
+                    conn.execute("PRAGMA user_version = 5")
     except BaseException:
         conn.close()
         raise
