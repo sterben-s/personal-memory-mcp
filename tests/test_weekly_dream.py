@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from http.client import HTTPResponse
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -11,11 +13,13 @@ import pytest
 from personal_memory import cli
 from personal_memory.config import AppConfig
 from personal_memory.dream import DreamLock, MockLLMClient, run_dream
+from personal_memory.dream.llm_client import DeepSeekClient, estimate_prompt_tokens
+from personal_memory.dream.monthly import run_monthly_dream
 from personal_memory.dream.weekly import run_weekly_dream
 from personal_memory.index import get_document_row, open_db
 from personal_memory.models import CHINA_TZ
 from personal_memory.storage.git_ops import ensure_git_repo, git_worktree_status, run_git
-from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file
+from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document
 from personal_memory.storage.repo import (
     init_memory_repo, list_pending_proposals, upsert_daily_digest_with_bytes, upsert_project_note,
     write_episodic_note_with_bytes, write_inbox_note,
@@ -122,6 +126,128 @@ def test_weekly_merges_projects_and_episodes_and_only_proposes_core(weekly_fixtu
     assert result["status"] == "success" and result["updated"] == ["projects/alpha.md"], result
     assert "第二个现场" in (repo / "projects/alpha.md").read_text(encoding="utf-8")
     assert parse_markdown_file(repo / "projects/alpha-alias.md", "projects/alpha-alias.md", "projects")[0].status == "superseded"
+
+
+def test_weekly_blocks_later_requests_after_truncated_http_200_without_length(weekly_fixture, monkeypatch):
+    from personal_memory.dream import llm_client
+
+    cfg, _, episode_paths, _ = weekly_fixture
+    cfg.dream.base_url = "http://127.0.0.1/v1"
+    cfg.dream.api_key_file = cfg.memory_repo.parent / "fixture-key"
+    monkeypatch.delenv(cfg.dream.api_key_env, raising=False)
+    cfg.dream.max_tokens_per_run = 90_000
+    attempts, waits = [], []
+    before = [path.read_bytes() for path in episode_paths]
+
+    class Opener:
+        def open(self, request, timeout):
+            attempts.append(json.loads(request.data))
+            body = b'{"usage":{"total_tokens":' if len(attempts) == 1 else json.dumps({
+                "usage": {"total_tokens": 80_000},
+                "choices": [{"message": {"content": json.dumps(_overview())}}],
+            }).encode()
+            wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body
+            response = HTTPResponse(type("Socket", (), {"makefile": lambda self, *args: BytesIO(wire)})())
+            response.begin()
+            return response
+
+    monkeypatch.setattr(llm_client, "build_opener", lambda *args: Opener())
+    client = llm_client.DeepSeekClient(cfg, sleep_fn=waits.append)
+    report = run_weekly_dream(cfg, now=_NOW, llm_client=client)
+    assert len(attempts) == 1 and not waits
+    first = attempts[0]
+    reserved = first["max_tokens"] + llm_client.estimate_prompt_tokens(*(msg["content"] for msg in first["messages"]))
+    assert report["status"] == "failed" and report["tokens_used"] == client.tokens_used == reserved < 90_000
+    assert any("停止本轮" in issue for issue in report["issues"])
+    assert [path.read_bytes() for path in episode_paths] == before
+    with pytest.raises(llm_client.TokenBudgetExceeded):
+        client.complete("范围", "不得发送。")
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize(("run_dream_period", "period"), [
+    (run_weekly_dream, "weekly"),
+    (run_monthly_dream, "monthly"),
+], ids=["weekly", "monthly"])
+def test_periodic_dream_skips_episodes_to_preserve_overview_budget(weekly_fixture, monkeypatch, run_dream_period, period):
+    cfg, _, episode_paths, _ = weekly_fixture
+    cfg.dream.api_key_file = cfg.memory_repo.parent / "fixture-key"
+    monkeypatch.delenv(cfg.dream.api_key_env, raising=False)
+    preview = run_dream_period(cfg, now=_NOW, dry_run=True)["preview"]
+    batch, = preview["episodic_batches"]
+    # 两项输入之外只够一个满额输出。若先发情景请求，全景只剩输入额度。
+    cfg.dream.max_tokens_per_run = batch["input_tokens"] + preview["overview_input_tokens"] + 16_384
+    before = [path.read_bytes() for path in episode_paths]
+    requests = []
+
+    def transport(request, timeout):
+        payload = json.loads(request.data)
+        system, user = (message["content"] for message in payload["messages"])
+        is_overview = "daily" in json.loads(user)
+        requests.append((is_overview, payload["max_tokens"]))
+        if is_overview:
+            content = {f"{period}_narrative": _NARRATIVE, "project_merges": [], "project_updates": [], "core_proposals": []}
+        else:
+            content = {"merged_episodic": []}
+        return json.dumps({
+            "usage": {"total_tokens": estimate_prompt_tokens(system, user) + payload["max_tokens"]},
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(content)}}],
+        }).encode("utf-8")
+
+    client = DeepSeekClient(cfg, transport=transport)
+    report = run_dream_period(cfg, now=_NOW, llm_client=client)
+
+    assert requests == [(True, 16_384)], report["issues"]
+    assert report["status"] == "partial", report
+    assert report["model_calls"] == 1 and not report["episodic_merges"]
+    assert any("已保留全景整理的模型预算" in issue for issue in report["issues"])
+    report_path = cfg.memory_repo / report["report_path"]
+    assert report_path.name == f"2030-06-15-{period}-dream-report.md"
+    assert _NARRATIVE in report_path.read_text(encoding="utf-8")
+    assert [path.read_bytes() for path in episode_paths] == before
+
+
+def test_daily_updates_main_card_through_weekly_long_alias_chain(memory_cfg):
+    repo = memory_cfg.memory_repo
+    first_name = "fixture-" + "a" * 48 + "-first"
+    second_name = "fixture-" + "a" * 48 + "-second"
+    first, first_path = upsert_project_note(repo, first_name, "第一别名", "同一交付的第一份背景。")
+    second, second_path = upsert_project_note(repo, second_name, "第二别名", "同一交付的第二份背景。")
+    main, main_path = upsert_project_note(repo, "fixture-main", "最终主卡", "同一交付的主记录。")
+
+    for primary, alias in ((second, first), (main, second)):
+        weekly = MockLLMClient([(_overview(project_merges=[{
+            "primary_id": primary.id, "secondary_ids": [alias.id], "title": "合并背景",
+            "content": "同一交付使用统一主卡。", "reason": "交付地点和目标相同。",
+        }]), 25)])
+        result = run_weekly_dream(memory_cfg, now=_NOW, llm_client=weekly)
+        assert result["status"] == "success" and len(result["project_merges"]) == 1, result
+
+    aliases_before = [path.read_bytes() for path in (first_path, second_path)]
+    _, pending = write_inbox_note(repo, "别名后续工作", "把范围扩展到第二现场。", project=first_name)
+    nightly = MockLLMClient([({"episodic_items": [], "daily_summary": "", "project_updates": [
+        {"project": first_name, "title": "范围更新", "content": "验收范围含第二现场。"},
+    ], "discarded_count": 0, "core_proposals": []}, 40)])
+    result = run_dream(memory_cfg, now=_NOW, skip_harvest=True, llm_client=nightly)
+    assert (result["status"], result["inbox_consumed"], result["updated"]) == ("success", 1, [main.rel_path]), result
+    assert not pending.exists()
+    updated, _ = parse_markdown_file(main_path, main.rel_path, "projects")
+    assert (updated.id, updated.project) == (main.id, main.project) and "验收范围含第二现场" in updated.body
+    assert [path.read_bytes() for path in (first_path, second_path)] == aliases_before
+
+
+def test_long_project_rejects_redirect_without_target_merge_record(memory_cfg):
+    repo = memory_cfg.memory_repo
+    name = "fixture-" + "a" * 48 + "-alias"
+    source, source_path = upsert_project_note(repo, name, "长别名", "独立项目。")
+    target, target_path = upsert_project_note(repo, "fixture-other", "另一项目", "不得覆盖。")
+    source.status = "superseded"
+    source.extra_meta.update(superseded_by=target.id, superseded_by_path=target.rel_path)
+    atomic_write_text(source_path, serialize_document(source))
+    before = target_path.read_bytes()
+    with pytest.raises(ValueError, match="主卡.*关系"):
+        upsert_project_note(repo, name, "不应写入", "这两个项目没有合并记录。")
+    assert target_path.read_bytes() == before
 
 
 def test_weekly_links_only_to_existing_ids_in_episode_batch(weekly_fixture):

@@ -15,9 +15,10 @@ from personal_memory.index import embeddings
 from personal_memory.index.db import open_db, transaction
 from personal_memory.index.indexer import sync_index
 from personal_memory.index.tokenizer import build_fts_query, tokenize_text
-from personal_memory.models import CHINA_TZ, SearchHit, is_expired
+from personal_memory.models import CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, SearchHit, is_expired, normalize_project_name
+from personal_memory.storage.markdown_io import slugify_filename
 
-__all__ = ["search_memories"]
+__all__ = ["resolve_project_filter", "search_memories"]
 
 _HIT_COLUMNS = """
     d.id, d.rel_path, d.bucket, d.title, d.summary, d.tier, d.status, d.project,
@@ -114,6 +115,20 @@ def _snippet(row: sqlite3.Row, max_chars: int) -> str:
     return text[: max_chars - 1].rstrip() + "…"
 
 
+def resolve_project_filter(conn: sqlite3.Connection, project: str, *, active_cards_only: bool = False) -> str:
+    """优先保留完整归属；定位项目卡时，只检查活跃项目卡是否有精确归属。"""
+    name = normalize_project_name(project)
+    if not name or len(name) > PROJECT_SLUG_PREFIX_LEN:
+        return name
+    legacy = slugify_filename(name).lower()
+    if legacy == name or len(legacy) > PROJECT_SLUG_PREFIX_LEN:
+        return name
+    scope = " AND bucket = 'projects' AND status = 'active'" if active_cards_only else ""
+    exact = conn.execute(f"SELECT 1 FROM documents WHERE project = ?{scope} LIMIT 1", (name,)).fetchone()
+    # 不需要额外探测旧 slug 是否存在，筛选缺失的归属自然返回空集。
+    return name if exact else legacy
+
+
 def search_memories(
     cfg: AppConfig,
     query: str,
@@ -124,6 +139,7 @@ def search_memories(
     only_archive: bool = False,
     *,
     bucket: str = "",
+    exact_project: bool = False,
     embedding_backend: embeddings.EmbeddingBackend | None = None,
 ) -> list[SearchHit]:
     """同步索引后融合词法与可选的语义召回，并保留原业务排序。"""
@@ -151,6 +167,11 @@ def search_memories(
     limit = top_k * 4
     sync_index(cfg)
     with open_db(cfg) as conn, transaction(conn, immediate=False):
+        if project and exact_project:
+            project = resolve_project_filter(conn, project, active_cards_only=(bucket == "projects"))
+            if project:
+                scope += " AND d.project = ?"
+                params += (project,)
         now = datetime.now(CHINA_TZ)
         conn.create_function("memory_expired", 1, lambda deadline: is_expired(deadline, now), deterministic=True)
         fts: dict[str, sqlite3.Row] = {}
@@ -169,8 +190,10 @@ def search_memories(
         if long_query:
             phrase = build_fts_query([query], "AND")
             trigram = _match_rows(conn, "documents_trigram", "bm25(documents_trigram)", phrase, scope, params, limit)
-        vector_scope = f"{scope} AND d.project = ?" if project else scope
-        vector_params = (*params, project) if project else params
+        vector_scope, vector_params = scope, params
+        if project and not exact_project:
+            vector_scope += " AND d.project = ?"
+            vector_params += (project,)
         semantic = _semantic_rows(conn, cfg, query, vector_scope, vector_params, max(top_k * 6, 30), embedding_backend)
         if not long_query and not fts and not trigram:
             fallback = _short_query_rows(conn, query, scope, params, limit)

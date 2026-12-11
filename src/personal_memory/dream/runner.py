@@ -20,12 +20,15 @@ from uuid import uuid4
 
 from personal_memory.config import AppConfig
 from personal_memory.dream.decay import _available_path, _local_time, _repo_path, run_decay
-from personal_memory.dream.llm_client import DeepSeekClient, LLMClient, LLMClientError, TokenBudgetExceeded, estimate_prompt_tokens
+from personal_memory.dream.llm_client import (
+    DeepSeekClient, LLMClient, LLMClientError, TokenBudgetExceeded, estimate_prompt_tokens, llm_error_summary,
+)
 from personal_memory.dream.lock import DreamLock, DreamLockError
 from personal_memory.dream.prompts import (
     SYSTEM_PROMPT, DreamOutputError, DreamSchemaError, _fragment_time, _occurrence_time,
     build_user_prompt, parse_dream_output,
 )
+from personal_memory.harvest.base import is_opaque_claude_project
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index import open_db, sync_index, transaction
 from personal_memory.index.embeddings import sync_embeddings_best_effort
@@ -84,6 +87,8 @@ def _load_inputs(
     history: _Groups = defaultdict(list)
     active: dict[str, dict[str, MemoryDocument]] = defaultdict(dict)
     confirmed_core: dict[str, str] = {}
+    project_cards: set[str] = set()
+    inbox: list[tuple[MemoryDocument, str]] = []
     workspace_name = cfg.workspace_root.name.casefold()
     repo = cfg.memory_repo.resolve()
     historical_files = (
@@ -100,19 +105,35 @@ def _load_inputs(
             doc, digest = parse_markdown_file(path, rel_path, bucket)
         except FileNotFoundError:
             continue
-        if doc.status != "active" or doc.extra_meta.get("frontmatter_error"):
+        if doc.extra_meta.get("frontmatter_error"):
+            continue
+        if bucket == "projects" and doc.project:
+            project_cards.add(doc.project)
+        if doc.status != "active":
             continue
         if bucket == "core":
             confirmed_core[path.name] = doc.body
         elif bucket == "inbox":
-            project = "" if doc.project.strip().casefold() == workspace_name else doc.project
-            if _is_backfill(doc):
-                if include_backfill:
-                    history[project].append((doc, digest))
-            else:
-                groups[project].append((doc, digest))
+            inbox.append((doc, digest))
         elif bucket in ("projects", "episodic"):
             active[doc.project][doc.id] = doc
+
+    for doc, digest in inbox:
+        project = doc.project
+        # 旧自动收割没有 cwd。合法卡片的同名归属可以确认项目身份。
+        from_path = doc.extra_meta.get("project_from_path") is True
+        legacy_opaque = (
+            not from_path
+            and doc.extra_meta.get("kind") in ("harvest_chunk", "backfill_chunk")
+            and is_opaque_claude_project(project, doc.source_agent)
+        )
+        if not from_path and (legacy_opaque or project.casefold() == workspace_name) and project not in project_cards:
+            project = ""
+        if _is_backfill(doc):
+            if include_backfill:
+                history[project].append((doc, digest))
+        else:
+            groups[project].append((doc, digest))
     return groups, history, active, confirmed_core
 
 
@@ -618,21 +639,18 @@ def _extract(
                         last_served = current.project
                     if client.tokens_used - start_used > limit:
                         raise TokenBudgetExceeded("累计 token 用量超出预算。")
-                    response = parse_dream_output(raw)
                     context = json.loads(current.prompt)
-                    label = context["project"]
-                    if label and (any(item["project"] not in ("", label) for item in response["episodic_items"])
-                                  or any(item["project"] != label for item in response["project_updates"])):
-                        raise DreamSchemaError("条目归属与当前项目不匹配。")
+                    # 提示词中的项目名已脱敏，只能用本地原始归属做校验与落盘。
+                    response = parse_dream_output(raw, scoped_project=current.project)
                     protected = _protected_worktree(cfg, dirty_before, expected_blobs)
                     changes = _apply_batch(cfg, current.project, current.fragments, active.get(current.project, {}),
                                            response, now, protected, expected_blobs,
                                            {item["id"] for item in context["active_memories"]})
                 except TokenBudgetExceeded:
                     _mark_partial(report, budget_message)
-                except LLMClientError:
+                except LLMClientError as exc:
                     model_failed = True
-                    _mark_partial(report, "模型调用失败，未消化的源碎片已保留。")
+                    _mark_partial(report, f"{llm_error_summary(exc)}未消化的源碎片已保留。")
                     return
                 except DreamOutputError as exc:
                     model_failed = True
@@ -793,7 +811,7 @@ def run_dream(
                             backfill_days=effective_backfill_days)
         except (DreamOutputError, LLMClientError) as exc:
             # 外部注入的客户端可能携带任意异常文本，审计仅保存安全摘要。
-            message = "模型输出未通过校验。" if isinstance(exc, DreamOutputError) else "模型调用失败。"
+            message = "模型输出未通过校验。" if isinstance(exc, DreamOutputError) else llm_error_summary(exc)
             report.update(status="failed", error_message=message)
         except Exception:
             report.update(status="failed", error_message="读取、提炼或衰减阶段失败。")

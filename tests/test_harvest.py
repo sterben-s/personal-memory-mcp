@@ -15,7 +15,7 @@ import pytest
 
 from personal_memory import cli
 from personal_memory.config import AppConfig
-from personal_memory.dream import DeepSeekClient, DreamLock
+from personal_memory.dream import DeepSeekClient, DreamLock, run_dream
 from personal_memory.harvest import run_harvest
 from personal_memory.harvest.antigravity import AntigravitySource
 from personal_memory.harvest.base import HarvestCursor, infer_project_slug, read_cursor, should_exclude_path
@@ -207,6 +207,35 @@ def test_antigravity_workspace_root_hint_harvests_without_project(local_config: 
     assert report["written"] == 1
     note, = _notes(cfg).values()
     assert note.project == "" and "切换到第二个项目。" in note.body
+
+
+_OPAQUE_FIXTURE = "abcdef0123456789" * 2
+_LONG_PROJECT_FIXTURE = "a" * 48 + "-distinct"
+_FOLDED_LONG_FIXTURE = "field" + " " * 50 + "card"
+
+
+@pytest.mark.parametrize(("cwd", "project", "group"), [
+    (rf"C:\fixture\AppData\Roaming\sample-client\cache\{_OPAQUE_FIXTURE}", "", "unmatched"),
+    (rf"C:\fixture\AppData\Roaming\sample-client\cache\{_OPAQUE_FIXTURE}\nested", "", "unmatched"),
+    (rf"C:\fixture\Temp\{_OPAQUE_FIXTURE}\nested", "", "unmatched"),
+    (rf"C:\fixture\Temp\{_OPAQUE_FIXTURE}\nested", "", "C--fixture-Temp"),
+    (rf"C:\fixture\workspace\{_OPAQUE_FIXTURE}\nested", _OPAQUE_FIXTURE, "unmatched"),
+    (rf"D:\regular-projects\{_OPAQUE_FIXTURE}", _OPAQUE_FIXTURE, "unmatched"),
+    (rf"C:\fixture\workspace\{_LONG_PROJECT_FIXTURE}\nested", _LONG_PROJECT_FIXTURE, "unmatched"),
+    (rf"C:\fixture\workspace\{_FOLDED_LONG_FIXTURE}\nested", _FOLDED_LONG_FIXTURE, "unmatched"),
+])
+def test_claude_code_harvest_uses_path_to_resolve_opaque_and_long_project_labels(local_config, cwd, project, group):
+    # 日志目录编码无匹配，或只匹配到临时会话的上层目录时，仍应检查实际 cwd。
+    path = local_config.harvest.claude_code_dir / group / "interactive.jsonl"
+    _append(path, [_claude("user", "确认甲项目使用只读索引。", "one", cwd=cwd, sessionId="interactive"),
+                   _claude("user", "记录本轮项目架构决定。", "two")])
+    report = run_harvest(local_config, sources=[ClaudeCodeSource()])
+    assert report["written"] == 1
+    note, = _notes(local_config).values()
+    assert note.project == project and note.extra_meta["session_id"] == "interactive"
+    assert "cwd" not in note.extra_meta and cwd not in note.body
+    preview = run_dream(local_config, skip_harvest=True, dry_run=True)
+    assert [batch["project"] for batch in preview["preview"]] == [project]
 
 
 @pytest.mark.parametrize("entrypoint", ["claude-desktop-3p", "cli", None])

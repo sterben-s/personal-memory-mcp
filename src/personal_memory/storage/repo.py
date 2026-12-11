@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from personal_memory.config import AppConfig
-from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso, validate_valid_until
+from personal_memory.models import (
+    CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, MemoryDocument, normalize_project_name, now_iso, validate_valid_until,
+)
 from personal_memory.storage.git_ops import ensure_git_repo, git_commit_all
 from personal_memory.storage.markdown_io import (
     atomic_write_bytes,
@@ -490,22 +492,47 @@ def _project_body_without_status(body: str) -> str:
     return tail.lstrip("\n") if first.startswith(_PROJECT_STATUS_PREFIX) else body
 
 
+def _project_card_slug(name: str) -> str:
+    if len(name) <= PROJECT_SLUG_PREFIX_LEN:
+        return slugify_filename(name, max_len=PROJECT_SLUG_PREFIX_LEN).lower()
+    # 清理过的前缀仅供辨认。即使清理后变得很短，也用完整身份计算哈希，并避开短名文件范围。
+    full = slugify_filename(name, max_len=None)
+    prefix = full[:PROJECT_SLUG_PREFIX_LEN].lower().ljust(PROJECT_SLUG_PREFIX_LEN, "_")
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}-{digest}"
+
+
 def project_note_rel_path(repo_root: Path, project: str, title: str = "") -> str:
-    """沿周梦留下的主卡指针写入，避免下一次夜梦重新激活分身。"""
+    """使用独立项目卡文件名并沿周梦留下的主卡指针写入。"""
     root = repo_root.resolve()
-    slug = slugify_filename(project or title, max_len=48).lower()
-    rel = f"projects/{slug}.md"
-    expected_id = None
+    name = normalize_project_name(project or title)
+    rel = f"projects/{_project_card_slug(name)}.md"
+    previous = None
     visited: set[str] = set()
     while rel not in visited:
         visited.add(rel)
         path = root / rel
         _check_managed_path(path)
-        if not path.is_file() and expected_id is None:
+        if not path.is_file() and previous is None:
             return rel
         doc, _ = parse_markdown_file(path, rel, "projects")
-        if expected_id is not None and (doc.id != expected_id or doc.extra_meta.get("frontmatter_error")):
-            raise ValueError("项目分身的主卡指针与原件不符。")
+        broken_meta = doc.extra_meta.get("frontmatter_error")
+        if previous is None:
+            if (max(len(name), len(doc.project)) > PROJECT_SLUG_PREFIX_LEN
+                    and (doc.project != name or broken_meta)):
+                # 首卡仍须与请求的长项目完全一致，不能仅凭文件名或哈希认领。
+                raise ValueError("项目卡原件归属与指定项目不符。")
+        else:
+            if doc.id != previous.extra_meta["superseded_by"] or broken_meta:
+                raise ValueError("项目分身的主卡指针与原件不符。")
+            # 合并允许主卡归属不同。跨长项目时，每一跳还需目标卡确认合并关系。
+            if (max(len(name), len(previous.project), len(doc.project)) > PROJECT_SLUG_PREFIX_LEN
+                    and doc.project != previous.project and previous.id not in doc.supersedes
+                    and not any(isinstance(aliases, list) and previous.project in aliases for aliases in (
+                        doc.extra_meta.get("aliases"), doc.extra_meta.get("weekly_merged_projects"),
+                        doc.extra_meta.get("monthly_merged_projects"),
+                    ))):
+                raise ValueError("项目分身的主卡未确认该项目归属的合并关系。")
         target = doc.extra_meta.get("superseded_by_path")
         if doc.status != "superseded" or target is None:
             return rel
@@ -514,7 +541,7 @@ def project_note_rel_path(repo_root: Path, project: str, title: str = "") -> str
                 or not target.startswith("projects/") or not target.endswith(".md")
                 or any(part in ("", ".", "..") for part in target.split("/")) or re.search(r"[\\\\:]", target)):
             raise ValueError("项目分身的主卡指针无效。")
-        rel = target
+        previous, rel = doc, target
     raise ValueError("项目分身的主卡指针存在循环。")
 
 
@@ -563,6 +590,7 @@ def upsert_project_note_with_bytes(
             existing.tier = "warm"
         return existing, target, atomic_write_text(target, serialize_document(existing))
 
+    name = normalize_project_name(project or title)
     doc = MemoryDocument(
         id=f"proj_{proj_slug}",
         rel_path=rel_path,
@@ -573,7 +601,8 @@ def upsert_project_note_with_bytes(
         status="active",
         pinned=False,
         salience=max(0.1, min(1.0, float(salience))),
-        project=proj_slug,
+        # 哈希是文件定位符，不替换批次与检索使用的长项目归属。
+        project=name if len(name) > PROJECT_SLUG_PREFIX_LEN else proj_slug,
         source_agent=source_agent.strip() or "unknown",
         tags=sorted(set(tags or []) | {"project"}),
         valid_until=valid_until or "",

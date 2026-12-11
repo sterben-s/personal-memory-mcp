@@ -29,10 +29,12 @@ from personal_memory.index import (
 )
 from personal_memory.index.indexer import record_project_search_hits
 from personal_memory.index.links import get_document_links
-from personal_memory.models import CHINA_TZ, is_expired, now_iso, validate_valid_until
+from personal_memory.index.search import resolve_project_filter
+from personal_memory.models import CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, is_expired, normalize_project_name, now_iso, validate_valid_until
 from personal_memory.storage.markdown_io import atomic_write_text, make_summary, parse_markdown_file, serialize_document, slugify_filename
 from personal_memory.storage.repo import (
     append_core_proposal,
+    project_note_rel_path,
     reactivate_archived_doc,
     to_rel_posix,
     upsert_project_note,
@@ -139,9 +141,9 @@ def _safe_text(value: str) -> str:
 
 def _safe_project(value: str) -> str:
     """清洗项目名；出现脱敏占位符时同步生成安全文件名片段。"""
-    project = _safe_text(value).strip()
+    project = normalize_project_name(_safe_text(value))
     if _REDACTION_MARKER.search(project):
-        return slugify_filename(_REDACTION_MARKER.sub(r"redacted-\1", project))
+        return slugify_filename(_REDACTION_MARKER.sub(r"redacted-\1", project), max_len=None)
     return project
 
 
@@ -176,9 +178,12 @@ def _normalize_label(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def _project_key(value: str) -> str:
-    normalized = _normalize_label(value)
-    return slugify_filename(normalized) if normalized else ""
+def _project_display_key(value: str) -> str:
+    """兼容短项目的历史展示去重，长项目按完整标识区分。"""
+    name = normalize_project_name(value)
+    if not name or len(name) > PROJECT_SLUG_PREFIX_LEN:
+        return name
+    return slugify_filename(_normalize_label(name), max_len=None)
 
 
 def _recent_highlights(
@@ -217,7 +222,7 @@ def _recent_highlights(
                 continue
         entry = {field: row[field] for field in _HIGHLIGHT_FIELDS}
         entry.update(project=_safe_text(row["project"]), title=_safe_text(row["title"]))
-        key = _project_key(row["project"]), _normalize_label(entry["title"])
+        key = _project_display_key(row["project"]), _normalize_label(entry["title"])
         current.setdefault(key, entry)
         if len(current) == 5:
             break
@@ -250,7 +255,7 @@ def memory_bootstrap(
 ) -> dict:
     """优先返回核心摘要，再补充项目决策、近期要事和其他项目印象。"""
     sync_index(cfg)
-    project_slug = _project_key(project.strip() or infer_project_slug(cwd, cfg.workspace_root))
+    project_name = normalize_project_name(project) or infer_project_slug(cwd, cfg.workspace_root)
     payload = {
         "core_summaries": [],
         "current_project": None,
@@ -271,10 +276,17 @@ def memory_bootstrap(
         if not _fit_core_summaries(payload, limit):
             return payload
 
-        projects = list_active_projects(conn) if include_projects or project_slug else []
-        current = next(
-            (row for row in projects if project_slug and _project_key(row["project"]) == project_slug), None
-        )
+        card_project = resolve_project_filter(conn, project_name, active_cards_only=True)
+        projects = list_active_projects(conn) if include_projects or card_project else []
+        matches = [row for row in projects if card_project and row["project"] == card_project]
+        current = matches[0] if matches else None
+        if len(matches) > 1:
+            try:
+                rel_path = project_note_rel_path(cfg.memory_repo, card_project)
+            except (OSError, ValueError):
+                pass  # 已按元数据精确匹配，路径不可用时保留索引顺序。
+            else:
+                current = next((row for row in matches if row["rel_path"] == rel_path), current)
         if current is not None:
             entry = {"project": _safe_text(current["project"]), **_summary(current)}
             payload["current_project"] = entry
@@ -288,7 +300,7 @@ def memory_bootstrap(
                 """SELECT id, title, salience, updated_at, summary, body, valid_until FROM documents
                    WHERE project = ? AND bucket = 'episodic' AND status = 'active'
                    ORDER BY salience DESC, updated_at DESC, id""",
-                (current["project"],),
+                (resolve_project_filter(conn, project_name),),
             )
             for row in decisions:
                 if len(payload["recent_project_decisions"]) == 3:
@@ -307,9 +319,9 @@ def memory_bootstrap(
                 break
 
     if include_projects:
-        seen = {project_slug} if payload["current_project"] is not None else set()
+        seen = {_project_display_key(card_project)} if payload["current_project"] is not None else set()
         for row in projects:
-            key = _project_key(row["project"])
+            key = _project_display_key(row["project"])
             if not key or key in seen:
                 continue
             if len(payload["active_projects"]) == 10:
@@ -324,7 +336,7 @@ def memory_bootstrap(
 
 def search_response(
     cfg: AppConfig, query: str, top_k: int | None, *, project: str = "",
-    tier_filter: str = "", only_archive: bool = False,
+    tier_filter: str = "", only_archive: bool = False, exact_project: bool = False,
 ) -> dict:
     """在同一预算规则下生成活跃或归档检索响应。"""
     limit = cfg.search.search_max_tokens
@@ -341,7 +353,8 @@ def search_response(
 
     hits = search_memories(
         cfg, query, top_k=cfg.search.default_top_k if top_k is None else top_k,
-        project=project, tier_filter=tier_filter, only_archive=only_archive,
+        project=normalize_project_name(project), tier_filter=tier_filter,
+        only_archive=only_archive, exact_project=exact_project,
     )
     for hit in hits:
         entry = hit.to_dict()
@@ -356,7 +369,7 @@ def memory_search(
     cfg: AppConfig, query: str, top_k: int | None = None, project: str = "", tier_filter: str = ""
 ) -> dict:
     """检索活跃核心、项目、情景和待处理收件箱的记忆摘要。"""
-    return search_response(cfg, query, top_k, project=project, tier_filter=tier_filter)
+    return search_response(cfg, query, top_k, project=project, tier_filter=tier_filter, exact_project=True)
 
 
 def memory_deep_recall(cfg: AppConfig, query: str, top_k: int | None = None) -> dict:

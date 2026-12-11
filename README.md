@@ -143,7 +143,7 @@ Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 预览
 | 工具 | 用途 |
 | --- | --- |
 | `memory_bootstrap` | 返回核心摘要、当前项目与近期决策、活跃项目和待审数量。 |
-| `memory_search` | 搜索活跃记忆摘要，支持项目加权和层级筛选。 |
+| `memory_search` | 搜索活跃记忆摘要，支持按完整项目名和层级筛选；短项目名无精确匹配时兼容旧 slug。 |
 | `memory_read` | 按 ID 或仓内相对路径读正文并记录访问。读取冷库内容可能恢复到活跃层。 |
 | `memory_write` | 写入收件箱、情景或项目卡。核心写入转为提案，临时事项可传 `valid_until`。 |
 | `memory_deep_recall` | 专门检索冷库的历史记忆摘要。 |

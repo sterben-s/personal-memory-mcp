@@ -99,4 +99,4 @@ class ClaudeCodeSource:
                 break
         checkpoint = read_jsonl(path, cursor, consume)
         project = str(matched_project) if matched_project is not None else self.project_hint(path, cwd) if cwd else ""
-        return HarvestBatch(session_id or path.stem, project, [] if machine_session else turns, checkpoint)
+        return HarvestBatch(session_id or path.stem, project, [] if machine_session else turns, checkpoint, cwd=cwd)

@@ -75,14 +75,14 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(normalize_lf(text).encode("utf-8")).hexdigest()
 
 
-def slugify_filename(text: str, max_len: int = 48) -> str:
+def slugify_filename(text: str, max_len: int | None = 48) -> str:
     """生成 Windows 安全的文件名片段（保留中文、字母、数字与连字符）。"""
     cleaned = _INVALID_WIN_CHARS_RE.sub("-", text.strip())
     cleaned = _MULTI_SPACE_RE.sub("-", cleaned)
     cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-._ ")
     if not cleaned:
         cleaned = "untitled"
-    if len(cleaned) > max_len:
+    if max_len is not None and len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip("-._ ")
     # 避免 Windows 保留设备名
     reserved = {

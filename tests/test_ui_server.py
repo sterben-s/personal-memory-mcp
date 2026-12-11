@@ -915,6 +915,55 @@ def test_search_filters_by_project_and_respects_limit(repo_cfg: AppConfig) -> No
     assert len(data["items"]) == 2 and data["limit"] == monkey_limit
 
 
+def test_web_short_project_filter_falls_back_to_legacy_slug(repo_cfg: AppConfig) -> None:
+    repo = repo_cfg.memory_repo
+    card, _ = upsert_project_note(repo, "alpha-lab", "兼容范围背景", "旧项目卡。")
+    decision, _ = write_episodic_note(repo, "兼容范围决策", "旧项目决策。", project="alpha-lab")
+    with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
+        for query in ("", "兼容范围"):
+            params = urllib.parse.urlencode({"project": " Alpha Lab ", "q": query})
+            assert {row["id"] for row in server.get(f"/api/search?{params}")["items"]} == {card.id, decision.id}
+        params = urllib.parse.urlencode({"project": " Alpha Lab "})
+        relations = server.get(f"/api/relations?{params}")
+        assert {row["id"] for row in relations["nodes"]} == {card.id, decision.id}
+
+
+def test_web_project_browsing_keeps_legacy_card_with_exact_episodic_note(repo_cfg: AppConfig) -> None:
+    repo = repo_cfg.memory_repo
+    card, _ = upsert_project_note(repo, "alpha-lab", "兼容范围背景", "旧项目卡。")
+    write_episodic_note(repo, "旧项目决策", "旧归属。", project="alpha-lab")
+    decision, _ = write_episodic_note(repo, "精确项目决策", "精确归属。", project="Alpha Lab")
+    with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
+        for category, query, expected in (
+            ("projects", "", {card.id}), ("projects", "兼容范围", {card.id}),
+            ("episodic", "", {decision.id}), ("all", "", {card.id, decision.id}),
+        ):
+            params = urllib.parse.urlencode({"project": " Alpha Lab ", "category": category, "q": query})
+            assert {row["id"] for row in server.get(f"/api/search?{params}")["items"]} == expected
+        params = urllib.parse.urlencode({"project": "Alpha" + " " * 50 + "Lab", "category": "projects"})
+        assert not server.get(f"/api/search?{params}")["items"]
+
+
+def test_web_projects_and_decisions_filter_by_full_long_identity_with_or_without_query(repo_cfg: AppConfig) -> None:
+    prefix = "common-" + "p" * 93
+    repo = repo_cfg.memory_repo
+    records = {}
+    for name in (prefix, prefix + "-alpha", prefix + "-beta"):
+        card, _ = upsert_project_note(repo, name, "范围核验背景", "检查隔离范围。")
+        decision, _ = write_episodic_note(repo, "范围核验决策", "检查隔离范围。", project=name)
+        records[name] = {card.id, decision.id}
+    with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
+        for name, expected in records.items():
+            for query in ("", "范围核验"):
+                params = urllib.parse.urlencode({"project": f" {name} ", "q": query})
+                items = server.get(f"/api/search?{params}")["items"]
+                assert {item["id"] for item in items} == expected
+                assert {item["project"] for item in items} == {name}
+        for query in ("", "范围核验"):
+            params = urllib.parse.urlencode({"project": prefix + "-unknown", "q": query})
+            assert server.get(f"/api/search?{params}")["items"] == []
+
+
 def test_related_and_bidirectional_supersedes_are_redacted_and_read_only(repo_cfg: AppConfig) -> None:
     repo = repo_cfg.memory_repo
     secret = "sk-" + "R" * 36

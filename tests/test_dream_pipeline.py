@@ -9,6 +9,10 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
+from email.message import Message
+from email.utils import formatdate
+from http.client import HTTPResponse
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -45,11 +49,10 @@ _NOW = datetime(2030, 6, 15, 3, 30, tzinfo=CHINA_TZ)
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """所有本文件用例仅可使用注入的内存传输。"""
+    """所有本文件用例仅可使用注入的内存传输或内存 HTTP 响应。"""
     def reject(*args, **kwargs):
         pytest.fail("测试禁止访问真实网络")
 
-    monkeypatch.setattr(llm_client, "_send", reject)
     monkeypatch.setattr(llm_client, "build_opener", reject)
 
 
@@ -844,7 +847,7 @@ def test_deepseek_request_budget_and_retries(memory_cfg: AppConfig, monkeypatch:
         assert data["response_format"] == {"type": "json_object"}
         reserved = 34 + data["max_tokens"]
         reservations.append(reserved)
-        assert sum(reservations) <= cfg.dream.max_tokens_per_run
+        assert client.tokens_used == reserved <= cfg.dream.max_tokens_per_run
         assert b"fixture-credential" not in request.data
         if len(reservations) in (1, 2):
             raise HTTPError(request.full_url, 429 if len(reservations) == 1 else 503, "模拟错误", None, None)
@@ -853,24 +856,242 @@ def test_deepseek_request_budget_and_retries(memory_cfg: AppConfig, monkeypatch:
         return b'{"usage":{"total_tokens":45},"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}'
 
     client = DeepSeekClient(cfg, transport=transport)
-    assert client.complete("s", "u") == "{}" and client.tokens_used == 24_723
-    assert delays == [1, 2, 4] and reservations == [8226, 8226, 8226, 322]
+    assert client.complete("s", "u") == "{}" and client.tokens_used == 45
+    assert reservations == [16_418] * 4
+    assert len(delays) == 3
+    assert 5 <= delays[0] <= 6.25 and 10 <= delays[1] <= 12.5 and 20 <= delays[2] <= 25
     with pytest.raises(TokenBudgetExceeded):
-        client.complete("s" * 300, "u")
+        client.complete("s" * 25_000, "u")
     assert len(reservations) == 4
 
-    cfg.dream.max_tokens_per_run = 100
-    lost_attempts = []
 
-    def lost_response(request, timeout):
-        lost_attempts.append(json.loads(request.data)["max_tokens"])
-        raise TimeoutError("服务端可能已经完成请求")
+@pytest.mark.parametrize(("limit", "sent_max_tokens"), [(25_000, 16_384), (10_000, 9_966)])
+def test_reasoning_output_cap_is_sent_and_clamped_to_remaining_budget(memory_cfg, limit, sent_max_tokens):
+    memory_cfg.dream.max_tokens_per_run = limit
+    sent = []
 
-    limited = DeepSeekClient(cfg, transport=lost_response)
+    def transport(request, timeout):
+        cap = json.loads(request.data)["max_tokens"]
+        sent.append(cap)
+        # 虚构服务端：思考加正文需 12,000 个输出 Token，额度不足就只返回半截内容。
+        fits = cap >= 12_000
+        return json.dumps({
+            "usage": {"total_tokens": 34 + min(cap, 12_000)},
+            "choices": [{"message": {"content": "{}" if fits else "{"},
+                         "finish_reason": "stop" if fits else "length"}],
+        }).encode()
+
+    client = DeepSeekClient(memory_cfg, transport=transport)
+    if limit == 25_000:
+        assert client.complete("s", "u") == "{}"
+        assert client.tokens_used == 12_034
+    else:
+        with pytest.raises(LLMClientError, match="未返回完整的 JSON 内容"):
+            client.complete("s", "u")
+        assert client.tokens_used == limit
+    assert sent == [sent_max_tokens]
+
+
+@pytest.mark.parametrize(("retry_after", "expected"), [
+    ("7", 7), (formatdate(1_700_000_020, usegmt=True), 20), ("6000", 60),
+    (formatdate(1_700_006_000, usegmt=True), 60), ("invalid", None),
+    ("Tue, 14 Nov 2023 22:13:40 GMT garbage", None),
+    ("Tuesday, 14-Nov-23 22:13:40 GMT", 20), ("Tue Nov 14 22:13:40 2023", 20),
+    (formatdate(1_699_999_900, usegmt=True), 0),
+])
+def test_deepseek_retry_after_uses_injected_sleep(memory_cfg, monkeypatch, retry_after, expected):
+    monkeypatch.setattr(llm_client.time, "time", lambda: 1_700_000_000)
+    monkeypatch.setattr(llm_client.random, "uniform", lambda *_: 1.0)
+    memory_cfg.dream.max_tokens_per_run = 100
+    headers = Message()
+    headers["Retry-After"] = retry_after
+    attempts = []
+    delays = []
+
+    def transport(request, timeout):
+        attempts.append(json.loads(request.data)["max_tokens"])
+        if len(attempts) <= 3:
+            # Retry-After 在 429 和可重试 5xx 上都有效。
+            status = 429 if len(attempts) < 3 else 503
+            raise HTTPError(request.full_url, status, "模拟拒单", headers, None)
+        return b'{"usage":{"total_tokens":45},"choices":[{"message":{"content":"{}"}}]}'
+
+    client = DeepSeekClient(memory_cfg, transport=transport, sleep_fn=delays.append)
+    assert client.complete("s", "u") == "{}" and client.tokens_used == 45
+    assert attempts == [66] * 4
+    assert delays == ([5, 10, 20] if expected is None else [expected] * 3)
+
+
+def test_deepseek_mixed_retryable_statuses_do_not_reduce_backoff(memory_cfg, monkeypatch):
+    monkeypatch.setattr(llm_client.random, "uniform", lambda *_: 1.0)
+    statuses = iter([429, 503, 408, None])
+    delays = []
+
+    def transport(request, timeout):
+        if (status := next(statuses)) is not None:
+            raise HTTPError(request.full_url, status, "模拟瞬时错误", Message(), None)
+        return b'{"usage":{"total_tokens":40},"choices":[{"message":{"content":"{}"}}]}'
+
+    client = DeepSeekClient(memory_cfg, transport=transport, sleep_fn=delays.append)
+    assert client.complete("s", "u") == "{}"
+    assert delays == [5, 10, 20] and client.tokens_used == 40
+
+
+@pytest.mark.parametrize("limit", [100, 25_000])
+@pytest.mark.parametrize("failure", ["oversized", "short-body"])
+def test_deepseek_blocks_more_requests_if_error_usage_cannot_be_read(memory_cfg, limit, failure):
+    memory_cfg.dream.max_tokens_per_run = limit
+    headers = Message()
+    if failure == "oversized":
+        body = BytesIO(json.dumps({"error":"x" * 70_000, "usage":{"total_tokens":80}}).encode())
+    else:
+        headers["Content-Length"] = "500"
+        body = BytesIO(b'{"error":"incomplete"')
+    calls, delays = [], []
+
+    def transport(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise HTTPError(request.full_url, 503, "模拟错误", headers, body)
+        return b'{"usage":{"total_tokens":40},"choices":[{"message":{"content":"{}"}}]}'
+
+    client = DeepSeekClient(memory_cfg, transport=transport, sleep_fn=delays.append)
+    with pytest.raises(LLMClientError, match="HTTP 503.*无法确认.*用量"):
+        client.complete("s", "u")
+    assert client.tokens_used == min(16_418, limit)
+    assert body.closed and len(calls) == 1 and delays == []
     with pytest.raises(TokenBudgetExceeded):
-        limited.complete("s", "u")
-    assert lost_attempts == [66] and limited.tokens_used == 100
-    assert delays == [1, 2, 4]
+        client.complete("s", "u")
+    assert len(calls) == 1
+    client.reset_budget()
+    assert client.complete("s", "u") == "{}" and client.tokens_used == 40
+
+
+@pytest.mark.parametrize("usage", [0, 60, 101])
+def test_deepseek_accounts_for_http_error_usage_before_retry(memory_cfg, monkeypatch, usage):
+    monkeypatch.setattr(llm_client.time, "sleep", lambda _: None)
+    memory_cfg.dream.max_tokens_per_run = 100
+    attempts = []
+    body = BytesIO(json.dumps({"usage": {"total_tokens": usage}}).encode())
+
+    def transport(request, timeout):
+        attempts.append(json.loads(request.data)["max_tokens"])
+        if len(attempts) == 1:
+            raise HTTPError(request.full_url, 503, "模拟瞬时错误", Message(), body)
+        return b'{"usage":{"total_tokens":28},"choices":[{"message":{"content":"{}"}}]}'
+
+    client = DeepSeekClient(memory_cfg, transport=transport)
+    if usage > 100:
+        with pytest.raises(TokenBudgetExceeded, match="运行总预算"):
+            client.complete("s", "u")
+        assert client.tokens_used == 101 and attempts == [66]
+    else:
+        assert client.complete("s", "u") == "{}"
+        assert client.tokens_used == usage + 28 and attempts == [66, 66 - usage]
+    assert body.closed
+
+
+@pytest.mark.parametrize("failure", ["eof", "reset", "timeout"])
+@pytest.mark.parametrize("limit", [100, 25_000])
+def test_http_200_interrupted_body_keeps_reservation_and_stops_run(memory_cfg, monkeypatch, failure, limit):
+    memory_cfg.dream.max_tokens_per_run = limit
+    fragment = b'{"fixture":"private-body-fragment",'
+    valid = b'{"usage":{"total_tokens":40},"choices":[{"message":{"content":"{}"}}]}'
+    attempts, waits = [], []
+
+    class Wire(BytesIO):
+        def read(self, size=-1):
+            if len(attempts) == 1 and failure != "eof":
+                super().read(8)
+                error = ConnectionResetError if failure == "reset" else TimeoutError
+                raise error("private-body-fragment")
+            return super().read(size)
+
+        def makefile(self, *args, **kwargs):
+            return self
+
+    class Opener:
+        def open(self, request, timeout):
+            attempts.append(request)
+            body = fragment if len(attempts) == 1 else valid
+            wire = Wire(f"HTTP/1.1 200 OK\r\nContent-Length: {len(valid)}\r\n\r\n".encode() + body)
+            response = HTTPResponse(wire)
+            response.begin()
+            return response
+
+    monkeypatch.setattr(llm_client, "build_opener", lambda *args: Opener())
+    client = DeepSeekClient(memory_cfg, sleep_fn=waits.append)
+    with pytest.raises(LLMClientError, match="HTTP 200.*正文.*无法确认用量") as raised:
+        client.complete("s", "u")
+    assert "private-body-fragment" not in str(raised.value)
+    assert client.tokens_used == min(16_418, limit)
+    assert len(attempts) == 1 and not waits
+    with pytest.raises(TokenBudgetExceeded):
+        client.complete("s", "u")
+    assert len(attempts) == 1
+    client.reset_budget()
+    assert client.complete("s", "u") == "{}" and client.tokens_used == 40
+
+
+@pytest.mark.parametrize("limit", [100, 25_000])
+def test_success_without_usage_keeps_reservation_and_blocks_further_requests(memory_cfg, limit):
+    memory_cfg.dream.max_tokens_per_run = limit
+    calls = []
+
+    def transport(request, timeout):
+        calls.append(request)
+        return b'{"choices":[{"message":{"content":"{}"}}]}'
+
+    client = DeepSeekClient(memory_cfg, transport=transport)
+    with pytest.raises(LLMClientError, match="未返回有效的 token 用量"):
+        client.complete("s", "u")
+    with pytest.raises(TokenBudgetExceeded):
+        client.complete("s", "u")
+    assert client.tokens_used == min(limit, 16_418) and len(calls) == 1
+
+
+@pytest.mark.parametrize(("failure", "summary", "attempts"), [
+    (429, "HTTP 429 限流", 4), (503, "HTTP 503 服务端错误", 4), (401, "HTTP 401 认证失败", 1),
+    ("connect", "连接超时", 4), ("read", "读取超时", 4), ("network", "网络异常", 4),
+    ("unknown", "传输失败", 1), ("injected", "模型调用失败", 1),
+])
+def test_dream_reports_sanitized_request_failure(memory_cfg, monkeypatch, failure, summary, attempts):
+    cfg = memory_cfg
+    monkeypatch.setattr(llm_client.time, "sleep", lambda _: None)
+    _, pending = write_inbox_note(cfg.memory_repo, "待整理", "保留未消化片段。", project="alpha")
+    sensitive = "Authorization: Bearer fixture-auth-value https://example.invalid/?ticket=fixture-query-value"
+    calls = []
+
+    def transport(request, timeout):
+        calls.append(request)
+        if isinstance(failure, int):
+            body = BytesIO(json.dumps({"error": sensitive}).encode())
+            raise HTTPError("https://example.invalid/?ticket=fixture-query-value", failure, sensitive, Message(), body)
+        if failure == "connect":
+            raise URLError(TimeoutError(sensitive))
+        if failure == "read":
+            raise TimeoutError(sensitive)
+        if failure == "network":
+            raise URLError(sensitive)
+        raise ValueError(sensitive)
+
+    class InjectedClient(MockLLMClient):
+        def complete(self, system_prompt, user_prompt):
+            calls.append(user_prompt)
+            raise LLMClientError(sensitive)
+
+    client = InjectedClient([]) if failure == "injected" else DeepSeekClient(cfg, transport=transport)
+    report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
+    assert (report["status"], report["tokens_used"], len(calls)) == ("failed", 0, attempts)
+    assert pending.is_file()
+    text = (cfg.memory_repo / report["report_path"]).read_text(encoding="utf-8")
+    with open_db(cfg) as conn:
+        row = conn.execute("SELECT error_message, tokens_used FROM dream_runs WHERE run_id = ?",
+                           (report["run_id"],)).fetchone()
+    assert row["tokens_used"] == 0 and row["error_message"] == report["error_message"]
+    for output in (text, row["error_message"]):
+        assert summary in output
+        assert not any(secret in output for secret in ("Authorization", "fixture-auth-value", "fixture-query-value"))
 
 
 def test_deepseek_transport_errors_hide_credentials(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -892,9 +1113,9 @@ def test_deepseek_transport_errors_hide_credentials(memory_cfg: AppConfig, monke
 def test_deepseek_reasoning_usage_uses_cumulative_run_budget(memory_cfg, monkeypatch, second_usage):
     cfg = memory_cfg
     cfg.dream.api_key_env = "PERSONAL_MEMORY_TEST_DREAM_KEY"
-    cfg.dream.max_tokens_per_run = 23_000
+    cfg.dream.max_tokens_per_run = 31_000
     monkeypatch.setenv(cfg.dream.api_key_env, "fixture-credential")
-    reported = iter([10_000, second_usage, 35])
+    reported = iter([18_000, second_usage, 35])
     reservations = []
 
     def transport(request, timeout):
@@ -906,17 +1127,17 @@ def test_deepseek_reasoning_usage_uses_cumulative_run_budget(memory_cfg, monkeyp
 
     client = DeepSeekClient(cfg, transport=transport)
     assert client.complete("s", "u") == "{}"
-    assert client.tokens_used == 10_000 > reservations[0] == 8_226
+    assert client.tokens_used == 18_000 > reservations[0] == 16_418
     if second_usage > 13_000:
         with pytest.raises(TokenBudgetExceeded, match="运行总预算"):
             client.complete("s", "u")
     else:
         assert client.complete("s", "u") == "{}"
-    assert client.tokens_used == 10_000 + second_usage
-    assert reservations == [8_226, 8_226]
+    assert client.tokens_used == 18_000 + second_usage
+    assert reservations == [16_418, 13_000]
     if second_usage < 13_000:
         assert client.complete("s", "u") == "{}"
-        assert client.tokens_used == 10_000 + second_usage + 35
+        assert client.tokens_used == 18_000 + second_usage + 35
     else:
         if second_usage > 13_000:
             cfg.dream.max_tokens_per_run += 1_000  # 熔断后须显式重置本轮预算。
@@ -1515,9 +1736,175 @@ def test_v151_unscoped_batch_records_identified_projects_without_cross_supersess
         assert git_ops.run_git(repo, "show", f"HEAD:{card}").stdout.encode("utf-8") == (repo / card).read_bytes()
 
 
+@pytest.mark.parametrize("bucket", ["pending", "backfill"])
+def test_dream_uses_unscoped_batch_for_legacy_claude_directory_id(memory_cfg, bucket):
+    # 保留旧碎片原样，做梦读取时不把自动生成的目录 ID 当作项目。
+    opaque = "0123456789abcdef" * 2
+    doc = MemoryDocument("legacy", f"inbox/{bucket}/legacy.md", "inbox", "跨项目进展",
+                         "用户：确认 alpha 的架构范围。", project=opaque, source_agent="claude-code",
+                         created_at=(_NOW - timedelta(days=20)).isoformat(),
+                         extra_meta={"kind": "harvest_chunk" if bucket == "pending" else "backfill_chunk"})
+    source = _write_document(memory_cfg, doc)
+    original = source.read_bytes()
+    response = _response(project="alpha")
+    response["project_updates"] = [{"project": "alpha", "title": "架构范围", "content": "索引独立。"}]
+    client = MockLLMClient([(response, 20)])
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
+    assert json.loads(client.calls[0][1])["project"] == ""
+    assert (report["status"], report["inbox_consumed"]) == ("success", 1)
+    assert report["updated"] == ["projects/alpha.md"]
+    processed, = report["processed"]
+    assert (memory_cfg.memory_repo / processed).read_bytes() == original
+
+
+def test_named_batch_prompt_examples_leave_both_project_fields_empty():
+    instructions, example = SYSTEM_PROMPT.rsplit("\n{", 1)
+    named_rule = instructions.split("顶层 project 非空：", 1)[1].splitlines()[0]
+    assert all(term in named_rule for term in (
+        '""', "episodic_items", "project_updates", "子项目名", "客户名", "模块名", "title", "tags",
+    ))
+    sample = json.loads("{" + example)
+    assert sample["episodic_items"][0]["project"] == sample["project_updates"][0]["project"] == ""
+
+
+@pytest.mark.parametrize("target", ["", "Alpha  Lab", " Alpha  Lab "])
+def test_dream_named_project_uses_authoritative_batch_scope(memory_cfg, target):
+    _, pending = write_inbox_note(memory_cfg.memory_repo, "待整理", "确认项目架构。", project="Alpha  Lab")
+    response = _response(project=target)
+    response["project_updates"] = [{"project": target, "title": "架构范围", "content": "索引独立。"}]
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("success", 1)
+    assert not pending.exists()
+    episode, = report["created"]
+    doc, _ = parse_markdown_file(memory_cfg.memory_repo / episode, episode, "episodic")
+    assert doc.project == "Alpha  Lab"
+    assert report["updated"] == ["projects/alpha-lab.md"]
+
+
+@pytest.mark.parametrize("field", ["episodic_items", "project_updates"])
+@pytest.mark.parametrize("scenario", ["different-raw", "prompt-placeholder", "stored-placeholder"])
+def test_dream_rejects_project_scope_matches_created_by_redaction(memory_cfg, field, scenario):
+    marker = "[REDACTED:API_KEY]"
+    # 两个虚构凭据形状的标签可被同一个脱敏占位符覆盖，但不能因此获得相同归属。
+    scoped = marker if scenario == "stored-placeholder" else "sk-" + "a" * 24
+    other = "sk-" + "b" * 24 if scenario == "different-raw" else marker
+    _, pending = write_inbox_note(memory_cfg.memory_repo, "待整理", "确认范围。", project=scoped)
+    response = _response(project="")
+    response[field] = [{"project": other, "title": "架构范围", "content": "索引独立。"}]
+    client = MockLLMClient([(response, 20)])
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
+    assert json.loads(client.calls[0][1])["project"] == marker
+    assert (report["status"], report["inbox_consumed"]) == ("failed", 0)
+    assert pending.is_file() and report["created"] == report["updated"] == []
+    assert "条目归属与当前项目不匹配" in report["error_message"]
+    assert marker not in report["error_message"] and "sk-" not in report["error_message"]
+
+
+def test_dream_updates_long_project_cards_without_sharing_the_legacy_prefix(memory_cfg):
+    repo = memory_cfg.memory_repo
+    prefix = "a" * 48
+    _, old, _ = storage_repo.upsert_project_note_with_bytes(
+        repo, prefix, "短名称原卡", "只属于短名称项目。", timestamp=_NOW.isoformat(),
+    )
+    assert old.relative_to(repo).as_posix() == f"projects/{prefix}.md"
+    original = old.read_bytes()
+    labels = (prefix + "-first", prefix + "-second")
+    for label in labels:
+        write_inbox_note(repo, "待整理", "确认范围。", project=label)
+
+    class UpdatingClient(MockLLMClient):
+        def complete(self, system_prompt, user_prompt):
+            project = json.loads(user_prompt)["project"]
+            response = _response(project="")
+            response["project_updates"] = [{"project": "", "title": "已确认", "content": f"范围：{project[-6:]}。"}]
+            return response
+
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=UpdatingClient([]), now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("success", 2)
+    assert old.read_bytes() == original
+    relatives = {label: storage_repo.project_note_rel_path(repo, label) for label in labels}
+    assert len(set(relatives.values())) == 2 and set(report["updated"]) == set(relatives.values())
+    for label, rel in relatives.items():
+        stem = Path(rel).stem
+        assert stem.startswith(prefix + "-") and len(stem) > 48
+        note, _ = parse_markdown_file(repo / rel, rel, "projects")
+        assert note.project == label and f"范围：{label[-6:]}。" in note.body
+    updated, path = upsert_project_note(repo, labels[0], "后续更新", "仍写回原卡。")
+    assert path == repo / relatives[labels[0]] and updated.project == labels[0]
+    assert storage_repo.project_note_rel_path(repo, " Existing Name ") == "projects/existing-name.md"
+
+
+def test_unscoped_dream_keeps_distinct_long_projects_that_clean_to_the_same_short_slug(memory_cfg):
+    repo = memory_cfg.memory_repo
+    _, short, _ = storage_repo.upsert_project_note_with_bytes(
+        repo, "field-card", "短名称原卡", "短项目独立留存。", timestamp=_NOW.isoformat(),
+    )
+    original = short.read_bytes()
+    names = ["field" + " " * width + "card" for width in (50, 51)]
+    write_inbox_note(repo, "两个项目", "分别确认两个项目的范围。")
+    response = _response(project="")
+    response["project_updates"] = [
+        {"project": name, "title": f"范围 {number}", "content": f"独立范围 {number}。"}
+        for number, name in enumerate(names)
+    ]
+    response["episodic_items"] = response["project_updates"]
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("success", 1)
+    assert short.read_bytes() == original
+    assert len(set(report["updated"])) == 2
+    for number, name in enumerate(names):
+        rel = storage_repo.project_note_rel_path(repo, name)
+        assert rel in report["updated"]
+        doc, _ = parse_markdown_file(repo / rel, rel, "projects")
+        assert doc.project == name and f"独立范围 {number}。" in doc.body
+    assert {parse_markdown_file(repo / rel, rel, "episodic")[0].project for rel in report["created"]} == set(names)
+
+
+def test_long_project_refuses_to_overwrite_existing_card_with_mismatched_identity(memory_cfg):
+    repo = memory_cfg.memory_repo
+    name = "a" * 49 + "-first"
+    rel = storage_repo.project_note_rel_path(repo, name)
+    path = _write_document(memory_cfg, MemoryDocument("foreign", rel, "projects", "其他项目", "不得覆盖。",
+                                                      project="a" * 49 + "-second"))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="项目卡.*归属"):
+        upsert_project_note(repo, name, "不应写入", "测试内容。")
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("bucket", ["pending", "backfill"])
+@pytest.mark.parametrize("matching_card", [True, False])
+def test_legacy_claude_directory_id_needs_matching_project_card_metadata(memory_cfg, bucket, matching_card):
+    label = "0123456789abcdef" * 2
+    _write_doc(memory_cfg, label, age=1, bucket="projects", project=label if matching_card else "other-project")
+    fragment = MemoryDocument("legacy", f"inbox/{bucket}/legacy.md", "inbox", "旧碎片", "早期讨论。",
+                              project=label, source_agent="claude-code", created_at=_NOW.isoformat(),
+                              extra_meta={"kind": "harvest_chunk" if bucket == "pending" else "backfill_chunk"})
+    source = _write_document(memory_cfg, fragment)
+    preview = run_dream(memory_cfg, skip_harvest=True, dry_run=True, now=_NOW)
+    assert [batch["project"] for batch in preview["preview"]] == [label if matching_card else ""]
+    if matching_card:
+        client = MockLLMClient([(_response(project="other-project"), 20)])
+        report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
+        assert report["status"] == "failed" and source.is_file()
+
+
+def test_dream_does_not_guess_legacy_scope_for_explicit_claude_note(memory_cfg):
+    label = "0123456789abcdef" * 2
+    _, pending = write_inbox_note(memory_cfg.memory_repo, "明确归属", "只处理当前项目。",
+                                 project=label, source_agent="claude-code")
+    client = MockLLMClient([(_response(project="unrelated"), 20)])
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
+    assert json.loads(client.calls[0][1])["project"] == label
+    assert report["status"] == "failed" and pending.is_file()
+
+
 @pytest.mark.parametrize(("project", "field", "target"), [
     ("alpha", "episodic_items", "beta"),
     ("alpha", "project_updates", "beta"),
+    ("Alpha  Lab", "project_updates", "Alpha Lab"),
+    ("general", "project_updates", "alpha"),
+    ("0123456789abcdef" * 2, "project_updates", "alpha"),
     ("", "project_updates", " "),
 ])
 def test_v151_rejects_wrong_named_scope_or_blank_project_update(

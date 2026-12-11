@@ -31,9 +31,9 @@ from personal_memory.index.db import open_db, transaction
 from personal_memory.index.embeddings import get_embedding_stats
 from personal_memory.index.indexer import get_document_row, record_project_search_hits, sync_index
 from personal_memory.index.links import get_document_links
-from personal_memory.index.search import search_memories
+from personal_memory.index.search import resolve_project_filter, search_memories
 from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
-from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, now_iso
+from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, normalize_project_name, now_iso
 from personal_memory.storage.git_ops import git_commit_paths
 from personal_memory.storage.markdown_io import (
     atomic_write_text,
@@ -696,10 +696,10 @@ def _doc_relations(doc: MemoryDocument, rows: dict[str, sqlite3.Row]) -> dict[st
 
 def read_relations(cfg: AppConfig, project: str = "") -> dict[str, Any]:
     """读取项目脉络或全库演变链，边的起点为声明关系的记忆。"""
-    project = project.strip()
     index_error = _sync_best_effort(cfg, what="读取脉络时")
     now = datetime.now(CHINA_TZ)
     with open_db(cfg) as conn, transaction(conn, immediate=False):
+        project = resolve_project_filter(conn, project)
         rows = _relation_rows(cfg, conn)
         projects = sorted({row["project"] for row in rows.values() if row["project"]}, key=str.casefold)
         if project:
@@ -731,7 +731,7 @@ def search_docs(cfg: AppConfig, query: str, category: str = "all", project: str 
     """实时检索或按分类浏览；冷库单独用 only_archive 召回。"""
     category = category if category in _CATEGORY_SCOPES else "all"
     query = redact_text((query or "").strip())[0][:_MAX_QUERY_CHARS]
-    project = (project or "").strip()[:100]
+    project = normalize_project_name(project or "")
     index_error: str | None = None
     items: list[dict[str, Any]] = []
     if not query:
@@ -739,7 +739,7 @@ def search_docs(cfg: AppConfig, query: str, category: str = "all", project: str 
     if query:
         hits = search_memories(
             cfg, query, top_k=_MAX_LIST_ITEMS, only_archive=(category == "archive"),
-            bucket=category if category != "all" else "",
+            bucket=category if category != "all" else "", project=project, exact_project=True,
         )
         with open_db(cfg) as conn:
             marks = {
@@ -768,12 +768,18 @@ def search_docs(cfg: AppConfig, query: str, category: str = "all", project: str 
     scope = _CATEGORY_SCOPES[category]
     sql = f"SELECT {_LIST_COLUMNS} {_LIST_FROM} WHERE {scope}"
     params: list[Any] = []
-    if project:
-        sql += " AND d.project = ?"
-        params.append(project)
-    sql += " ORDER BY (d.status = 'active') DESC, d.pinned DESC, d.updated_at DESC LIMIT ?"
-    params.append(_MAX_LIST_ITEMS)
-    with open_db(cfg) as conn:
+    with open_db(cfg) as conn, transaction(conn, immediate=False):
+        if project:
+            selected = resolve_project_filter(conn, project, active_cards_only=(category == "projects"))
+            cards = resolve_project_filter(conn, project, active_cards_only=True) if category == "all" else selected
+            if cards == selected:
+                sql += " AND d.project = ?"
+                params.append(selected)
+            else:
+                sql += " AND d.project = CASE WHEN d.bucket = 'projects' AND d.status = 'active' THEN ? ELSE ? END"
+                params.extend((cards, selected))
+        sql += " ORDER BY (d.status = 'active') DESC, d.pinned DESC, d.updated_at DESC LIMIT ?"
+        params.append(_MAX_LIST_ITEMS)
         for row in conn.execute(sql, params):
             if not _can_display_path(cfg, row["rel_path"]):
                 continue

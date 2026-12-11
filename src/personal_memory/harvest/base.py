@@ -24,7 +24,7 @@ from uuid import uuid4
 from personal_memory.config import AppConfig
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index import open_db, transaction, upsert_document
-from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso
+from personal_memory.models import CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, MemoryDocument, normalize_project_name, now_iso
 from personal_memory.storage.markdown_io import (
     atomic_write_text, normalize_lf, parse_markdown_file, serialize_document, slugify_filename,
 )
@@ -35,6 +35,8 @@ _PROTECTED_FILE_PATTERNS = (
     "*credentials.json", "*secrets.json", "*.pem", "*.key", "id_rsa", "id_ed25519",
 )
 _REDACTION_MARKER = re.compile(r"\[REDACTED:[A-Z_]+\]")
+_OPAQUE_SESSION_LABEL = re.compile(r"[0-9a-fA-F]{32}")
+_TEMP_SESSION_PARENTS = frozenset({"temp", "tmp", "local-agent-mode-sessions", "session-directories"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +59,7 @@ class HarvestChunk:
     text: str
     event_time: str = ""
     kind: Literal["harvest_chunk", "backfill_chunk"] = "harvest_chunk"
+    project_from_path: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +79,7 @@ class HarvestBatch:
     project_hint: str | Path
     turns: Sequence[HarvestTurn]
     cursor: HarvestCursor
+    cwd: str = ""  # 仅供当前采集判定，不得落盘。
 
 
 class HarvestSource(Protocol):
@@ -219,8 +223,27 @@ def should_exclude_path(path: str | Path, exclude_path_patterns: Iterable[str]) 
     return False
 
 
-def infer_project_slug(cwd_or_hint: str | Path, workspace_root: str | Path) -> str:
-    """工作区内取第一级子目录，根目录及其单段同名提示归为跨项目。"""
+def is_opaque_claude_project(project: str, source_agent: str) -> bool:
+    """仅检查 Claude Code 旧标签的来源和形状，不据此判定完整路径。"""
+    return source_agent == "claude-code" and _OPAQUE_SESSION_LABEL.fullmatch(project) is not None
+
+
+def _is_temporary_claude_path(path: PureWindowsPath) -> bool:
+    """工作区外，只有会话/临时目录或客户端数据目录下的十六进制祖先才视作会话目录。"""
+    in_session_area = False
+    parts = [part.casefold() for part in path.parts]
+    for parent, part in zip(parts, parts[1:]):
+        if in_session_area and _OPAQUE_SESSION_LABEL.fullmatch(part):
+            return True
+        if part in _TEMP_SESSION_PARENTS or (parent == "appdata" and part in {"local", "roaming", "locallow"}):
+            in_session_area = True
+    return False
+
+
+def infer_project_slug(
+    cwd_or_hint: str | Path, workspace_root: str | Path, *, source_agent: str = "", cwd: str = "",
+) -> str:
+    """工作区内取第一级子目录，根目录和特定来源的临时目录归为跨项目。"""
     raw = str(cwd_or_hint).strip()
     if not raw:
         return ""
@@ -235,8 +258,16 @@ def infer_project_slug(cwd_or_hint: str | Path, workspace_root: str | Path) -> s
         parts = candidate.relative_to(workspace).parts
         name = parts[0] if parts else ""
     else:
+        if source_agent == "claude-code":
+            location = PureWindowsPath(ntpath.normpath(cwd)) if cwd else candidate
+            if not location.is_relative_to(workspace) and _is_temporary_claude_path(location):
+                return ""
         name = candidate.name
-    return slugify_filename(name).lower() if name else ""
+    name = normalize_project_name(name)
+    if not name or (not hint.root and is_opaque_claude_project(name, source_agent)):
+        return ""
+    # 长项目保留原始标识，短项目沿用已有的收割标签。
+    return name if len(name) > PROJECT_SLUG_PREFIX_LEN else slugify_filename(name).lower()
 
 
 def fold_long_code_blocks(text: str, max_lines: int = 40) -> str:
@@ -319,7 +350,7 @@ def _event_datetime(value: str) -> datetime | None:
 
 def _timed_chunks(
     turns: Iterable[HarvestTurn], *, fallback: datetime, cutoff: datetime,
-    agent: str, session: str, project: str, counts: Counter[str],
+    agent: str, session: str, project: str, counts: Counter[str], project_from_path: bool = False,
 ) -> Iterator[HarvestChunk]:
     """分开新旧轮次，每块保留所含轮次中最晚的有效原始时间。"""
     timed = [(turn, _event_datetime(turn.timestamp)) for turn in turns]
@@ -346,7 +377,7 @@ def _timed_chunks(
             latest = max((value for value in overlapping if value is not None), default=None)
             yield HarvestChunk(agent, session, project, joined[start:end].strip(),
                                latest[1] if latest else fallback.isoformat(),
-                               "backfill_chunk" if historical else "harvest_chunk")
+                               "backfill_chunk" if historical else "harvest_chunk", project_from_path=project_from_path)
 
 
 @contextmanager
@@ -376,7 +407,9 @@ def _persist_chunks(
         agent = slugify_filename(chunk.source_agent or "agent", max_len=16)
         rel_path = f"inbox/{directory}/{now:%Y%m%d-%H%M%S}-harvest-{agent}-{uid}.md"
         path = cfg.memory_repo / rel_path
-        meta = {"kind": chunk.kind, "event_time": chunk.event_time}
+        meta: dict[str, Any] = {"kind": chunk.kind, "event_time": chunk.event_time}
+        if chunk.project_from_path:
+            meta["project_from_path"] = True  # 只保存已判定的标记，不保存本地 cwd。
         if chunk.session_id:
             meta["session_id"] = chunk.session_id
         doc = MemoryDocument(
@@ -594,10 +627,12 @@ def _harvest_sources(
                 chars = sum(len(turn.text) for turn in turns)
                 user_turns = sum(turn.role == "user" for turn in turns)
                 if turns and (user_turns >= cfg.harvest.min_user_turns or chars >= cfg.harvest.min_chars):
-                    project = infer_project_slug(batch.project_hint, cfg.workspace_root)
+                    project = infer_project_slug(batch.project_hint, cfg.workspace_root, source_agent=agent, cwd=batch.cwd)
+                    project_from_path = (is_opaque_claude_project(project, agent)
+                                         and bool(PureWindowsPath(batch.project_hint).root))
                     chunks, matches = _prepare_chunks(_timed_chunks(
                         turns, fallback=fallback, cutoff=cutoff, agent=agent, session=batch.session_id,
-                        project=project, counts=counts,
+                        project=project, counts=counts, project_from_path=project_from_path,
                     ))
                     counts.update(matches)
                     report["chunks"] += len(chunks)

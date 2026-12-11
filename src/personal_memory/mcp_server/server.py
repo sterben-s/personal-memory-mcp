@@ -42,7 +42,7 @@ def create_server(cfg: AppConfig) -> MCPServer:
     def memory_search(
         query: str, top_k: int | None = None, project: str = "", tier_filter: str = "",
     ) -> ToolResponse:
-        """检索活跃记忆的摘要，可按项目加权、按层级筛选。"""
+        """检索活跃记忆摘要，可按完整项目名和层级筛选；短项目名无精确匹配时兼容旧 slug。"""
         return _tool_result(tools.memory_search(cfg, query, top_k, project, tier_filter))
 
     @server.tool(structured_output=True)

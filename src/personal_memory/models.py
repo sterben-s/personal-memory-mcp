@@ -13,6 +13,12 @@ CHINA_TZ = timezone(timedelta(hours=8))
 VALID_BUCKETS = ("core", "projects", "episodic", "daily", "inbox", "archive")
 VALID_TIERS = ("hot", "warm", "cold")
 VALID_STATUSES = ("active", "superseded", "archived")
+PROJECT_SLUG_PREFIX_LEN = 48
+
+
+def normalize_project_name(value: str) -> str:
+    """项目身份仅去除首尾空白，不折叠内部空白、大小写或文件名字符。"""
+    return value.strip()
 
 
 def now_iso() -> str:

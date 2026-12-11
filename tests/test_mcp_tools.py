@@ -265,6 +265,59 @@ def test_bootstrap_prioritizes_complete_core_and_orders_project_decisions(memory
     assert _estimate_tokens(compact) <= cfg.search.bootstrap_max_tokens
 
 
+def test_mcp_short_project_reads_fall_back_to_legacy_slug_only_without_exact_identity(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    legacy = memory_write(cfg, "project", "兼容范围背景", "旧项目卡。", project="alpha-lab")
+    decision = memory_write(cfg, "episodic", "兼容范围决策", "旧项目决策。", project="alpha-lab")
+    result = memory_bootstrap(cfg, project=" Alpha Lab ")
+    assert result["current_project"]["id"] == legacy["id"]
+    assert [row["id"] for row in result["recent_project_decisions"]] == [decision["id"]]
+    assert not result["active_projects"]
+    assert {hit["id"] for hit in memory_search(cfg, "兼容范围", project="Alpha Lab")["hits"]} == {
+        legacy["id"], decision["id"],
+    }
+    long_name = "Alpha" + " " * 50 + "Lab"
+    assert memory_bootstrap(cfg, project=long_name)["current_project"] is None
+    assert memory_search(cfg, "兼容范围", project=long_name)["hits"] == []
+
+    exact_decision = memory_write(cfg, "episodic", "兼容范围决策", "精确项目决策。", project="Alpha Lab")
+    result = memory_bootstrap(cfg, project="Alpha Lab")
+    assert result["current_project"] is not None and result["current_project"]["id"] == legacy["id"]
+    assert [row["id"] for row in result["recent_project_decisions"]] == [exact_decision["id"]]
+
+    # 手工精确保留的同名卡与旧 slug 都存在时，只取精确项目卡。
+    rel = "projects/exact-short.md"
+    exact = MemoryDocument("exact-card", rel, "projects", "独立背景", "精确项目卡。", project="Alpha Lab")
+    atomic_write_text(cfg.memory_repo / rel, serialize_document(exact))
+    result = memory_bootstrap(cfg, project="Alpha Lab")
+    assert result["current_project"]["id"] == exact.id
+    assert [row["id"] for row in result["recent_project_decisions"]] == [exact_decision["id"]]
+    assert [hit["id"] for hit in memory_search(cfg, "兼容范围", project="Alpha Lab")["hits"]] == [exact_decision["id"]]
+
+
+def test_mcp_project_reads_match_full_long_project_identity(memory_cfg: AppConfig) -> None:
+    prefix = "common-" + "p" * 93
+    names = [prefix + "-alpha", prefix + "-beta"]
+    records = {}
+    for name in names:
+        card = memory_write(memory_cfg, "project", "范围核验背景", "检查隔离范围。", project=name)
+        decision = memory_write(memory_cfg, "episodic", "范围核验决策", "检查隔离范围。", project=name)
+        records[name] = (card["id"], decision["id"])
+
+    for name in names:
+        card_id, decision_id = records[name]
+        other = next(other for other in names if other != name)
+        result = memory_bootstrap(memory_cfg, project=f" {name} ")
+        assert (result["current_project"]["project"], result["current_project"]["id"]) == (name, card_id)
+        assert [entry["id"] for entry in result["recent_project_decisions"]] == [decision_id]
+        assert [entry["project"] for entry in result["active_projects"]] == [other]
+        hits = memory_search(memory_cfg, "范围核验", project=name)["hits"]
+        assert {hit["id"] for hit in hits} == {card_id, decision_id}
+    missing = memory_bootstrap(memory_cfg, project=prefix)
+    assert missing["current_project"] is None and not missing["recent_project_decisions"]
+    assert memory_search(memory_cfg, "范围核验", project=prefix)["hits"] == []
+
+
 def test_bootstrap_fits_ten_chinese_projects_and_five_highlights(memory_cfg: AppConfig) -> None:
     """默认预算同时容纳核心、当前项目、决策、其他项目印象与近期标题。"""
     cfg = memory_cfg
@@ -743,6 +796,8 @@ def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_pa
                 "memory_correct", "memory_proposals",
             }
             assert "当次对话" in next(tool["description"] for tool in listed if tool["name"] == "memory_proposals")
+            search_description = next(tool["description"] for tool in listed if tool["name"] == "memory_search")
+            assert "完整项目" in search_description and "旧 slug" in search_description and "加权" not in search_description
             assert all(tool["outputSchema"]["type"] == "object" for tool in listed)
 
             def call(name: str, arguments: dict) -> dict:
