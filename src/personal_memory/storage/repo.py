@@ -8,8 +8,10 @@ import os
 import re
 import stat
 import uuid
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Iterator
 
 from personal_memory.config import AppConfig
@@ -502,29 +504,101 @@ def _project_card_slug(name: str) -> str:
     return f"{prefix}-{digest}"
 
 
+class ProjectIdentityError(ValueError):
+    """项目卡无法唯一定位，调用方可保留本批原件并继续处理其他项目。"""
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectTarget:
+    rel_path: str
+    source: MemoryDocument | None = None
+    digest: str = ""
+
+    @property
+    def archive_path(self) -> str | None:
+        return self.source.rel_path if self.source and self.source.bucket == "archive" else None
+
+
+def _check_identity_conflict(root: Path, doc_id: str, buckets: tuple[str, ...]) -> None:
+    """按 Markdown 原件核对另一层；按 ID 去重的派生索引无法证明唯一性。"""
+    for bucket in buckets:
+        for path, _ in iter_markdown_stats(root / bucket, reject_links=True):
+            try:
+                other, _ = parse_markdown_file(path, path.relative_to(root).as_posix(), bucket)
+            except FileNotFoundError:
+                continue
+            if other.id == doc_id:
+                raise ProjectIdentityError("冷热两层存在同 ID 原件冲突，已保留双方，请人工核对。")
+
+
+def _find_project(root: Path, expected_id: str, name: str = "") -> _ProjectTarget | None:
+    """仅在预期路径缺失时扫描原件。索引按 ID 去重，不能用于判断是否有多个原件。"""
+    match = None
+    names = {name, _project_card_slug(name)} if name and len(name) <= PROJECT_SLUG_PREFIX_LEN else {name}
+    for bucket in ("projects", "archive"):
+        for path, _ in iter_markdown_stats(root / bucket, reject_links=True):
+            rel = path.relative_to(root).as_posix()
+            doc, digest = parse_markdown_file(path, rel, bucket)
+            if doc.id != expected_id and not (name and doc.project in names):
+                continue
+            if bucket == "archive":
+                try:
+                    is_project = _archive_bucket(doc) == "projects"
+                    if is_project:
+                        rel = _archive_destination(doc)
+                        _check_managed_path(root / rel)
+                except ValueError as exc:
+                    raise ProjectIdentityError("项目卡归档来源路径无效，无法安全续写。") from exc
+                if not is_project:
+                    if doc.id == expected_id:
+                        raise ProjectIdentityError("项目卡 ID 与其他归档原件冲突。")
+                    continue
+                if (root / rel).exists():
+                    raise ProjectIdentityError("项目卡恢复路径已被占用，已保留双方原件。")
+            if match is not None or doc.extra_meta.get("frontmatter_error"):
+                raise ProjectIdentityError("项目卡原件重复或损坏，无法安全续写。")
+            match = _ProjectTarget(rel, doc, digest)
+    return match
+
+
 def project_note_rel_path(repo_root: Path, project: str, title: str = "") -> str:
-    """使用独立项目卡文件名并沿周梦留下的主卡指针写入。"""
+    """只读定位项目卡，含合并别名和归档卡的恢复位置。"""
+    return _resolve_project_note(repo_root, project, title).rel_path
+
+
+def _resolve_project_note(repo_root: Path, project: str, title: str = "") -> _ProjectTarget:
     root = repo_root.resolve()
     name = normalize_project_name(project or title)
-    rel = f"projects/{_project_card_slug(name)}.md"
+    slug = _project_card_slug(name)
+    rel = f"projects/{slug}.md"
     previous = None
     visited: set[str] = set()
     while rel not in visited:
         visited.add(rel)
         path = root / rel
         _check_managed_path(path)
-        if not path.is_file() and previous is None:
-            return rel
-        doc, _ = parse_markdown_file(path, rel, "projects")
+        if path.is_file():
+            doc, digest = parse_markdown_file(path, rel, "projects")
+            _check_identity_conflict(root, doc.id, ("archive",))
+            resolved = _ProjectTarget(rel, doc, digest)
+        else:
+            expected_id = previous.extra_meta["superseded_by"] if previous else f"proj_{slug}"
+            resolved = _find_project(root, expected_id, "" if previous else name)
+            if resolved is None:
+                if previous is not None:
+                    raise ProjectIdentityError("项目分身的主卡已失踪，无法安全续写。")
+                return _ProjectTarget(rel)
+            doc = resolved.source
+            visited.add(resolved.rel_path)
         broken_meta = doc.extra_meta.get("frontmatter_error")
         if previous is None:
             if (max(len(name), len(doc.project)) > PROJECT_SLUG_PREFIX_LEN
                     and (doc.project != name or broken_meta)):
                 # 首卡仍须与请求的长项目完全一致，不能仅凭文件名或哈希认领。
-                raise ValueError("项目卡原件归属与指定项目不符。")
+                raise ProjectIdentityError("项目卡原件归属与指定项目不符。")
         else:
             if doc.id != previous.extra_meta["superseded_by"] or broken_meta:
-                raise ValueError("项目分身的主卡指针与原件不符。")
+                raise ProjectIdentityError("项目分身的主卡指针与原件不符。")
             # 合并允许主卡归属不同。跨长项目时，每一跳还需目标卡确认合并关系。
             if (max(len(name), len(previous.project), len(doc.project)) > PROJECT_SLUG_PREFIX_LEN
                     and doc.project != previous.project and previous.id not in doc.supersedes
@@ -532,17 +606,21 @@ def project_note_rel_path(repo_root: Path, project: str, title: str = "") -> str
                         doc.extra_meta.get("aliases"), doc.extra_meta.get("weekly_merged_projects"),
                         doc.extra_meta.get("monthly_merged_projects"),
                     ))):
-                raise ValueError("项目分身的主卡未确认该项目归属的合并关系。")
-        target = doc.extra_meta.get("superseded_by_path")
-        if doc.status != "superseded" or target is None:
-            return rel
+                raise ProjectIdentityError("项目分身的主卡未确认该项目归属的合并关系。")
+        if broken_meta:
+            raise ProjectIdentityError("项目卡原件元数据需要先修复。")
+        target = doc.extra_meta.get("superseded_by_path", doc.extra_meta.get("merged_into_path"))
         expected_id = doc.extra_meta.get("superseded_by")
+        if doc.status != "superseded" or (target is None and expected_id is None):
+            return resolved
+        if target is None and isinstance(expected_id, str) and expected_id.startswith("proj_"):
+            target = f"projects/{expected_id[5:]}.md"
         if (not isinstance(expected_id, str) or not expected_id or not isinstance(target, str)
                 or not target.startswith("projects/") or not target.endswith(".md")
                 or any(part in ("", ".", "..") for part in target.split("/")) or re.search(r"[\\\\:]", target)):
-            raise ValueError("项目分身的主卡指针无效。")
+            raise ProjectIdentityError("项目分身的主卡指针无效。")
         previous, rel = doc, target
-    raise ValueError("项目分身的主卡指针存在循环。")
+    raise ProjectIdentityError("项目分身的主卡指针存在循环。")
 
 
 def upsert_project_note_with_bytes(
@@ -560,22 +638,47 @@ def upsert_project_note_with_bytes(
     related_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path, bytes]:
     """更新项目背景卡；已有卡片的回溯更新只追加历史，不修改元数据。"""
-    rel_path = project_note_rel_path(repo_root, project, title)
+    resolved = _resolve_project_note(repo_root, project, title)
+    return _write_project_update(repo_root, resolved, project, title, content, salience, tags, source_agent,
+                                 timestamp=timestamp, historical_at=historical_at, valid_until=valid_until,
+                                 related_ids=related_ids)
+
+
+def _write_project_update(
+    repo_root: Path, resolved: _ProjectTarget, project: str, title: str, content: str,
+    salience: float, tags: list[str] | None, source_agent: str, *, timestamp: str | None,
+    historical_at: str | None, valid_until: str | None = None, related_ids: list[str] | None = None,
+) -> tuple[MemoryDocument, Path, bytes]:
+    """对已核验的位置写一次最终正文，避免先唤醒再追加留下中间版本。"""
+    rel_path = resolved.rel_path
     target = repo_root / rel_path
     proj_slug = target.stem
     ts = timestamp or now_iso()
     content = normalize_lf(content).strip()
     status = _project_status(content, title)
 
-    if target.is_file():
-        existing, _ = parse_markdown_file(target, rel_path, "projects")
+    def save(card: MemoryDocument) -> tuple[MemoryDocument, Path, bytes]:
+        if resolved.archive_path:
+            written = _move_from_archive(repo_root.resolve(), resolved.archive_path, resolved.digest, card)
+        else:
+            if resolved.source is None and target.exists():
+                raise ProjectIdentityError("项目卡写入路径已被占用。")
+            if resolved.source and sha256_text(target.read_text(encoding="utf-8-sig")) != resolved.digest:
+                raise ProjectIdentityError("项目卡原件在写入前已变化。")
+            written = atomic_write_text(target, serialize_document(card))
+        return card, target, written
+
+    if resolved.source is not None:
+        existing = resolved.source
+        if resolved.archive_path:
+            existing = _revived_document(existing, rel_path, ts)
         historical = historical_at is not None
         heading = "历史补录" if historical else "更新"
         occurred_at = historical_at or ts
         addition = f"## {heading}（{occurred_at[:16].replace('T', ' ')} · {source_agent or 'unknown'}）— {title.strip()}\n\n{content}"
         if historical:
             existing.body = f"{existing.body.rstrip()}\n\n{addition}".strip()
-            return existing, target, atomic_write_text(target, serialize_document(existing))
+            return save(existing)
         history = _project_body_without_status(existing.body).strip()
         existing.body = "\n\n".join(part for part in (status, history, addition) if part)
         existing.updated_at = ts
@@ -588,7 +691,7 @@ def upsert_project_note_with_bytes(
             existing.valid_until = valid_until
         if existing.tier == "cold":
             existing.tier = "warm"
-        return existing, target, atomic_write_text(target, serialize_document(existing))
+        return save(existing)
 
     name = normalize_project_name(project or title)
     doc = MemoryDocument(
@@ -610,7 +713,7 @@ def upsert_project_note_with_bytes(
         created_at=historical_at or ts,
         updated_at=historical_at or ts,
     )
-    return doc, target, atomic_write_text(target, serialize_document(doc))
+    return save(doc)
 
 
 def append_core_proposal(
@@ -769,6 +872,7 @@ def _proposal_entries(repo_root: Path) -> Iterator[tuple[dict[str, Any], str, tu
                 "mode": "rewrite" if mode_label in ("rewrite", _PROPOSAL_MODES["rewrite"]) else "append",
                 "title": heading[1].strip(), "reason": reason, "suggested_markdown": suggestion,
                 "created_at": fields.get("提出时间", "").strip(), "status": state[1],
+                "source_agent": fields.get("来源客户端", "").strip().strip("`") or "unknown",
             }
             if raw_links := fields.get("关联记忆 ID"):
                 try:
@@ -791,7 +895,7 @@ def list_pending_proposals(repo_root: Path) -> list[dict[str, Any]]:
     pending = []
     for entry, _, _ in _proposal_entries(repo_root):
         if entry["status"] == "pending":
-            for field in ("title", "reason", "suggested_markdown"):
+            for field in ("title", "reason", "suggested_markdown", "source_agent"):
                 entry[field] = redact_text(entry[field])[0]
             pending.append(entry)
     return pending
@@ -840,9 +944,8 @@ def resolve_core_proposal(
         target_path = f"core/{target_file}"
         target = root / target_path
         _check_managed_path(target)
-        if target.exists():
-            if mode == "rewrite":
-                core_before = target.read_bytes()
+        core_before = target.read_bytes() if target.exists() else None
+        if core_before is not None:
             doc, _ = parse_markdown_file(target, target_path, "core")
             if doc.extra_meta.get("frontmatter_error"):
                 raise ValueError("请先修复核心文件的 Frontmatter。")
@@ -858,8 +961,6 @@ def resolve_core_proposal(
             source_hash = entry.get("source_body_hash")
             if source_hash and source_hash != sha256_text(doc.body.strip()):
                 raise StaleCoreProposalError("核心档案正文已变化，请拒绝旧提案并重新生成。")
-            if target.read_bytes() != core_before:
-                raise StaleCoreProposalError("核心档案在审批期间已变化，请重新载入。")
             new_body = content
         else:
             lines = content.splitlines()
@@ -869,6 +970,8 @@ def resolve_core_proposal(
             )
             if f"\n\n{item}\n\n" not in f"\n\n{doc.body.rstrip()}\n\n":
                 new_body = "\n\n".join(part for part in (doc.body.rstrip(), item) if part)
+        if (target.read_bytes() if target.exists() else None) != core_before:
+            raise StaleCoreProposalError("核心档案在审批期间已变化，请重新载入。")
         links = list(dict.fromkeys(ref for ref in [*doc.related_ids, *entry.get("related_ids", [])] if ref != doc.id))
         if new_body is not None or links != doc.related_ids:
             if new_body is not None:
@@ -881,8 +984,11 @@ def resolve_core_proposal(
     try:
         written = atomic_write_text(proposal_path, text[:start] + status + text[end:])
     except OSError:
-        if mode == "rewrite" and core_written is not None and target.read_bytes() == core_written:
-            atomic_write_bytes(target, core_before)
+        if core_written is not None and target.is_file() and target.read_bytes() == core_written:
+            if core_before is None:
+                target.unlink()
+            else:
+                atomic_write_bytes(target, core_before)
         raise
     if core_written is not None:
         if written_paths is not None:
@@ -901,35 +1007,109 @@ def resolve_core_proposal(
     }
 
 
+def _archive_bucket(doc: MemoryDocument) -> str:
+    bucket = doc.extra_meta.get("archived_from_bucket")
+    origin = doc.extra_meta.get("archived_from_path")
+    if bucket is None and isinstance(origin, str):
+        bucket = origin.partition("/")[0]
+    if bucket is not None:
+        if bucket not in ("projects", "daily", "episodic"):
+            raise ValueError("归档来源目录无效。")
+        return bucket
+    folders = doc.rel_path.split("/")[1:-1]
+    if doc.id.startswith("proj_") or "projects" in folders:
+        return "projects"
+    if doc.id.startswith("daily_") or doc.extra_meta.get("kind") == "daily_digest" or "daily" in folders:
+        return "daily"
+    return "episodic"
+
+
+def _validate_card_path(rel: str, bucket: str) -> None:
+    if (not isinstance(rel, str) or not rel.startswith(f"{bucket}/") or not rel.endswith(".md")
+            or any(part in ("", ".", "..") for part in rel.split("/")) or re.search(r"[\\:\x00]", rel)):
+        raise ValueError("记忆原件路径无效。")
+
+
+def _archive_destination(doc: MemoryDocument) -> str:
+    bucket = _archive_bucket(doc)
+    rel = doc.extra_meta.get("archived_from_path")
+    if rel is None:
+        filename = Path(doc.rel_path).name
+        if bucket == "daily":
+            match = re.match(r"daily_([0-9]{8})(?:_|$)", doc.id)
+            day = date.fromisoformat(match[1] if match else doc.created_at[:10])
+            filename = f"{day}.md"
+        elif bucket == "projects" and doc.id.startswith("proj_"):
+            # 旧归档同名时可能在文件名末尾加过避让后缀。
+            slug = doc.id.removeprefix("proj_")
+            if slug and Path(slug).name == slug:
+                filename = f"{slug}.md"
+        rel = f"{bucket}/{filename}"
+    _validate_card_path(rel, bucket)
+    return rel
+
+
+def _revived_document(doc: MemoryDocument, rel: str, timestamp: str) -> MemoryDocument:
+    meta = doc.extra_meta.copy()
+    meta.pop("archived_from_bucket", None)
+    meta.pop("archived_from_path", None)
+    return replace(doc, rel_path=rel, bucket=rel.partition("/")[0], tier="warm", status="active",
+                   updated_at=timestamp, extra_meta=meta)
+
+
+def _create_exclusive(target: Path, data: bytes) -> None:
+    """同目录刷盘后独占发布完整文件，目标存在时不替换。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Windows 的 rename 拒绝已有目标；POSIX 的 rename 会覆盖，改用独占硬链接。
+        if os.name == "nt":
+            os.rename(temp, target)
+        else:
+            os.link(temp, target)
+    except FileExistsError as exc:
+        raise ProjectIdentityError("恢复路径已被占用，已保留双方原件。") from exc
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _move_from_archive(root: Path, old_rel: str, digest: str, revived: MemoryDocument) -> bytes:
+    source = root / old_rel
+    target = root / revived.rel_path
+    _check_managed_path(source)
+    _check_managed_path(target)
+    _check_identity_conflict(root, revived.id, ("projects", "episodic", "daily"))
+    written = serialize_document(revived).encode("utf-8")
+    _create_exclusive(target, written)
+    try:
+        if sha256_text(source.read_text(encoding="utf-8-sig")) != digest:
+            raise ProjectIdentityError("归档原件在恢复期间已变化。")
+        source.unlink()
+    except (OSError, ValueError):
+        if target.is_file() and target.read_bytes() == written:
+            target.unlink()
+        raise
+    return written
+
+
 def reactivate_archived_doc(
     repo_root: Path, doc: MemoryDocument, *, written_blobs: dict[str, bytes | None] | None = None,
 ) -> tuple[MemoryDocument, Path, str]:
-    """冷层唤醒：每日日志回到 daily，其余记忆回到 episodic。"""
+    """按归档来源恢复，旧卡按项目 ID、日志日期或原文件名恢复。"""
     root = repo_root.resolve()
-    old_abs = root / doc.rel_path
     old_rel = doc.rel_path
-    bucket = "daily" if doc.extra_meta.get("kind") == "daily_digest" else "episodic"
-    filename = old_abs.name
-    if bucket == "daily":
-        filename = f"{date.fromisoformat(doc.created_at[:10]).isoformat()}.md"
-    dest_dir = root / bucket
-    _check_managed_path(dest_dir)
-    new_abs = dest_dir / filename
-    while new_abs.exists() or new_abs.is_symlink():
-        new_abs = dest_dir / f"{Path(filename).stem}-re{uuid.uuid4().hex[:8]}.md"
-
-    doc.rel_path = new_abs.relative_to(root).as_posix()
-    doc.bucket = bucket
-    doc.tier = "warm"
-    doc.status = "active"
-    doc.updated_at = now_iso()
-
-    written = atomic_write_text(new_abs, serialize_document(doc))
-    try:
-        old_abs.unlink()
-    except OSError:
-        new_abs.unlink(missing_ok=True)
-        raise
+    _validate_card_path(old_rel, "archive")
+    _check_managed_path(root / old_rel)
+    current, digest = parse_markdown_file(root / old_rel, old_rel, "archive")
+    if current.id != doc.id or current.extra_meta.get("frontmatter_error"):
+        raise ValueError("归档原件身份已变化或元数据损坏。")
+    revived = _revived_document(current, _archive_destination(current), now_iso())
+    written = _move_from_archive(root, old_rel, digest, revived)
     if written_blobs is not None:
-        written_blobs.update({old_rel: None, doc.rel_path: written})
-    return doc, new_abs, old_rel
+        written_blobs.update({old_rel: None, revived.rel_path: written})
+    return revived, root / revived.rel_path, old_rel

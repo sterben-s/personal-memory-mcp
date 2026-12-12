@@ -98,5 +98,6 @@ class ClaudeCodeSource:
             if machine_session or (not match_directory and session_id and cwd):
                 break
         checkpoint = read_jsonl(path, cursor, consume)
-        project = str(matched_project) if matched_project is not None else self.project_hint(path, cwd) if cwd else ""
-        return HarvestBatch(session_id or path.stem, project, [] if machine_session else turns, checkpoint, cwd=cwd)
+        # 编码目录可能只匹配到工作区根。保留真实 cwd 供工作区内的一级项目判定。
+        hint = str(matched_project) if matched_project is not None else self.project_hint(path, cwd) if cwd else ""
+        return HarvestBatch(session_id or path.stem, hint, [] if machine_session else turns, checkpoint, cwd=cwd)

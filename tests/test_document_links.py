@@ -36,7 +36,7 @@ def test_v3_migration_preserves_stats_and_vectors_and_backfills_edges(memory_cfg
         old_stats = conn.execute("SELECT rowid, * FROM access_stats").fetchall()
         old_vectors = conn.execute("SELECT rowid, * FROM document_embeddings").fetchall()
     with open_db(cfg) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert conn.execute("SELECT DISTINCT file_mtime_ns FROM documents").fetchone()[0] == -1
     assert sync_index(cfg)["upserted"] == 0
     with open_db(cfg) as conn:
@@ -161,6 +161,32 @@ def test_batch_upsert_refreshes_only_affected_edges(memory_cfg):
         assert conn.execute("SELECT COUNT(*) FROM deleted_link_sources WHERE src_id = '无关来源'").fetchone()[0] == 0
         assert [row["id"] for row in get_document_links(conn, "先存在的引用")["outgoing"]] == ["后写目标"]
         assert [row["id"] for row in get_document_links(conn, "后写目标")["outgoing"]] == ["无关目标"]
+
+
+def test_sync_refreshes_affected_sources_once_after_batch(memory_cfg):
+    from personal_memory.index.links import get_document_links
+
+    cfg = memory_cfg
+    _note(cfg, "unrelated", body="[[stable]]")
+    _note(cfg, "stable")
+    _note(cfg, "source", body="[[改名]] [[重名]]", related_ids=["added"], supersedes=["removed"])
+    _note(cfg, "first", title="重名")
+    _note(cfg, "removed")
+    sync_index(cfg)
+    with open_db(cfg) as conn:
+        conn.execute("CREATE TEMP TABLE old_edges(src TEXT, dst TEXT)")
+        conn.execute("""CREATE TEMP TRIGGER track_edges AFTER DELETE ON document_links
+                        BEGIN INSERT INTO old_edges VALUES (old.src_id, old.dst_id); END""")
+        (cfg.memory_repo / "episodic/removed.md").unlink()
+        _note(cfg, "added", title="改名")
+        _note(cfg, "second", title="重名")
+        sync_index(cfg, conn=conn)
+        assert [tuple(r) for r in conn.execute("SELECT * FROM old_edges ORDER BY dst")] == [
+            ("source", "first"), ("source", "removed"),
+        ]
+        assert [r["id"] for r in get_document_links(conn, "source")["outgoing"]] == ["added"]
+        assert [r["id"] for r in get_document_links(conn, "added")["backlinks"]] == ["source"]
+        assert not get_document_links(conn, "source")["supersedes"]
 
 
 def test_daily_dream_admits_only_related_ids_in_prompt_and_still_in_repo(memory_cfg):

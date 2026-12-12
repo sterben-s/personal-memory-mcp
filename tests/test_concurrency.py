@@ -10,9 +10,12 @@ import time
 from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
+import pytest
+
 from personal_memory.config import AppConfig
-from personal_memory.index import open_db, sync_index
-from personal_memory.mcp_server.tools import memory_read, memory_search, memory_write
+from personal_memory.dream.lock import DreamLock, DreamLockError
+from personal_memory.index import open_db, search_memories, sync_index, transaction
+from personal_memory.mcp_server.tools import memory_correct, memory_proposals, memory_read, memory_search, memory_write
 from personal_memory.storage.markdown_io import parse_markdown_file, serialize_document
 from personal_memory.storage.repo import init_memory_repo
 
@@ -58,6 +61,83 @@ def _run_client(repo: Path, output: Path, agent: str, seed_id: str, seed_body: s
 
     report = {"pid": os.getpid(), "writes": writes, "searches": searches, "reads": reads}
     output.write_text(json.dumps(report), encoding="utf-8", newline="\n")
+
+
+def _hold_index_writer(cfg, ready, release):
+    with open_db(cfg) as conn, transaction(conn):
+        conn.execute("UPDATE documents SET title = '未提交'")
+        ready.set()
+        assert release.wait(30)
+
+
+def test_unchanged_sync_and_search_do_not_wait_for_another_writer(memory_cfg):
+    cfg = memory_cfg
+    card = memory_write(cfg, "episodic", "航道", "海图 NauticalMarker")
+    sync_index(cfg)
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    writer = ctx.Process(target=_hold_index_writer, args=(cfg, ready, release))
+    writer.start()
+    try:
+        assert ready.wait(15)
+        with open_db(cfg) as conn:
+            conn.execute("PRAGMA busy_timeout = 0")
+            assert sync_index(cfg, conn=conn)["unchanged"] == 1
+            assert not conn.in_transaction and conn.total_changes == 0
+        hit, = search_memories(cfg, "NauticalMarker")
+        assert (hit.id, hit.title) == (card["id"], "航道")
+    finally:
+        release.set()
+        writer.join(10)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join()
+    assert writer.exitcode == 0
+
+
+def _hold_web_lock(repo, ready, release) -> None:
+    with DreamLock(repo, purpose="harvest"):
+        ready.set()
+        assert release.wait(30)
+
+
+def test_mcp_writes_respect_another_process_lock_except_inbox(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    repo = cfg.memory_repo
+    init_memory_repo(cfg, init_git=False)
+    card = memory_write(cfg, "project", "港区", "原文", project="port")
+    cold = memory_write(cfg, "episodic", "冷卡", "历史")
+    memory_correct(cfg, cold["id"], "archive")
+    memory_write(cfg, "core", "待审批", "临时样例")
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    holder = ctx.Process(target=_hold_web_lock, args=(repo, ready, release))
+    holder.start()
+    try:
+        assert ready.wait(15)
+        assert memory_write(cfg, "inbox", "并发", "独立文件")["status"] == "ok"
+        before = {path: path.read_bytes() for path in repo.rglob("*.md")}
+        proposal, = memory_proposals(cfg, "list")["proposals"]
+        for target in ("project", "episodic", "core"):
+            with pytest.raises(DreamLockError, match="重试"):
+                memory_write(cfg, target, "并发", "不可覆盖", project="port")
+        with pytest.raises(DreamLockError, match="重试"):
+            memory_correct(cfg, card["id"], "archive")
+        for action in ("approve", "reject"):
+            with pytest.raises(DreamLockError, match="重试"):
+                memory_proposals(cfg, action, proposal["proposal_id"])
+        assert memory_read(cfg, cold["id"])["archived"]
+        with pytest.raises(DreamLockError, match="重试"):
+            memory_read(cfg, cold["id"], restore=True)
+        assert before == {path: path.read_bytes() for path in repo.rglob("*.md")}
+    finally:
+        release.set()
+        holder.join(10)
+        if holder.is_alive():
+            holder.terminate()
+            holder.join()
+    assert holder.exitcode == 0
+    assert memory_write(cfg, "project", "更新", "锁已释放", project="port")["id"] == card["id"]
 
 
 def test_t6_four_processes_write_search_and_read(memory_cfg: AppConfig, tmp_path: Path) -> None:

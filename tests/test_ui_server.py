@@ -414,6 +414,23 @@ def test_overview_counts_harvest_dream_and_backfill_progress(repo_cfg: AppConfig
     assert [item["title"] for item in overview["projects"]] == ["演示项目"]
 
 
+def test_overview_project_total_and_unavailable_proposals(repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    for i in range(13):
+        upsert_project_note(repo_cfg.memory_repo, f"demo-{i}", f"项目{i}", "近期进展")
+
+    def unavailable(repo):
+        raise OSError("private-details")
+
+    with LiveServer(repo_cfg) as server:
+        overview = server.get("/api/overview")["overview"]
+        assert overview["project_total"] == 14 and len(overview["projects"]) == 12
+        assert overview["proposals_error"] is None
+        monkeypatch.setattr("personal_memory.ui.server.list_pending_proposals", unavailable)
+        overview = server.get("/api/overview")["overview"]
+        assert "提案" in overview["proposals_error"] and "private-details" not in str(overview)
+        assert overview["counts"]["pending_proposals"] is None
+
+
 def test_overview_reuses_backfill_classification_and_tracks_file_changes(
     repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -459,7 +476,7 @@ def test_overview_on_empty_repo_reports_zeros_without_error(tmp_path: Path) -> N
 
 
 def test_overview_survives_unreadable_proposal_directory(tmp_path: Path) -> None:
-    """提案目录缺失或不是目录时概览仍可用：计数为 0 且不报 500。"""
+    """提案目录变成普通文件时，glob 会静默返回空列表，概览仍须提示读取失败。"""
     cfg = AppConfig(memory_repo=tmp_path / "memory", workspace_root=tmp_path)
     init_memory_repo(cfg, init_git=False)
     (cfg.memory_repo / "proposals").rmdir()
@@ -467,7 +484,8 @@ def test_overview_survives_unreadable_proposal_directory(tmp_path: Path) -> None
     with LiveServer(cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
         status, _, overview = server.request("GET", "/api/overview")
     assert status == 200
-    assert overview["overview"]["counts"]["pending_proposals"] == 0
+    assert overview["overview"]["counts"]["pending_proposals"] is None
+    assert "提案" in overview["overview"]["proposals_error"]
     assert overview["overview"]["core"]
 
 
@@ -1028,6 +1046,83 @@ def test_related_and_bidirectional_supersedes_are_redacted_and_read_only(repo_cf
         assert [tuple(row) for row in conn.execute("SELECT * FROM access_stats")] == stats
 
 
+def test_detail_only_checks_neighbors_and_lineage_filters_before_path_checks(
+    repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from personal_memory.ui import server as ui
+
+    docs = [
+        MemoryDocument("focus", "episodic/focus.md", "episodic", "决定", "[[basis]]", project="north",
+                       supersedes=["past"], extra_meta={"superseded_by": "pointer"}),
+        MemoryDocument("past", "episodic/past.md", "episodic", "旧版", "旧方案", project="north", status="superseded"),
+        MemoryDocument("next", "episodic/next.md", "episodic", "新版", "新方案", project="south", supersedes=["focus"]),
+        MemoryDocument("pointer", "archive/pointer.md", "archive", "旧指针", "旧记录", status="archived"),
+        MemoryDocument("basis", "episodic/basis.md", "episodic", "依据", "证据", project="south"),
+        MemoryDocument("back", "episodic/back.md", "episodic", "引用", "参考", project="south", related_ids=["focus"]),
+    ]
+    for doc in docs:
+        atomic_write_text(repo_cfg.memory_repo / doc.rel_path, serialize_document(doc))
+    nearby = {write_episodic_note(repo_cfg.memory_repo, f"近况{i}", "项目近况", project="north")[0].rel_path
+              for i in range(20)}
+    checked = []
+    original = ui._can_display_path
+
+    def track(cfg, rel):
+        checked.append(rel)
+        return original(cfg, rel)
+
+    monkeypatch.setattr(ui, "_can_display_path", track)
+    with LiveServer(repo_cfg) as server:
+        focus = server.get("/api/doc?id=focus")["doc"]
+        assert {row["id"] for row in focus["relations"]["superseded_by"]} == {"next", "pointer"}
+        assert [row["id"] for row in focus["relations"]["supersedes"]] == ["past"]
+        assert focus["links"]["outgoing"][0]["id"] == "basis"
+        assert focus["links"]["backlinks"][0]["id"] == "back"
+        assert len(focus["relations"]["related"]) == 6
+        assert set(checked) <= nearby | {doc.rel_path for doc in docs}
+        assert sum(path in nearby for path in checked) <= 12
+        for route in ("lineage", "relations"):
+            checked.clear()
+            graph = server.get(f"/api/{route}?project=north")
+            assert set(checked) == nearby | {"episodic/focus.md", "episodic/past.md"}
+            assert {node["project"] for node in graph["nodes"]} == {"north"}
+            assert graph["edges"] == [{"source": "focus", "target": "past", "type": "supersedes"}]
+            assert {"north", "south"} <= set(graph["projects"])
+
+
+def test_detail_hits_never_scan_repo_and_refresh_edited_card(repo_cfg: AppConfig, monkeypatch) -> None:
+    repo = repo_cfg.memory_repo
+    old = MemoryDocument("past", "archive/past.md", "archive", "旧版", "旧内容", status="archived")
+    current = MemoryDocument("today", "episodic/today.md", "episodic", "新版", "原正文")
+    for doc in (old, current):
+        atomic_write_text(repo / doc.rel_path, serialize_document(doc))
+    sync_index(repo_cfg)
+
+    def unexpected_scan(*args, **kwargs):
+        raise AssertionError("已索引的单卡不应触发全仓同步或目录枚举")
+
+    monkeypatch.setattr("personal_memory.ui.server.sync_index", unexpected_scan)
+    monkeypatch.setattr("personal_memory.index.indexer.iter_indexable_stats", unexpected_scan)
+    with LiveServer(repo_cfg) as server:
+        for doc in (old, current):
+            for ref in (doc.id, doc.rel_path):
+                assert server.get(f"/api/doc?id={ref}")["doc"]["body"] == doc.body
+        current.body = "新正文 [[proj_demo]]"
+        current.supersedes = [old.id]
+        atomic_write_text(repo / current.rel_path, serialize_document(current))
+        changed = server.get(f"/api/doc?id={current.rel_path}")["doc"]
+        assert changed["body"] == current.body
+        assert changed["links"]["outgoing"][0]["id"] == "proj_demo"
+        assert changed["relations"]["supersedes"][0]["id"] == old.id
+        assert server.get("/api/doc?id=past")["doc"]["relations"]["superseded_by"][0]["id"] == current.id
+        assert server.get("/api/doc?id=proj_demo")["doc"]["links"]["backlinks"][0]["id"] == current.id
+        current.body, current.supersedes = "再次更正", []
+        atomic_write_text(repo / current.rel_path, serialize_document(current))
+        assert server.get("/api/doc/today")["doc"]["body"] == current.body
+        assert not server.get("/api/doc?id=past")["doc"]["links"]["superseded_by"]
+        assert not server.get("/api/doc?id=proj_demo")["doc"]["links"]["backlinks"]
+
+
 def test_read_doc_returns_full_body_and_capability_flags(repo_cfg: AppConfig) -> None:
     note, _ = write_episodic_note(repo_cfg.memory_repo, "一条完整记忆", "第一行\n\n第二行", project="demo")
     with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
@@ -1043,6 +1138,7 @@ def test_read_doc_by_rel_path_and_rejects_unknown(repo_cfg: AppConfig) -> None:
     rel_path = path.relative_to(repo_cfg.memory_repo.resolve()).as_posix()
     with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
         by_path = server.get(f"/api/doc?id={urllib.parse.quote(rel_path)}")
+        assert server.get(f"/api/doc/{note.id}") == by_path
         assert server.request("GET", "/api/doc?id=")[0] == 404
         assert server.request("GET", "/api/doc?id=mem_00000000_nosuch")[0] == 404
     assert by_path["doc"]["id"] == note.id and by_path["doc"]["rel_path"] == rel_path
@@ -1278,6 +1374,105 @@ def test_archive_moves_to_cold_tier_then_reactivate_restores(repo_cfg: AppConfig
     assert same_id == [source]
 
 
+def test_correct_episode_updates_index_links_and_only_snapshots_changed_cards(git_repo_cfg: AppConfig) -> None:
+    repo = git_repo_cfg.memory_repo
+    old, path = write_episodic_note(repo, "旧决定", "旧方案 [[端口排坑]]", project="demo", tags=["试验"],
+                                    salience=0.83, valid_until="2099-08-01", related_ids=["proj_demo"])
+    run_git(repo, "add", "--", old.rel_path)
+    run_git(repo, "commit", "-m", "旧决定基线")
+    draft = repo / "projects/demo.md"
+    atomic_write_text(draft, draft.read_text(encoding="utf-8") + "\n人工暂存\n")
+    run_git(repo, "add", "--", "projects/demo.md")
+    atomic_write_text(draft, draft.read_text(encoding="utf-8") + "未暂存草稿\n")
+    before = git_worktree_status(repo)
+    with LiveServer(git_repo_cfg) as server:
+        result = server.post(f"/api/doc/{old.id}/correct", {"content": "  改为铁路  ", "reason": "场地变化"})
+        new_id, rel = result["doc_id"], result["rel_path"]
+        assert new_id != old.id and rel != old.rel_path
+        assert result == {"ok": True, "doc_id": new_id, "old_id": old.id, "bucket": "episodic",
+                          "rel_path": rel, "message": "已更正并更新索引。"}
+        with open_db(git_repo_cfg) as conn:
+            assert dict(conn.execute("SELECT id, status FROM documents WHERE id IN (?, ?)", (old.id, new_id))) == {
+                old.id: "superseded", new_id: "active",
+            }
+            assert conn.execute("SELECT body FROM documents WHERE id = ?", (new_id,)).fetchone()[0] == "改为铁路"
+        replacement, _ = parse_markdown_file(repo / rel, rel, "episodic")
+        assert (replacement.project, replacement.tags, replacement.salience, replacement.valid_until) == (
+            "demo", ["试验"], 0.83, "2099-08-01",
+        )
+        assert replacement.supersedes == [old.id] and "proj_demo" in replacement.related_ids
+        assert parse_markdown_file(path, old.rel_path, "episodic")[0].extra_meta["correction_reason"] == "场地变化"
+        assert server.get(f"/api/doc?id={old.id}")["doc"]["links"]["superseded_by"][0]["id"] == new_id
+        assert "端口排坑" in {link["title"] for link in server.get(f"/api/doc?id={new_id}")["doc"]["links"]["outgoing"]}
+        assert server.server.flush_background()
+    assert _head_paths(repo) == {old.rel_path, rel}
+    assert git_worktree_status(repo) == before == {"projects/demo.md": "MM"}
+    assert "未暂存草稿" in draft.read_text(encoding="utf-8")
+    assert "未暂存草稿" not in run_git(repo, "show", ":projects/demo.md").stdout
+
+
+def test_correct_project_keeps_history_identity_and_snapshot_clean(git_repo_cfg: AppConfig) -> None:
+    repo = git_repo_cfg.memory_repo
+    with LiveServer(git_repo_cfg) as server:
+        card, = server.get("/api/search?category=projects")["items"]
+        ref = card["id"]
+        result = server.post(f"/api/doc/{ref}/correct", {"content": "改走铁路。", "valid_until": "2099-01-01"})
+        assert result == {"ok": True, "doc_id": ref, "old_id": ref, "bucket": "projects",
+                          "rel_path": card["rel_path"], "message": "已更正并更新索引。"}
+        updated = server.get(f"/api/doc?id={ref}")["doc"]
+        assert updated["status"] == "active" and updated["valid_until"] == "2099-01-01"
+        assert "改走铁路" in updated["body"] and "演示项目背景卡" in updated["body"]
+        assert server.server.flush_background()
+    assert _head_paths(repo) == {card["rel_path"]} and git_worktree_status(repo) == {}
+
+
+def test_correct_rolls_back_both_cards_on_index_failure(repo_cfg: AppConfig) -> None:
+    repo = repo_cfg.memory_repo
+    original = {p: p.read_bytes() for p in (repo / "episodic").glob("*.md")}
+    with open_db(repo_cfg) as conn:
+        ref = conn.execute("SELECT id FROM documents WHERE bucket = 'episodic' LIMIT 1").fetchone()[0]
+        conn.execute("""CREATE TRIGGER fail_new_card BEFORE INSERT ON documents
+                        WHEN NEW.body = '无法入索引' BEGIN SELECT RAISE(ABORT, 'stop'); END""")
+    with LiveServer(repo_cfg) as server:
+        status, _, data = server.request("POST", f"/api/doc/{ref}/correct", {"content": "无法入索引"}, UI_HEADER)
+        assert status == 503 and data["error"]
+    assert {p: p.read_bytes() for p in (repo / "episodic").glob("*.md")} == original
+    with open_db(repo_cfg) as conn:
+        assert conn.execute("SELECT status FROM documents WHERE id = ?", (ref,)).fetchone()[0] == "active"
+
+
+def test_correct_rejects_draft_on_target(git_repo_cfg: AppConfig) -> None:
+    repo = git_repo_cfg.memory_repo
+    with LiveServer(git_repo_cfg) as server:
+        card, = server.get("/api/search?category=projects")["items"]
+        path = repo / card["rel_path"]
+        before = atomic_write_text(path, path.read_text(encoding="utf-8") + "\n手工草稿\n")
+        status, _, data = server.request("POST", f"/api/doc/{card['id']}/correct", {"content": "新说法"}, UI_HEADER)
+        assert status == 409 and data["error"]
+    assert path.read_bytes() == before and git_worktree_status(repo) == {card["rel_path"]: " M"}
+
+
+def test_correct_rejects_invalid_targets_and_input_without_writes(repo_cfg: AppConfig) -> None:
+    repo = repo_cfg.memory_repo
+    for ref, bucket, state in (("frozen", "archive", "archived"), ("day", "daily", "active"),
+                               ("outdated", "episodic", "superseded"), ("live", "episodic", "active")):
+        doc = MemoryDocument(ref, f"{bucket}/{ref}.md", bucket, "原件", "保留", status=state)
+        atomic_write_text(repo / doc.rel_path, serialize_document(doc))
+    original = {p: p.read_bytes() for p in repo.rglob("*.md")}
+    with LiveServer(repo_cfg) as server:
+        core = server.get("/api/overview")["overview"]["core"][0]["id"]
+        for ref in (core, "frozen", "day", "outdated", "unknown"):
+            status, _, data = server.request("POST", f"/api/doc/{ref}/correct", {"content": "更正"}, UI_HEADER)
+            assert status in ({404} if ref == "unknown" else {400, 409}) and data["error"]
+            if ref == core:
+                assert "核心" in data["error"]
+        for body in ({}, {"content": " \n "}, {"content": 3}, {"content": "更正", "reason": []},
+                     {"content": "更正", "valid_until": "2099-02-30"}, {"content": "更正", "valid_until": 3}):
+            status, _, data = server.request("POST", "/api/doc/live/correct", body, UI_HEADER)
+            assert status == 400 and data["error"]
+    assert {p: p.read_bytes() for p in repo.rglob("*.md")} == original
+
+
 def test_doc_actions_commit_only_edited_or_moved_paths(git_repo_cfg: AppConfig) -> None:
     repo = git_repo_cfg.memory_repo
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
@@ -1373,6 +1568,7 @@ def test_write_actions_return_409_while_dream_lock_is_held(repo_cfg: AppConfig) 
                 ("/api/core/save", {"file": "rules.md", "body": "不应写入"}),
                 ("/api/doc/pin", {"id": "x"}),
                 ("/api/doc/archive", {"id": "x"}),
+                ("/api/doc/x/correct", {"content": "新说法"}),
                 ("/api/proposal/decide", {"proposal_id": "x", "action": "approve"}),
             ):
                 status, _, data = server.request("POST", path, body=body, headers=UI_HEADER)
@@ -1852,8 +2048,10 @@ def test_app_js_contains_required_api_endpoints() -> None:
     source = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
     assert 'requestJSON(`/api/${path}`)' in source
     for endpoint in ('"overview"', '"proposals"', '"reports"', '`report?date=', '`search?q=',
-                     '`doc?id=', '`core/${enc(file)}`', '"relations"'):
+                     '`doc?id=', '`core/${enc(file)}`', '`lineage${query}`'):
         assert f'getJSON({endpoint}' in source, endpoint
+    assert '`?project=${enc(key)}`' in source
+    assert 'postJSON(`/api/doc/${enc(doc.id)}/correct`' in source
     assert '`/api/proposals/${enc(p.proposal_id)}/${action}`' in source
     assert 'finish("approve")' in source and 'finish("reject")' in source
     assert 'requestJSON(`/api/core/${enc(file)}`, "PUT", { body, content_hash: data.content_hash })' in source

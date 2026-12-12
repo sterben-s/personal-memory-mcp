@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 from personal_memory.config import AppConfig
@@ -67,5 +67,4 @@ class CodexSource:
                 break
         checkpoint = read_jsonl(path, cursor, consume)
         suffix = _UUID_SUFFIX.search(path.stem)
-        return HarvestBatch(session_id or (suffix[0] if suffix else path.stem),
-                            PureWindowsPath(cwd or fallback_cwd).name, turns, checkpoint)
+        return HarvestBatch(session_id or (suffix[0] if suffix else path.stem), cwd or fallback_cwd, turns, checkpoint)

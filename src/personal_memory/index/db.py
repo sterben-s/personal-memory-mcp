@@ -100,6 +100,29 @@ CREATE TABLE IF NOT EXISTS document_embeddings (
 """
 
 
+class _IndexConnection(sqlite3.Connection):
+    """保留显式配置的仓根，单篇写入无需从数据库文件名反推路径。"""
+
+    repo_root: Path | None = None
+
+
+def indexed_file_size(conn: sqlite3.Connection, rel_path: str, mtime: int) -> int | None:
+    """仅为同版本的仓内原件登记大小，纯 SQLite 调用仍可只提供修改时间。"""
+    if not isinstance(conn, _IndexConnection) or conn.repo_root is None:
+        return None
+    root = conn.repo_root
+    path = root / rel_path
+    if not path.is_relative_to(root) or ".." in path.parts:
+        return None
+    try:
+        if path.resolve() != path:
+            return None
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_size if info.st_mtime_ns == mtime else None
+
+
 def _enable_wal(conn: sqlite3.Connection) -> None:
     """多个进程首次打开数据库时，在等待窗口内重试 WAL 切换。"""
     deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1000
@@ -120,14 +143,16 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
     """打开文件数据库并按需建表，返回由调用方负责关闭的连接。"""
     path = cfg_or_path.db_path if isinstance(cfg_or_path, AppConfig) else Path(cfg_or_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+    conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None, factory=_IndexConnection)
     try:
+        if isinstance(cfg_or_path, AppConfig):
+            conn.repo_root = cfg_or_path.memory_repo.resolve()
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 5:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 6:
             with transaction(conn):
                 # 在写锁内二次核对，避免多进程同时迁移旧库。
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -167,7 +192,13 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
                     """)
                     # 首次同步重算受围栏解析修正影响的边，旧向量暂留，待下次构建替换。
                     conn.execute("UPDATE documents SET file_mtime_ns = -1")
-                    conn.execute("PRAGMA user_version = 5")
+                if version < 6:
+                    if not any(row[1] == "file_size" for row in conn.execute("PRAGMA table_info(documents)")):
+                        conn.execute("ALTER TABLE documents ADD COLUMN file_size INTEGER")
+                    # 无变化的读取只遍历覆盖索引，不加载含正文的表页。
+                    conn.execute("""CREATE INDEX IF NOT EXISTS idx_docs_file_metadata
+                                    ON documents(rel_path, file_mtime_ns, file_size, id)""")
+                    conn.execute("PRAGMA user_version = 6")
     except BaseException:
         conn.close()
         raise

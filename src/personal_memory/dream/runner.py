@@ -19,7 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from personal_memory.config import AppConfig
-from personal_memory.dream.decay import _available_path, _local_time, _repo_path, run_decay
+from personal_memory.dream.decay import _available_path, _decay, _local_time, _repo_path, run_decay
 from personal_memory.dream.llm_client import (
     DeepSeekClient, LLMClient, LLMClientError, TokenBudgetExceeded, estimate_prompt_tokens, llm_error_summary,
 )
@@ -30,17 +30,21 @@ from personal_memory.dream.prompts import (
 )
 from personal_memory.harvest.base import is_opaque_claude_project
 from personal_memory.harvest.redactor import redact_text
-from personal_memory.index import open_db, sync_index, transaction
+from personal_memory.index import delete_document, open_db, sync_index, transaction, upsert_document
 from personal_memory.index.embeddings import sync_embeddings_best_effort
 from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso
 from personal_memory.storage.git_ops import GitSnapshotConflictError, git_commit_paths, git_worktree_status
 from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document, sha256_text
 from personal_memory.storage.repo import (
+    ProjectIdentityError,
+    _check_identity_conflict,
+    _create_exclusive,
+    _resolve_project_note,
+    _write_project_update,
     append_core_proposal_with_bytes,
+    infer_bucket,
     iter_indexable_files,
-    project_note_rel_path,
     upsert_daily_digest_with_bytes,
-    upsert_project_note_with_bytes,
     write_episodic_note_with_bytes,
 )
 
@@ -64,6 +68,10 @@ class _DirtyDreamPath(RuntimeError):
     """做梦输出将覆盖未提交的已有改动。"""
 
 
+class _UnreadableFragment(RuntimeError):
+    """入批后复查时原片已不可读，撤销整个批次。"""
+
+
 @dataclass(frozen=True, slots=True)
 class _Batch:
     """同一项目内可独立落盘的源碎片和模型输入。"""
@@ -79,8 +87,26 @@ def _is_backfill(doc: MemoryDocument) -> bool:
     return doc.rel_path.startswith("inbox/backfill/") or doc.extra_meta.get("kind") == "backfill_chunk"
 
 
+def _report_bad_fragment(report: dict[str, Any], rel: str, error: BaseException | None = None,
+                         *, fragments: tuple[_Fragment, ...] = ()) -> None:
+    pending = rel.startswith("inbox/pending/")
+    if error is None:
+        cause = "的 YAML 元数据损坏"
+    else:
+        cause = "编码不是有效 UTF-8" if isinstance(error, UnicodeDecodeError) else "读取失败"
+        if pending:
+            report["unreadable_pending"] += 1
+    path = redact_text(rel)[0]
+    reason = f"收件箱原片{cause}，已保留，待人工处理。"
+    _mark_partial(report, f"{path}：{reason}")
+    report["failed_batches"].append({
+        "queue": "pending" if pending else "backfill", "reason": reason,
+        "sources": [redact_text(doc.rel_path)[0] for doc, _ in fragments] or [path],
+    })
+
+
 def _load_inputs(
-    cfg: AppConfig, *, include_backfill: bool,
+    cfg: AppConfig, report: dict[str, Any], *, include_backfill: bool,
 ) -> tuple[_Groups, _Groups, dict[str, dict[str, MemoryDocument]], dict[str, str]]:
     """读取即时与历史队列，并单独收集不允许替代的已确认核心正文。"""
     groups: _Groups = defaultdict(list)
@@ -103,9 +129,16 @@ def _load_inputs(
             continue
         try:
             doc, digest = parse_markdown_file(path, rel_path, bucket)
-        except FileNotFoundError:
+        except (UnicodeDecodeError, OSError) as exc:
+            if bucket != "inbox":
+                if isinstance(exc, FileNotFoundError):
+                    continue
+                raise
+            _report_bad_fragment(report, rel_path, exc)
             continue
         if doc.extra_meta.get("frontmatter_error"):
+            if bucket == "inbox":
+                _report_bad_fragment(report, rel_path)
             continue
         if bucket == "projects" and doc.project:
             project_cards.add(doc.project)
@@ -171,6 +204,33 @@ def _restore_owned(path: Path, original: bytes | None, blobs: Mapping[str, bytes
         _restore(path, original)
 
 
+def _restore_cold_project(repo: Path, source: Path, archived: bytes, card: MemoryDocument,
+                          blobs: Mapping[str, bytes | None], report: dict[str, Any]) -> None:
+    """按一次迁移回滚，先保住原件，再撤销本批仍拥有的热卡。"""
+    target = _repo_path(repo, card.rel_path)
+    rel = redact_text(card.rel_path)[0]
+    conflict = f"回滚时发现同 ID 活跃项目卡，已保留外部修改并跳过冷卡恢复，请人工核对 {rel}。"
+    if _snapshot(target) != blobs[card.rel_path]:
+        try:
+            _check_identity_conflict(repo, card.id, ("projects",))
+        except ProjectIdentityError:
+            _mark_partial(report, conflict)
+            return
+    try:
+        _create_exclusive(source, archived)
+    except ProjectIdentityError:
+        _mark_partial(report, f"回滚时归档路径已被占用，已保留现有文件，请人工核对 {rel}。")
+        return
+    _restore_owned(target, None, blobs, card.rel_path)
+    # 冷卡刷盘期间热卡也可能被外部接管，只撤回刚恢复且字节未变的副本。
+    if target.is_file():
+        current, _ = parse_markdown_file(target, card.rel_path, "projects")
+        if current.id == card.id:
+            if _snapshot(source) == archived:
+                source.unlink()
+            _mark_partial(report, conflict)
+
+
 def _apply_batch(
     cfg: AppConfig,
     project: str,
@@ -180,10 +240,12 @@ def _apply_batch(
     now: datetime,
     dirty_before: dict[str, str],
     expected_blobs: dict[str, bytes | None],
-    related_whitelist: set[str],
-) -> dict[str, list[str]]:
+    visible_ids: set[str],
+    report: dict[str, Any],
+) -> tuple[dict[str, list[str]], list[MemoryDocument]]:
     """完成整批写入后冻结快照版本，普通写入异常时恢复已改文件。"""
     repo = cfg.memory_repo.resolve()
+    written_cards: list[MemoryDocument] = []
     created: list[str] = []
     daily: list[str] = []
     updated: list[str] = []
@@ -209,9 +271,12 @@ def _apply_batch(
                 if state and not (state == "??" and queued):
                     raise _DirtyDreamPath
                 path = _repo_path(repo, note.rel_path)
-                source = path.read_bytes()
-                if sha256_text(source.decode("utf-8-sig")) != digest:
-                    raise OSError("待消化碎片已变更。")
+                try:
+                    source = path.read_bytes()
+                    if sha256_text(source.decode("utf-8-sig")) != digest:
+                        raise _DirtyDreamPath
+                except (UnicodeDecodeError, OSError) as exc:
+                    raise _UnreadableFragment(note.rel_path) from exc
                 source_blobs[note.rel_path] = source
 
             if summary := response["daily_summary"]:
@@ -230,31 +295,37 @@ def _apply_batch(
 
             for item in response["project_updates"]:
                 target_project = project or item["project"]
-                rel = project_note_rel_path(repo, target_project)
-                if rel in dirty_before:
+                resolved = _resolve_project_note(repo, target_project)
+                rel, cold = resolved.rel_path, resolved.archive_path
+                if rel in dirty_before or cold in dirty_before:
                     raise _DirtyDreamPath
                 path = _repo_path(repo, rel)
                 before = _snapshot(path)
                 if before != blobs.get(rel, expected_blobs.get(rel, before)):
                     raise _DirtyDreamPath
-                if before is not None:
-                    previous, _ = parse_markdown_file(path, rel, "projects")
-                    if previous.extra_meta.get("frontmatter_error"):
-                        raise OSError("现有项目背景卡的元数据需要先修复。")
-                note, _, written = upsert_project_note_with_bytes(
-                    repo, target_project, item["title"], item["content"], salience=item["salience"],
+                if cold:
+                    source = _repo_path(repo, cold)
+                    archived = _snapshot(source)
+                    if archived is None or sha256_text(archived.decode("utf-8-sig")) != resolved.digest:
+                        raise _DirtyDreamPath
+                note, _, written = _write_project_update(
+                    repo, resolved, target_project, item["title"], item["content"], salience=item["salience"],
                     tags=item["tags"], source_agent="dream", timestamp=timestamp, historical_at=historical_at,
                 )
-                if note.rel_path not in blobs:
+                if cold:
+                    blobs[cold] = None
+                    undo.callback(_restore_cold_project, repo, source, archived, note, blobs, report)
+                elif note.rel_path not in blobs:
                     undo.callback(_restore_owned, path, before, blobs, note.rel_path)
                 blobs[note.rel_path] = written
                 updated.append(note.rel_path)
                 updated_ids.add(note.id)
+                written_cards.append(note)
 
             _repo_path(repo, "episodic")
             related_candidates = {ref for item in response["episodic_items"] for ref in item.get("related_ids", [])}
             valid_related = set()
-            for ref in related_candidates & related_whitelist & active.keys():
+            for ref in related_candidates & visible_ids & active.keys():
                 old = active[ref]
                 try:
                     current, _ = parse_markdown_file(_repo_path(repo, old.rel_path), old.rel_path, old.bucket)
@@ -262,21 +333,29 @@ def _apply_batch(
                     continue
                 if current.id == ref and not current.extra_meta.get("frontmatter_error"):
                     valid_related.add(ref)
-            replaced_ids: dict[str, None] = {}
+            replacements: dict[str, tuple[MemoryDocument, str]] = {}
             for item in response["episodic_items"]:
                 target_project = project or item["project"]
                 ids = []
                 for doc_id in item["supersedes_ids"]:
-                    # 按仓库中的同项目活跃条目校验，提示词中的候选列表可能已裁剪。
-                    if target_project != project or doc_id not in active or doc_id in updated_ids:
+                    old = active.get(doc_id)
+                    if (target_project != project or doc_id not in visible_ids or doc_id in updated_ids
+                            or old is None or old.bucket != "episodic"):
+                        continue
+                    try:
+                        current, digest = parse_markdown_file(_repo_path(repo, old.rel_path), old.rel_path, old.bucket)
+                    except FileNotFoundError:
+                        continue
+                    if (current.id != doc_id or current.project != project or current.status != "active"
+                            or current.extra_meta.get("frontmatter_error")):
                         continue
                     if backfill and first_event is not None:
-                        # 未知是哪一片支持替代时，不能用同批的较新片段替较老证据背书。
-                        previous = active[doc_id]
-                        current, _ = parse_markdown_file(_repo_path(repo, previous.rel_path), previous.rel_path, previous.bucket)
                         previous_time = _occurrence_time(current.updated_at) or _occurrence_time(current.created_at)
                         if previous_time is None or previous_time >= first_event:
                             continue
+                    if current.rel_path in dirty_before:
+                        raise _DirtyDreamPath
+                    replacements[doc_id] = (current, digest)
                     ids.append(doc_id)
                 note, path, written = write_episodic_note_with_bytes(
                     repo, item["title"], item["content"], project=target_project, source_agent="dream",
@@ -288,7 +367,7 @@ def _apply_batch(
                 undo.callback(_restore_owned, path, None, blobs, note.rel_path)
                 blobs[note.rel_path] = written
                 created.append(note.rel_path)
-                replaced_ids.update(dict.fromkeys(ids))
+                written_cards.append(note)
 
             if response["core_proposals"]:
                 # 存储层使用实际日期命名，预留跨午夜时的回滚快照。
@@ -317,17 +396,11 @@ def _apply_batch(
                     blobs[rel] = written
                     proposals.append(rel)
 
-            for doc_id in replaced_ids:
-                old = active[doc_id]
-                if old.rel_path in dirty_before:
-                    raise _DirtyDreamPath
-                path = _repo_path(repo, old.rel_path)
+            for doc, digest in replacements.values():
+                path = _repo_path(repo, doc.rel_path)
                 before = _snapshot(path)
-                if before is None:
-                    continue
-                doc, _ = parse_markdown_file(path, old.rel_path, old.bucket)
-                if doc.id != doc_id or doc.project != project or doc.status != "active" or doc.extra_meta.get("frontmatter_error"):
-                    continue
+                if before is None or sha256_text(before.decode("utf-8-sig")) != digest:
+                    raise _DirtyDreamPath
                 doc.status = "superseded"
                 doc.updated_at = now.isoformat(timespec="seconds")
                 blobs[doc.rel_path] = atomic_write_text(path, serialize_document(doc))
@@ -353,7 +426,7 @@ def _apply_batch(
 
     expected_blobs.update(blobs)
     return {"created": created, "daily": daily, "updated": updated, "superseded": superseded,
-            "proposals": proposals, "processed": consumed, "changed_paths": list(blobs)}
+            "proposals": proposals, "processed": consumed, "changed_paths": list(blobs)}, written_cards
 
 
 def _record_run(cfg: AppConfig, report: dict[str, Any], *, finished_at: str | None = None) -> None:
@@ -399,11 +472,15 @@ def _write_report(cfg: AppConfig, report: dict[str, Any], day: str) -> None:
     lines = [
         heading, "", f"- 状态：{report['status']}", f"- 收割数：{report['harvested_count']}",
         f"- 消化数：{len(report['processed'])}", f"- Token 用量：{report['tokens_used']}",
+        f"- 即时队列消化：{len(report['processed']) - report['backfill_consumed']}",
+        f"- 历史回溯消化：{report['backfill_consumed']}",
         f"- 待审提案数：{len(report['proposals'])}", "- [待审提案目录](../proposals/)",
     ]
     if report["error_message"]:
         lines.append(f"- 进度说明：{report['error_message']}")
     categories = {
+        "保留原片的批次": [f"{item['queue']} · {'、'.join(item['sources'])}：{item['reason']}"
+                           for item in report["failed_batches"]],
         "新增情景记忆": report["created"], "每日日志": list(dict.fromkeys(report["daily"])),
         "更新项目背景": report["updated"], "替代旧记忆": report["superseded"],
         "冷层沉降": [f"{item['rel_path']} → {item['archive_path']}" for item in report["archived"]],
@@ -460,6 +537,10 @@ def _add_preview_chunks(groups: _Groups, chunks: Any, history: _Groups | None) -
         destination = history if _is_backfill(doc) else groups
         if destination is not None:
             destination.setdefault(doc.project, []).append((doc, ""))
+
+
+def _candidate(doc: MemoryDocument) -> dict[str, str]:
+    return {"id": doc.id, "title": doc.title, "updated_at": doc.updated_at}
 
 
 def _make_batch(
@@ -558,7 +639,7 @@ def _prepare_batches(
 
 def _mark_partial(report: dict[str, Any], message: str) -> None:
     """合并不同类型的受控失败，保留先前的诊断。"""
-    report["status"] = "partial"
+    report["status"] = "dry_run_partial" if report["status"].startswith("dry_run") else "partial"
     if message not in report["issues"]:
         report["issues"].append(message)
     report["error_message"] = " ".join(report["issues"])
@@ -598,10 +679,16 @@ def _extract(
     cfg: AppConfig, client: LLMClient, report: dict[str, Any], now: datetime,
     batches: Iterator[_Batch], active: dict[str, dict[str, MemoryDocument]],
     known: dict[str, list[dict[str, str]]], dirty_before: dict[str, str],
-    expected_blobs: dict[str, bytes | None], core: Mapping[str, str], pending_count: int,
-    backfill_created: set[str],
+    expected_blobs: dict[str, bytes | None], core: Mapping[str, str], backfill_created: set[str],
 ) -> None:
-    """逐批消化，历史队列不抢占尚未处理完的即时队列。"""
+    """生成器先穷尽即时批次，再用剩余额度处理历史，失败原片留在原队列。"""
+    def retain(batch: _Batch, reason: str) -> None:
+        _mark_partial(report, reason)
+        report["failed_batches"].append({
+            "queue": "backfill" if batch.backfill else "pending", "reason": reason,
+            "sources": [redact_text(doc.rel_path)[0] for doc, _ in batch.fragments],
+        })
+
     reset = getattr(client, "reset_budget", None)
     if callable(reset):
         reset()
@@ -612,22 +699,24 @@ def _extract(
     model_failed = False
     try:
         for batch in batches:
-            if batch.backfill and len(report["processed"]) < pending_count:
+            if limit - (client.tokens_used - start_used) <= _MIN_COMPLETION_TOKENS:
+                _mark_partial(report, budget_message)
                 break
-            pending = deque([batch])
+            pending = deque([batch.fragments])
             while pending:
-                current = pending.popleft()
+                # 二分后的后半批必须等前半批成功更新目录后再生成提示词。
+                fragments = pending.popleft()
+                current = batch if fragments is batch.fragments else _make_batch(
+                    batch.project, fragments, known[batch.project], core,
+                )
                 remaining = _batch_token_limit(current.project, limit - (client.tokens_used - start_used))
                 if current.input_tokens + _MIN_COMPLETION_TOKENS > remaining:
                     if len(current.fragments) == 1:
-                        _mark_partial(report, budget_message)
+                        retain(current, budget_message)
                         continue
                     middle = len(current.fragments) // 2
-                    catalog = known.get(current.project, [])
-                    pending.extendleft(reversed((
-                        _make_batch(current.project, current.fragments[:middle], catalog, core),
-                        _make_batch(current.project, current.fragments[middle:], catalog, core),
-                    )))
+                    pending.appendleft(fragments[middle:])
+                    pending.appendleft(fragments[:middle])
                     continue
                 before_request = client.tokens_used
                 try:
@@ -641,27 +730,50 @@ def _extract(
                         raise TokenBudgetExceeded("累计 token 用量超出预算。")
                     context = json.loads(current.prompt)
                     # 提示词中的项目名已脱敏，只能用本地原始归属做校验与落盘。
-                    response = parse_dream_output(raw, scoped_project=current.project)
+                    response = parse_dream_output(raw, scoped_project=current.project,
+                                                  batch_ids=[doc.id for doc, _ in current.fragments])
                     protected = _protected_worktree(cfg, dirty_before, expected_blobs)
-                    changes = _apply_batch(cfg, current.project, current.fragments, active.get(current.project, {}),
-                                           response, now, protected, expected_blobs,
-                                           {item["id"] for item in context["active_memories"]})
+                    changes, written_cards = _apply_batch(
+                        cfg, current.project, current.fragments, active.get(current.project, {}),
+                        response, now, protected, expected_blobs, {item["id"] for item in context["active_memories"]}, report,
+                    )
                 except TokenBudgetExceeded:
-                    _mark_partial(report, budget_message)
+                    retain(current, budget_message)
                 except LLMClientError as exc:
                     model_failed = True
-                    _mark_partial(report, f"{llm_error_summary(exc)}未消化的源碎片已保留。")
+                    retain(current, f"{llm_error_summary(exc)}未消化的源碎片已保留。")
                     return
                 except DreamOutputError as exc:
                     model_failed = True
-                    _mark_partial(report, f"模型输出未通过校验，源碎片已保留。{exc}")
+                    retain(current, f"模型输出未通过校验，源碎片已保留。{exc}")
+                except _UnreadableFragment as exc:
+                    _report_bad_fragment(report, str(exc), exc.__cause__, fragments=current.fragments)
+                except ProjectIdentityError as exc:
+                    retain(current, f"{exc}已保留源碎片。")
                 except _DirtyDreamPath:
-                    _mark_partial(report, "目标或来源含已有未提交改动，已保留源碎片。")
+                    retain(current, "目标或来源含已有未提交改动，已保留源碎片。")
                 else:
+                    # 分批生成器持有目录列表的引用，成功落盘后才原位更新对应项目。
+                    replaced = {ref for doc in written_cards if doc.bucket == "episodic" for ref in doc.supersedes}
+                    if replaced:
+                        catalog = known[current.project]
+                        catalog[:] = [row for row in catalog if row["id"] not in replaced]
+                        for ref in replaced:
+                            active[current.project].pop(ref, None)
+                    for doc in written_cards:
+                        docs = active.setdefault(doc.project, {})
+                        catalog = known.setdefault(doc.project, [])
+                        if doc.id in docs:
+                            catalog[:] = [row for row in catalog if row["id"] != doc.id]
+                            del docs[doc.id]
+                        if doc.status == "active":
+                            docs[doc.id] = doc
+                            catalog.append(_candidate(doc))
                     for field, paths in changes.items():
                         report[field].extend(paths)
                     report["discarded_count"] += response["discarded_count"]
                     if current.backfill:
+                        report["backfill_consumed"] += len(changes["processed"])
                         backfill_created.update(changes["created"])
                 finally:
                     # 响应丢失但已花掉预算也算一次即时队列的服务机会。
@@ -673,6 +785,34 @@ def _extract(
             report["status"] = "failed"
         if last_served is not None:
             _save_served_project(cfg, last_served)
+
+
+def _sync_dream_changes(cfg: AppConfig, blobs: Mapping[str, bytes | None]) -> dict[str, int]:
+    """原片不可读时只同步本轮已落盘的改动，避免全扫失败或把不可读误判成删除。"""
+    upserted = deleted = 0
+    with open_db(cfg) as conn, transaction(conn):
+        for rel, expected in blobs.items():
+            bucket = infer_bucket(rel)
+            if not bucket:
+                continue
+            path = _repo_path(cfg.memory_repo, rel)
+            if _snapshot(path) != expected:
+                continue
+            if expected is None:
+                # 冷热迁移由新位置按原 ID 更新，不能先删旧位置导致访问统计级联丢失。
+                if bucket == "inbox":
+                    row = conn.execute("SELECT id FROM documents WHERE rel_path = ?", (rel,)).fetchone()
+                    if row:
+                        delete_document(conn, row[0])
+                        deleted += 1
+                continue
+            mtime = path.stat().st_mtime_ns
+            doc, digest = parse_markdown_file(path, rel, bucket)
+            if digest == sha256_text(expected.decode("utf-8-sig")):
+                upsert_document(conn, doc, digest, mtime)
+                upserted += 1
+        total = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+    return {"upserted": upserted, "deleted": deleted, "total": total}
 
 
 def _continue_dream(
@@ -703,11 +843,11 @@ def _continue_dream(
 
     backfill_created: set[str] = set()
     if not skip_llm and (dry_run or cfg.dream.enabled):
-        groups, history, active, core = _load_inputs(cfg, include_backfill=include_backfill)
+        groups, history, active, core = _load_inputs(cfg, report, include_backfill=include_backfill)
         if dry_run:
             _add_preview_chunks(groups, harvest_preview, history if include_backfill else None)
-        known = {project: [{"id": doc.id, "title": doc.title, "updated_at": doc.updated_at} for doc in docs.values()]
-                 for project, docs in active.items()}
+        known = {project: [_candidate(doc) for doc in active.get(project, {}).values()]
+                 for project in groups.keys() | history.keys()}
         limit = cfg.dream.max_tokens_per_run
         after = _last_served_project(cfg) if groups and not dry_run else None
         batches = chain(_prepare_batches(groups, known, limit, core, after=after),
@@ -716,15 +856,20 @@ def _continue_dream(
             report["preview"] = [_preview_batch(batch, limit) for batch in batches]
         elif groups or history:
             _extract(cfg, llm_client if llm_client is not None else DeepSeekClient(cfg),
-                     report, now, batches, active, known, dirty_before, expected_blobs, core,
-                     sum(map(len, groups.values())), backfill_created)
+                     report, now, batches, active, known, dirty_before, expected_blobs, core, backfill_created)
             if report["status"] == "failed":
                 return
     try:
         protected = {} if dry_run else _protected_worktree(cfg, dirty_before, expected_blobs)
-        archived = run_decay(cfg, dry_run=dry_run, now=now, failures=report["decay_failures"],
-                             protected_paths=protected.keys(), expected_blobs=expected_blobs,
-                             deferred_paths=backfill_created.union(report["daily"]))
+        deferred = backfill_created.union(report["daily"])
+        if report["unreadable_pending"] and not dry_run:
+            # run_decay 的全仓预同步会重读坏片。沿用原有衰减逻辑，只处理已入索引且路径匹配的原件。
+            _mark_partial(report, "有即时原片无法读取，本轮仅同步做梦改动，未入索引的记忆暂缓沉降。")
+            with open_db(cfg) as conn, transaction(conn):
+                archived = _decay(cfg, now, conn, report["decay_failures"], protected.keys(), expected_blobs, deferred)
+        else:
+            archived = run_decay(cfg, dry_run=dry_run, now=now, failures=report["decay_failures"],
+                                 protected_paths=protected.keys(), expected_blobs=expected_blobs, deferred_paths=deferred)
     except sqlite3.OperationalError:
         if not dry_run:
             raise
@@ -739,12 +884,16 @@ def _continue_dream(
                 {key: redact_text(value)[0] if isinstance(value, str) else value for key, value in item.items()}
                 for item in archived
             ]
+            report["decay_failures"] = [
+                {key: redact_text(value)[0] for key, value in item.items()} for item in report["decay_failures"]
+            ]
         else:
             report["archived"] = archived
             for item in archived:
                 report["changed_paths"].extend((item["rel_path"], item["archive_path"]))
-            if report["decay_failures"]:
-                _mark_partial(report, f"{len(report['decay_failures'])} 篇记忆沉降失败，详见晨报。")
+        if report["decay_failures"]:
+            detail = "详见预览。" if dry_run else "详见晨报。"
+            _mark_partial(report, f"{len(report['decay_failures'])} 篇记忆沉降失败或跳过，{detail}")
 
 
 def run_dream(
@@ -769,7 +918,8 @@ def run_dream(
         "harvested_count": 0, "tokens_used": 0, "discarded_count": 0, "inbox_consumed": 0,
         "created": [], "daily": [], "updated": [], "superseded": [], "proposals": [], "processed": [], "archived": [],
         "preview": [], "index": None, "git_commit_sha": None, "report_path": None, "error_message": None,
-        "issues": [], "decay_failures": [], "changed_paths": [],
+        "issues": [], "decay_failures": [], "changed_paths": [], "failed_batches": [], "backfill_consumed": 0,
+        "unreadable_pending": 0,
         "report_time": current.strftime("%H:%M:%S"),
         "queue_source": "即时队列与历史回溯" if effective_include_backfill else "即时队列",
     }
@@ -814,15 +964,19 @@ def run_dream(
             message = "模型输出未通过校验。" if isinstance(exc, DreamOutputError) else llm_error_summary(exc)
             report.update(status="failed", error_message=message)
         except Exception:
-            report.update(status="failed", error_message="读取、提炼或衰减阶段失败。")
+            report.update(status="failed", error_message=" ".join(["读取、提炼或衰减阶段失败。", *report["issues"]]))
 
         report["inbox_consumed"] = len(report["processed"])
         if dry_run:
             return report
         try:
-            report["index"] = sync_index(cfg, full_verify=True)
+            if report["unreadable_pending"]:
+                report["index"] = _sync_dream_changes(cfg, expected_blobs)
+            else:
+                report["index"] = sync_index(cfg, full_verify=True)
         except Exception:
-            report.update(status="failed", error_message="全量索引校验失败。")
+            message = "做梦改动索引同步失败。" if report["unreadable_pending"] else "全量索引校验失败。"
+            report.update(status="failed", error_message=message)
         if report["status"] == "running":
             report["status"] = "success"
 

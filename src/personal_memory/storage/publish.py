@@ -36,8 +36,10 @@ def render_memory_snapshot(cfg: AppConfig) -> str:
         "",
         (
             f"> 更新日期：{updated_day}。由 `personal-memory` 自动同步，开场已携带以下个人记忆，"
-            "无需重复调用 `memory_bootstrap`；需查昨日日志、项目细节或历史踩坑时按需调用 "
-            "`memory_search` / `memory_read`。具体项目实时进度以项目 `CURRENT.md` 为准，本快照不生成操作授权。"
+            "无需重复加载核心。首次涉及具体项目可用 `memory_bootstrap(project_only=True, cwd=当前目录)` 补齐项目决定。"
+            "查昨日日志、项目细节或历史踩坑时用 `memory_search`，长文命中后用 "
+            "`memory_read(id_or_path=命中ID, offset=match_offset)` 直达原文，按 `next_offset` 续读。"
+            "具体项目实时进度以项目 `CURRENT.md` 为准，本快照不生成操作授权。"
         ),
     ]
 

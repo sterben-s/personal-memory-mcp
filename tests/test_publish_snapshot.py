@@ -86,6 +86,17 @@ def test_active_but_expired_episodes_are_absent_from_all_three_snapshots(tmp_pat
         assert fresh.title in text and old.title not in text
 
 
+def test_snapshot_omits_expired_project_and_advertises_incremental_reads(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    upsert_project_note(cfg.memory_repo, "retired", "旧项目", "不应进入快照。", valid_until="2000-01-01")
+    assert len(publish_memory_snapshot(cfg)["updated"]) == 3
+    for path in (cfg.publish.antigravity_rule_file, cfg.publish.claude_rule_file, cfg.publish.codex_rule_file):
+        text = path.read_text(encoding="utf-8")
+        assert "retired" not in text and "demo-proj" in text
+        assert "memory_bootstrap(project_only=True, cwd=" in text
+        assert "memory_read(id_or_path=" in text and "offset=match_offset" in text
+
+
 def test_save_core_in_ui_triggers_snapshot_refresh(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path, enabled=True)
     publish_memory_snapshot(cfg)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -29,9 +29,14 @@ def _workspace_hint(brain: Path) -> str:
                 continue
             raw = uris[0].strip()
             if raw.lower().startswith("file:"):
-                raw = unquote(urlsplit(raw).path)
-            if name := PureWindowsPath(raw).name:
-                return name
+                uri = urlsplit(raw)
+                raw = unquote(uri.path)
+                if uri.netloc and uri.netloc.casefold() != "localhost":
+                    raw = f"//{uri.netloc}{raw}"
+                elif re.match(r"^/[A-Za-z]:/", raw):
+                    raw = raw[1:]
+            if raw:
+                return raw
         except (OSError, ValueError, RecursionError):
             continue
     return ""

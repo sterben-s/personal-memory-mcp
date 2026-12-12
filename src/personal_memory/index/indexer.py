@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 from personal_memory.config import AppConfig
-from personal_memory.index.db import open_db, transaction
+from personal_memory.index.db import indexed_file_size, open_db, transaction
 from personal_memory.index.links import rebuild_document_links, refresh_document_links
 from personal_memory.index.tokenizer import segment_for_fts
 from personal_memory.models import MemoryDocument, now_iso, validate_valid_until
@@ -30,12 +31,14 @@ __all__ = [
 ]
 
 
-_UPSERT_DOCUMENT = """
+_INSERT_DOCUMENT = """
 INSERT INTO documents (
     id, rel_path, bucket, title, summary, body, tier, status, pinned, salience,
     project, source_agent, tags_json, supersedes_json, created_at, updated_at,
-    content_sha256, file_mtime_ns, indexed_at, valid_until, related_ids_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    content_sha256, file_mtime_ns, indexed_at, valid_until, related_ids_json, file_size
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+_UPSERT_DOCUMENT = _INSERT_DOCUMENT + """
 ON CONFLICT(id) DO UPDATE SET
     rel_path = excluded.rel_path,
     bucket = excluded.bucket,
@@ -54,6 +57,7 @@ ON CONFLICT(id) DO UPDATE SET
     updated_at = excluded.updated_at,
     content_sha256 = excluded.content_sha256,
     file_mtime_ns = excluded.file_mtime_ns,
+    file_size = excluded.file_size,
     indexed_at = excluded.indexed_at,
     valid_until = excluded.valid_until,
     related_ids_json = excluded.related_ids_json
@@ -85,28 +89,21 @@ def _static_metadata(doc: MemoryDocument) -> tuple[str, str]:
     return validate_valid_until(doc.valid_until), json.dumps(doc.related_ids, ensure_ascii=False)
 
 
-def _upsert_document(
-    conn: sqlite3.Connection, doc: MemoryDocument, content_sha256: str, file_mtime_ns: int
+def _write_document(
+    conn: sqlite3.Connection, doc: MemoryDocument, content_sha256: str, file_mtime_ns: int,
+    file_size: int | None, *, insert: bool,
 ) -> None:
-    """在已有写事务中更新文档及双路索引。"""
-    displaced = conn.execute(
-        "SELECT id FROM documents WHERE rel_path = ? AND id != ?", (doc.rel_path, doc.id)
-    ).fetchone()
-    if displaced is not None:
-        _delete_document(conn, displaced[0])
-
+    """写入主表并直插双路全文索引，调用方已腾出路径、清理旧全文行。"""
     valid_until, related_ids = _static_metadata(doc)
     conn.execute(
-        _UPSERT_DOCUMENT,
+        _INSERT_DOCUMENT if insert else _UPSERT_DOCUMENT,
         (
             doc.id, doc.rel_path, doc.bucket, doc.title, make_summary(doc.body), doc.body,
             doc.tier, doc.status, int(doc.pinned), doc.salience, doc.project, doc.source_agent,
             json.dumps(doc.tags, ensure_ascii=False), json.dumps(doc.supersedes, ensure_ascii=False),
-            doc.created_at, doc.updated_at, content_sha256, file_mtime_ns, now_iso(), valid_until, related_ids,
+            doc.created_at, doc.updated_at, content_sha256, file_mtime_ns, now_iso(), valid_until, related_ids, file_size,
         ),
     )
-    # 原位更新主表，避免触发访问统计的级联删除。
-    _delete_fts_rows(conn, doc.id)
     conn.execute(
         "INSERT INTO documents_fts (doc_id, title_seg, tags_seg, body_seg) VALUES (?, ?, ?, ?)",
         (doc.id, segment_for_fts(doc.title), segment_for_fts(" ".join(doc.tags)), segment_for_fts(doc.body)),
@@ -126,12 +123,26 @@ def upsert_document(
         previous = tuple(tuple(row) for row in conn.execute(
             "SELECT id, rel_path, title FROM documents WHERE id = ? OR rel_path = ?", (doc.id, doc.rel_path),
         ))
-        _upsert_document(conn, doc, content_sha256, file_mtime_ns)
+        for old_id, _, _ in previous:
+            if old_id != doc.id:
+                _delete_document(conn, old_id)
+        _delete_fts_rows(conn, doc.id)
+        size = indexed_file_size(conn, doc.rel_path, file_mtime_ns)
+        _write_document(conn, doc, content_sha256, file_mtime_ns, size, insert=False)
         changed = () if previous == (new_target,) else (*previous, new_target)
         refresh_document_links(conn, doc.id, changed_targets=changed)
 
 
-def _read_stable_document(path: Path, rel_path: str, bucket: str) -> tuple[MemoryDocument, str, int]:
+@dataclass(frozen=True)
+class _Parsed:
+    doc: MemoryDocument
+    digest: str
+    inode: int
+    mtime: int
+    size: int
+
+
+def _read_stable_document(path: Path, rel_path: str, bucket: str) -> _Parsed:
     """重试读取期间被替换的文件，避免把旧内容与新修改时间配对。"""
     before = path.stat()
     for _ in range(3):
@@ -142,80 +153,155 @@ def _read_stable_document(path: Path, rel_path: str, bucket: str) -> tuple[Memor
         if (before.st_ino, before.st_mtime_ns, before.st_size) == (
             after.st_ino, after.st_mtime_ns, after.st_size
         ):
-            return doc, digest, after.st_mtime_ns
+            return _Parsed(doc, digest, after.st_ino, after.st_mtime_ns, after.st_size)
         before = after
     raise OSError(f"扫描期间文件持续变更：{rel_path}")
+
+
+def _scan(
+    conn: sqlite3.Connection, root: Path, full_verify: bool, rebuild: bool,
+) -> tuple[int, int, dict[str, _Parsed], set[str]]:
+    """只读枚举，未变化的普通检索只需覆盖索引与目录项。"""
+    columns = "id, rel_path, file_mtime_ns, file_size" + (", content_sha256" if full_verify else "")
+    remaining = {row[1]: row for row in conn.execute(f"SELECT {columns} FROM documents")}
+    indexed = len(remaining)
+    parsed: dict[str, _Parsed] = {}
+    scanned = 0
+    for path, rel, bucket, info in iter_indexable_stats(root):
+        row = remaining.get(rel)
+        same = row is not None and row[2] == info.st_mtime_ns and row[3] == info.st_size
+        if full_verify or not same:
+            try:
+                item = _read_stable_document(path, rel, bucket)
+            except FileNotFoundError:
+                continue
+            if rebuild or not same or (row[0], row[2], row[3], row[4]) != (item.doc.id, item.mtime, item.size, item.digest):
+                parsed[rel] = item
+        remaining.pop(rel, None)
+        scanned += 1
+    # 只有额外路径时，过滤未胜出的同 ID 原件，避免每次检索都空开写事务。
+    if not rebuild and indexed and not remaining and parsed and len(parsed) == scanned - indexed:
+        current = {key: (mtime, rel) for key, mtime, rel in conn.execute(
+            "SELECT id, file_mtime_ns, rel_path FROM documents WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps([item.doc.id for item in parsed.values()]),),
+        )}
+        parsed = {rel: item for rel, item in parsed.items()
+                  if item.doc.id not in current or (item.mtime, rel) > current[item.doc.id]}
+    return scanned, indexed, parsed, set(remaining)
+
+
+def _still_current(root: Path, parsed: dict[str, _Parsed], missing: set[str]) -> bool:
+    """写锁内复核增删改，等待期间被替换或恢复的原件必须重新扫描。"""
+    for rel, item in parsed.items():
+        path = root / rel
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if (info.st_ino, info.st_mtime_ns, info.st_size) != (item.inode, item.mtime, item.size):
+            return False
+    # Windows 下只改大小写时，旧拼写也会命中新文件。
+    renamed = {Path(rel) for rel in parsed}
+    return all(Path(rel) in renamed or not (root / rel).exists() for rel in missing)
+
+
+@contextmanager
+def _empty_index(conn: sqlite3.Connection):
+    """同事务暂存外键依赖，清表重建后仅恢复仍存在的 ID。"""
+    retained = ("access_stats", "project_search_hits", "document_embeddings")
+    for table in retained:
+        conn.execute(f"CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}")
+    for table in ("document_links", "documents_fts", "documents_trigram", "documents"):
+        conn.execute(f"DELETE FROM {table}")
+    yield
+    for table in retained:
+        conn.execute(f"""INSERT INTO {table} SELECT s.* FROM temp.saved_{table} AS s
+                         JOIN documents AS d ON d.id = s.doc_id""")
+        conn.execute(f"DROP TABLE temp.saved_{table}")
+
+
+def _apply_changes(conn: sqlite3.Connection, parsed: dict[str, _Parsed], missing: set[str],
+                   *, rebuild: bool) -> tuple[int, int] | None:
+    """在当前写快照中重新查受影响的路径和 ID，保留并发写入的其他记录。"""
+    sql = "SELECT id, rel_path, title, file_mtime_ns, content_sha256, file_size FROM documents"
+    params = ()
+    if not rebuild:
+        sql += " WHERE rel_path IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?))"
+        params = (json.dumps(list(parsed.keys() | missing)), json.dumps([v.doc.id for v in parsed.values()]))
+    old = {row[0]: row for row in conn.execute(sql, params)}
+    if rebuild and any(row[1] not in parsed and row[1] not in missing for row in old.values()):
+        # 其他写者在枚举后加入了新路径，放锁后重扫，不能把它当作已删除。
+        return None
+    # 同 ID 跨路径移动或冷热共存时，沿用时间戳、路径的确定性优先级。
+    winners = {key: (row[3], row[1]) for key, row in old.items()
+               if not rebuild and row[1] not in parsed and row[1] not in missing}
+    for rel, item in parsed.items():
+        key = item.doc.id
+        if key not in winners or (item.mtime, rel) > winners[key]:
+            winners[key] = (item.mtime, rel)
+
+    deleted = old.keys() - winners.keys()
+    writes = {}
+    changed_targets = [tuple(old[key][:3]) for key in deleted]
+    for key, (_, rel) in winners.items():
+        if rel not in parsed:
+            continue
+        item = parsed[rel]
+        row = old.get(key)
+        if rebuild or row is None or row[1] != rel or row[4] != item.digest:
+            writes[key] = item
+            target = (key, rel, item.doc.title)
+            if row is None or row[:3] != target:
+                if row is not None:
+                    changed_targets.append(row[:3])
+                changed_targets.append(target)
+        elif (row[3], row[5]) != (item.mtime, item.size):
+            conn.execute("""UPDATE documents SET file_mtime_ns = ?, file_size = ?, valid_until = ?,
+                            related_ids_json = ? WHERE id = ?""", (item.mtime, item.size, *_static_metadata(item.doc), key))
+
+    if not rebuild:
+        # doc_id 在 FTS5 中未建索引，每张表每批至多扫描一次。新 ID 无旧行。
+        stale = deleted | (writes.keys() & old.keys())
+        if stale:
+            keys = json.dumps(list(stale))
+            for table in ("documents_fts", "documents_trigram"):
+                conn.execute(f"DELETE FROM {table} WHERE doc_id IN (SELECT value FROM json_each(?))", (keys,))
+        conn.executemany("DELETE FROM documents WHERE id = ?", ((key,) for key in deleted))
+        # 同批互换路径先腾位，原位更新 ID 保留统计。
+        for key, item in writes.items():
+            if key in old and old[key][1] != item.doc.rel_path:
+                conn.execute("UPDATE documents SET rel_path = '/' || rel_path WHERE id = ?", (key,))
+
+    with _empty_index(conn) if rebuild else nullcontext():
+        for key, item in writes.items():
+            _write_document(conn, item.doc, item.digest, item.mtime, item.size, insert=rebuild or key not in old)
+        if rebuild or any(row[3] == -1 for row in old.values()):
+            rebuild_document_links(conn)
+        elif writes or deleted:
+            rebuild_document_links(conn, sources=set(writes), changed_targets=tuple(changed_targets))
+    return len(writes), len(deleted)
 
 
 def _sync(
     cfg: AppConfig, *, full_verify: bool, rebuild: bool, conn: sqlite3.Connection | None = None,
 ) -> dict[str, int]:
-    """在单个写事务内完成扫描与替换，避免并发同步覆盖较新的索引。"""
-    with (open_db(cfg) if conn is None else nullcontext(conn)) as conn, transaction(conn):
-        existing = {
-            row["rel_path"]: row
-            for row in conn.execute("SELECT id, rel_path, file_mtime_ns, content_sha256 FROM documents")
-        }
-        candidates: dict[str, tuple[int, str]] = {}
-        parsed: dict[str, tuple[MemoryDocument, str]] = {}
-        scanned = 0
-        for path, rel_path, bucket, info in iter_indexable_stats(cfg.memory_repo):
-            cached = existing.get(rel_path)
-            try:
-                mtime = info.st_mtime_ns
-                if full_verify or cached is None or cached["file_mtime_ns"] != mtime:
-                    doc, digest, mtime = _read_stable_document(path, rel_path, bucket)
-                    parsed[rel_path] = (doc, digest)
-                    doc_id = doc.id
-                else:
-                    doc_id = cached["id"]
-            except FileNotFoundError:
-                continue
-            scanned += 1
-            # 冷层迁移时可能同时存在两份文件，优先保留最新版本。
-            candidate = (mtime, rel_path)
-            if doc_id not in candidates or candidate > candidates[doc_id]:
-                candidates[doc_id] = candidate
-
-        deleted = 0
-        for rel_path, row in existing.items():
-            candidate = candidates.get(row["id"])
-            if candidate is None:
-                _delete_document(conn, row["id"])
-                deleted += 1
-            elif candidate[1] != rel_path:
-                # 先腾出旧路径，处理路径互换时仍可保留两个 ID 的统计。
-                conn.execute("UPDATE documents SET rel_path = ? WHERE id = ?", (f"/{rel_path}", row["id"]))
-
-        if rebuild:
-            conn.execute("DELETE FROM documents_fts")
-            conn.execute("DELETE FROM documents_trigram")
-
-        upserted = 0
-        for mtime, rel_path in candidates.values():
-            if rel_path not in parsed:
-                continue
-            doc, digest = parsed[rel_path]
-            cached = existing.get(rel_path)
-            if rebuild or cached is None or cached["id"] != doc.id or cached["content_sha256"] != digest:
-                _upsert_document(conn, doc, digest, mtime)
-                upserted += 1
-            elif cached["file_mtime_ns"] != mtime:
-                conn.execute(
-                    "UPDATE documents SET file_mtime_ns = ?, valid_until = ?, related_ids_json = ? WHERE id = ?",
-                    (mtime, *_static_metadata(doc), doc.id),
-                )
-
-        if rebuild or upserted or deleted or any(row["file_mtime_ns"] == -1 for row in existing.values()):
-            rebuild_document_links(conn)
-
-        return {
-            "scanned": scanned,
-            "upserted": upserted,
-            "unchanged": len(candidates) - upserted,
-            "deleted": deleted,
-            "total": len(candidates),
-        }
+    root = cfg.memory_repo.resolve()
+    with (open_db(cfg) if conn is None else nullcontext(conn)) as conn:
+        for _ in range(3):
+            scanned, indexed, parsed, missing = _scan(conn, root, full_verify, rebuild)
+            if not rebuild and not parsed and not missing:
+                return {"scanned": scanned, "upserted": 0, "unchanged": indexed, "deleted": 0, "total": indexed}
+            with transaction(conn):
+                if not _still_current(root, parsed, missing):
+                    continue
+                result = _apply_changes(conn, parsed, missing, rebuild=rebuild)
+                if result is None:
+                    continue
+                upserted, deleted = result
+                total = conn.execute("SELECT count(*) FROM documents").fetchone()[0]
+                return {"scanned": scanned, "upserted": upserted, "unchanged": total - upserted,
+                        "deleted": deleted, "total": total}
+        raise OSError("同步期间原件持续变更，请稍后重试。")
 
 
 def sync_index(

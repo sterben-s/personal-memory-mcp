@@ -293,17 +293,26 @@ def _episode_plan(
         if any(s.doc.rel_path in dirty for s in sources):
             raise _DirtyDreamPath("情景旧卡有未提交的改动。")
         title, body = _text_fields(item, 1400)
-        valid_until = _episode_deadline(item)
-        if monthly:
-            deadlines = {s.doc.valid_until for s in sources}
-            if len(deadlines) != 1:
-                raise DreamSchemaError("月梦情景合并要求原卡有效期一致。")
-            valid_until = next(iter(deadlines))
+        deadlines = {s.doc.valid_until for s in sources}
+        if len(deadlines) != 1:
+            raise DreamSchemaError(f"{period.label}情景合并要求原卡有效期一致。")
+        valid_until = next(iter(deadlines))
+        if not monthly and not valid_until:
+            valid_until = _episode_deadline(item)
         uid = uuid4().hex[:12]
         day = timestamp[:10]
         path = f"episodic/{day}-{slugify_filename(title, max_len=40)}-{uid}.md"
         projects = {s.doc.project for s in sources}
         project = next(iter(projects)) if len(projects) == 1 else ""
+        meta = {}
+        if monthly and not project:
+            # 已经跨项目整合过的来源也要保留其原始归属。
+            for source in sources:
+                origins = source.doc.extra_meta.get("source_projects")
+                if isinstance(origins, list):
+                    projects.update(name for name in origins if isinstance(name, str) and name.strip())
+            if projects - {""}:
+                meta["source_projects"] = sorted(projects - {""})
         new_id = f"mem_{day.replace('-', '')}_{uid}"
         visible = {ref for ref in known if _redact(ref) == ref}
         related = {ref: known[ref] for ref in _strings(item, "related_ids") if ref in visible and ref != new_id}
@@ -312,7 +321,7 @@ def _episode_plan(
             id=new_id, rel_path=path, bucket="episodic", title=title, body=body,
             project=project, source_agent=period.command, pinned=any(s.doc.pinned for s in sources),
             salience=max(s.doc.salience for s in sources), tags=tags,
-            supersedes=ids, created_at=timestamp, updated_at=timestamp, valid_until=valid_until,
+            supersedes=ids, created_at=timestamp, updated_at=timestamp, valid_until=valid_until, extra_meta=meta,
         ), related))
         used.update(ids)
     return merged

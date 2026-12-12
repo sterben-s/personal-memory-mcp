@@ -14,7 +14,7 @@ from personal_memory.config import AppConfig
 from personal_memory.index import open_db, sync_index, transaction, upsert_document
 from personal_memory.models import CHINA_TZ, is_expired
 from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document, sha256_text
-from personal_memory.storage.repo import iter_indexable_files
+from personal_memory.storage.repo import iter_indexable_files, iter_markdown_stats
 
 __all__ = ["run_decay"]
 
@@ -82,6 +82,33 @@ def _scores_for_preview(cfg: AppConfig) -> dict[str, tuple[int, str | None]]:
         conn.close()
 
 
+def _project_alias_targets(root: Path) -> set[str]:
+    """先收齐指针，避免主卡排在别名之前时被提前迁走。"""
+    targets = set()
+    for path, _ in iter_markdown_stats(root / "projects", reject_links=True):
+        try:
+            doc, _ = parse_markdown_file(path, path.relative_to(root).as_posix(), "projects")
+        except FileNotFoundError:
+            continue
+        for key in ("superseded_by", "superseded_by_path", "merged_into_path"):
+            ref = doc.extra_meta.get(key)
+            if isinstance(ref, str) and ref:
+                targets.add(ref)
+    return targets
+
+
+def _archive_ids(root: Path) -> set[str]:
+    """按原件核对身份，索引按 ID 去重后可能只看得到热卡。"""
+    ids = set()
+    for path, _ in iter_markdown_stats(root / "archive", reject_links=True):
+        try:
+            doc, _ = parse_markdown_file(path, path.relative_to(root).as_posix(), "archive")
+        except FileNotFoundError:
+            continue
+        ids.add(doc.id)
+    return ids
+
+
 def _decay(
     cfg: AppConfig, now: datetime, conn: sqlite3.Connection | None, failures: list[dict[str, str]],
     protected_paths: Collection[str], expected_blobs: dict[str, bytes | None] | None,
@@ -96,6 +123,8 @@ def _decay(
         )}
     archived: list[dict[str, Any]] = []
     root = cfg.memory_repo.resolve()
+    alias_targets = _project_alias_targets(root)
+    cold_ids: set[str] | None = None
     planned_paths = {root / rel for rel in protected_paths if rel.startswith("archive/")}
     for path, rel_path, bucket in iter_indexable_files(cfg.memory_repo):
         if bucket not in _DECAY_BUCKETS or path.is_symlink() or rel_path.split("/", 1)[0] != bucket:
@@ -120,6 +149,19 @@ def _decay(
         elapsed_days = max(0.0, (now - latest).total_seconds() / 86400)
         age_days = (now - created).total_seconds() / 86400
         score = doc.salience * (1 + cfg.decay.alpha * math.log1p(hits)) * math.exp(-cfg.decay.lambda_rate * elapsed_days)
+        # 仅在有候选时扫描一次冷层。先于索引路径判断，冷卡较新时也要报告冲突。
+        protected_project = bucket == "projects" and (doc.id in alias_targets or rel_path in alias_targets)
+        eligible = not protected_project and (expired or (
+            rel_path not in deferred_paths and score < cfg.decay.archive_threshold and age_days >= cfg.decay.grace_days
+        ))
+        if eligible:
+            if cold_ids is None:
+                cold_ids = _archive_ids(root)
+            if doc.id in cold_ids:
+                reason = "冷热两层存在同 ID 原件，已跳过沉降并保留双方，请人工核对。"
+                failures.append({"id": doc.id, "rel_path": rel_path, "reason": reason})
+                _LOG.warning("跳过沉降（%r）：%s", rel_path, reason)
+                continue
         if conn is not None:
             # 并发新增的文件若尚未同步，下次处理，避免写入悬空的外键。
             changed = conn.execute(
@@ -132,9 +174,7 @@ def _decay(
             ).rowcount
             if not changed:
                 continue
-        # 显式过期优先于自然衰减和本轮暂留，仍走下方的文件保护与归档流程。
-        if not expired and (rel_path in deferred_paths or score >= cfg.decay.archive_threshold
-                            or age_days < cfg.decay.grace_days):
+        if not eligible:
             continue
         if rel_path in protected_paths:
             failures.append({"id": doc.id, "rel_path": rel_path, "reason": "保留已有未提交改动。"})
@@ -145,6 +185,7 @@ def _decay(
         planned_paths.add(dest)
         archived_path = dest.relative_to(cfg.memory_repo.resolve()).as_posix()
         if conn is not None:
+            doc.extra_meta.update(archived_from_bucket=bucket, archived_from_path=rel_path)
             doc.tier = "cold"
             doc.status = "archived"
             doc.updated_at = now.isoformat(timespec="seconds")
@@ -169,6 +210,7 @@ def _decay(
             doc.rel_path = archived_path
             doc.bucket = "archive"
             upsert_document(conn, doc, sha256_text(text), dest.stat().st_mtime_ns)
+        cold_ids.add(doc.id)
         archived.append({"id": doc.id, "rel_path": rel_path, "archive_path": archived_path, "score": score})
     return archived
 

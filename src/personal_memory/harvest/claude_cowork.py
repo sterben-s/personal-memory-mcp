@@ -1,7 +1,7 @@
 """Claude-3p Cowork 主会话解析器。"""
 
 from collections.abc import Iterable
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from personal_memory.config import AppConfig
 from personal_memory.harvest.claude_code import ClaudeCodeSource
@@ -19,5 +19,5 @@ class ClaudeCoworkSource(ClaudeCodeSource):
                 and all(part.casefold() != "subagents" for part in path.relative_to(root).parts[:-1]))
 
     def project_hint(self, path: Path, cwd: str) -> str:
-        """从行内工作目录提取项目名，忽略路径中的不透明 ID。"""
-        return PureWindowsPath(cwd).name
+        """保留完整工作目录，忽略 Cowork 日志目录的不透明 ID。"""
+        return cwd

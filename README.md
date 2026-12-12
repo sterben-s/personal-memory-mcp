@@ -22,11 +22,11 @@
 | 能力 | 用途 |
 | --- | --- |
 | 四端 Stdio MCP | Antigravity、Claude Code、Codex、Claude Desktop 共用数据仓。可选把开场快照写入支持规则文件的客户端，其他场景调用 `memory_bootstrap`。 |
-| 中文混合检索 | 默认使用 jieba 分词和 SQLite FTS5 `trigram`，可选叠加语义向量召回。融合相关性、重要度和项目等信号，返回有预算上限的摘要。 |
-| 白天收割、日梦、周梦、月梦 | 增量读取选定的本地会话日志并脱敏。日梦生成每日日志、情景记忆和项目更新，周梦收拢跨天重复，月梦沉淀跨周经验并盘点低活跃项目。 |
-| 有效期与冷库 | 用 `valid_until` 记项目临时事项的期限。做梦时沉降过期或低活跃条目，旧内容可从冷库检索。 |
-| 记忆演变脉络 | 通过 `supersedes` 保留替代关系，通过 `related_ids` 或 `[[wikilink]]` 记录引用及反向引用。 |
-| 梦境星流工作台 | 回环地址上的暗夜星流、搜索、库藏、提案、侧写、晨报和体检。星流动画由浏览器帧驱动，以 60 FPS 为设计目标，支持减少动态效果。Windows 可在登录后常驻。 |
+| 中文混合检索 | 默认使用 jieba 分词和 SQLite FTS5 `trigram`，可选叠加语义向量召回。命中结果可带正文片段和读取偏移，响应受预算约束。 |
+| 白天收割、日梦、周梦、月梦 | 按北京时间自然日采集并脱敏。日梦按批核对碎片去向并保留失败原片，周梦合并跨天重复并校验有效期，月梦沉淀跨周经验并记录跨项目合并来源。 |
+| 有效期与冷库 | 用 `valid_until` 记录期限。做梦时沉降符合条件的条目，冷库可检索和只读查阅，也可显式恢复。有来源记录时优先沿用原目录和路径。 |
+| 记忆演变脉络 | 通过 `supersedes` 保留替代关系，通过 `related_ids` 或 `[[wikilink]]` 记录引用及反向引用。库藏脉络支持按项目筛选。 |
+| 梦境星流工作台 | 支持搜索、库藏纠错、提案审批、侧写、晨报和体检。首页展示活跃项目卡总数，脉络按需加载，开场可用快捷键跳过。 |
 
 ## 架构与数据目录
 
@@ -102,7 +102,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install_clients.ps1 -DryRun -
 .\.venv\Scripts\personal-memory.exe ui
 ```
 
-访问 `http://127.0.0.1:3789/`。Windows 用户可用 `scripts/register_ui_task.ps1 -Action Register -DryRun` 预览登录后常驻任务，再去掉 `-DryRun` 安装。按需运行可用 `ui --no-open`，指定独立端口可用 `ui --port 3799`。
+访问 `http://127.0.0.1:3789/`。在星海首页按 `Esc` 可跳过开场动画，焦点离开输入框、按钮等交互控件时，也可用 `Space`、`Enter` 跳过，或用 `/` 跳过并聚焦搜索。界面支持减少动态效果设置。
+
+在库藏打开详情后可返回原搜索。活跃项目卡和情景卡可在详情内更正，保存后可用原检索词复查。提案页可切换整篇对照和逐行差异，查看实际来源。「稍后看」只调整当前页面的提案顺序，「拒绝此提案」会写入审批决定。晨报、周报和月报中通过校验的内部引用可点击打开。
+
+Windows 用户可用 `scripts/register_ui_task.ps1 -Action Register -DryRun` 预览登录后常驻任务，再去掉 `-DryRun` 安装。按需运行可用 `ui --no-open`，指定独立端口可用 `ui --port 3799`。
 
 ### 4. 按需配置收割与做梦
 
@@ -142,13 +146,15 @@ Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 预览
 
 | 工具 | 用途 |
 | --- | --- |
-| `memory_bootstrap` | 返回核心摘要、当前项目与近期决策、活跃项目和待审数量。 |
-| `memory_search` | 搜索活跃记忆摘要，支持按完整项目名和层级筛选；短项目名无精确匹配时兼容旧 slug。 |
-| `memory_read` | 按 ID 或仓内相对路径读正文并记录访问。读取冷库内容可能恢复到活跃层。 |
+| `memory_bootstrap` | 返回核心摘要、当前项目和有效决定。已有静态快照时，用 `project_only=True` 按 `project` 或 `cwd` 补项目上下文。即使没有活跃项目卡，也会查询同项目情景决定。 |
+| `memory_search` | 搜索活跃记忆，支持按项目和层级筛选。结果含 `matched_excerpt`、`match_offset`、`match_reason`、`updated_at`，片段受响应预算约束。 |
+| `memory_read` | 按 ID 或仓内相对路径分页阅读。用 `offset=match_offset` 定位，或用 `next_offset` 续读。默认只读归档，仅在 SQLite 记访问。显式传 `restore=True` 才迁回活跃库。 |
 | `memory_write` | 写入收件箱、情景或项目卡。核心写入转为提案，临时事项可传 `valid_until`。 |
-| `memory_deep_recall` | 专门检索冷库的历史记忆摘要。 |
-| `memory_correct` | 归档或替代指定非核心记忆，保留其演变记录。 |
-| `memory_proposals` | 列出提案，经人工授权后批准或拒绝指定条目。 |
+| `memory_deep_recall` | 检索冷库，可用 `project` 按项目归属筛选。 |
+| `memory_correct` | 归档或替代指定非核心记忆。更正活跃项目卡时原地留史，更正情景时继承有效期和关联。 |
+| `memory_proposals` | 列出提案，经人工授权后批准或拒绝。批准追加和整篇替换均走限定路径快照，并返回按配置同步客户端快照的结果。 |
+
+项目筛选优先匹配完整名称，短名无精确归属时兼容旧 slug。活跃检索与开场可沿项目别名找到主卡，也可按原项目召回带 `source_projects` 的月梦合并情景。
 
 ## 常用 CLI
 

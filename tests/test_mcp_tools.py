@@ -39,10 +39,15 @@ from personal_memory.storage.repo import AGENT_PROTOCOL_CONTENT, init_memory_rep
 
 
 def test_antigravity_protocol_matches_repo_template() -> None:
-    """部署规则与数据仓初始化模板逐字节一致，含编码和换行。"""
+    """插件保留初始化协议的完整字节，另外说明增量开场和命中段读取。"""
     repo = Path(__file__).resolve().parents[1]
     rule = repo / "plugins" / "antigravity" / "rules" / "personal-memory.md"
-    assert rule.read_bytes() == AGENT_PROTOCOL_CONTENT.encode("utf-8")
+    base = AGENT_PROTOCOL_CONTENT.encode("utf-8")
+    raw = rule.read_bytes()
+    assert raw.startswith(base) and b"\r" not in raw
+    extra = raw[len(base):].decode("utf-8")
+    assert "memory_bootstrap(project_only=True, cwd=" in extra
+    assert "memory_read(id_or_path=" in extra and "offset=match_offset" in extra
 
 
 def test_v1_index_migration_preserves_existing_rows_fts_and_stats(memory_cfg: AppConfig) -> None:
@@ -565,6 +570,84 @@ def test_v14_memory_correct_supersedes_and_archives_without_touching_core(memory
     assert archived["id"] in [hit["id"] for hit in memory_deep_recall(cfg, "新结论")["hits"]]
 
 
+def test_correct_project_keeps_identity_history_and_bootstrap(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    card = memory_write(cfg, "project", "北港计划", "历史决定走水路。", project="north", valid_until="2099-09-09")
+    fixed = memory_correct(cfg, card["id"], "supersede", new_content="改走铁路。", reason="水位变化")
+    assert fixed["replacement_id"] == card["id"] and fixed["replacement_rel_path"] == card["rel_path"]
+    read = memory_read(cfg, card["id"])
+    assert (read["bucket"], read["status"], read["valid_until"]) == ("projects", "active", "2099-09-09")
+    assert "历史决定走水路" in read["content"] and "改走铁路" in read["content"]
+    current = memory_bootstrap(cfg, project="north", project_only=True)["current_project"]
+    assert current["id"] == card["id"] and "改走铁路" in current["summary"]
+    assert [hit["id"] for hit in memory_search(cfg, "改走铁路", project="north")["hits"]] == [card["id"]]
+
+
+def test_correct_episode_keeps_expiry_and_links_unless_overridden(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    linked = memory_write(cfg, "episodic", "依据", "场地限制")
+    old = memory_write(cfg, "episodic", "旧决定", "室外", valid_until="2001-02-03", project="north",
+                       related_ids=[linked["id"]])
+    fixed = memory_correct(cfg, old["id"], "supersede", replacement_content="室内")
+    rel = fixed["replacement_rel_path"]
+    doc, _ = parse_markdown_file(cfg.memory_repo / rel, rel, "episodic")
+    assert doc.valid_until == "2001-02-03" and doc.related_ids == [linked["id"]]
+    assert not memory_bootstrap(cfg, project="north", project_only=True)["recent_project_decisions"]
+    fresh = memory_correct(cfg, doc.id, "supersede", replacement_content="不限场地", valid_until="")
+    assert memory_read(cfg, fresh["replacement_id"])["valid_until"] == ""
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_correct_episode_preserves_resolved_body_links(memory_cfg: AppConfig, explicit: bool) -> None:
+    cfg = memory_cfg
+    anchor = memory_write(cfg, "episodic", "锚点卡", "依据")
+    other = memory_write(cfg, "episodic", "额外依据", "仅显式关联")
+    old = memory_write(cfg, "episodic", "旧卡", "[[锚点卡]] [[锚点卡|依据]] [[旧卡]] [[不存在]]",
+                       related_ids=[other["id"], anchor["id"]] if explicit else [], valid_until="2099-01-01")
+    memory_write(cfg, "episodic", "反链", "[[旧卡]]")
+    expected = {anchor["id"], other["id"]} if explicit else {anchor["id"]}
+    assert {link["id"] for link in memory_read(cfg, old["id"])["links"]["outgoing"]} == expected
+    fixed = memory_correct(cfg, old["id"], "supersede", new_content="修订后不重复写链接。")
+    rel = fixed["replacement_rel_path"]
+    doc, _ = parse_markdown_file(cfg.memory_repo / rel, rel, "episodic")
+    assert set(doc.related_ids) == expected and len(doc.related_ids) == len(expected)
+    assert doc.valid_until == "2099-01-01" and doc.supersedes == [old["id"]]
+    assert {link["id"] for link in memory_read(cfg, doc.id)["links"]["outgoing"]} == expected
+
+
+def test_bootstrap_monthly_source_uses_same_slug_fallback_as_search(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    shared = MemoryDocument("shared", "episodic/shared.md", "episodic", "月梦归纳", "北岸泊位",
+                            source_agent="monthly-dream", extra_meta={"source_projects": ["mixed-project", "zeta"]})
+    atomic_write_text(cfg.memory_repo / shared.rel_path, serialize_document(shared))
+    boot = memory_bootstrap(cfg, project=" Mixed Project ", project_only=True)
+    assert [item["id"] for item in boot["recent_project_decisions"]] == ["shared"]
+    exact = memory_write(cfg, "episodic", "独立决定", "南岸泊位", project="Mixed Project")
+    boot = memory_bootstrap(cfg, project="Mixed Project", project_only=True)
+    assert [item["id"] for item in boot["recent_project_decisions"]] == [exact["id"]]
+
+
+def test_bootstrap_follows_project_merge_and_keeps_source_decisions(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    old = memory_write(cfg, "project", "旧名", "北区", project="north")
+    main = memory_write(cfg, "project", "主卡", "新港区", project="port")
+    rel = old["rel_path"]
+    doc, _ = parse_markdown_file(cfg.memory_repo / rel, rel, "projects")
+    doc.status = "superseded"
+    doc.extra_meta.update(superseded_by=main["id"], superseded_by_path=main["rel_path"])
+    atomic_write_text(cfg.memory_repo / rel, serialize_document(doc))
+    episode = memory_write(cfg, "episodic", "北区经验", "旧名下的决定", project="north")
+    shared = MemoryDocument("shared", "episodic/shared.md", "episodic", "合并经验", "北岸泊位",
+                            extra_meta={"source_projects": ["east", "north"]})
+    atomic_write_text(cfg.memory_repo / shared.rel_path, serialize_document(shared))
+    boot = memory_bootstrap(cfg, project="north")
+    assert boot["current_project"]["id"] == main["id"] and not boot["active_projects"]
+    decisions = {row["id"]: row for row in boot["recent_project_decisions"]}
+    assert set(decisions) == {episode["id"], "shared"}
+    assert decisions["shared"]["source_projects"] == ["east", "north"]
+    assert memory_bootstrap(cfg, project="north", project_only=True)["current_project"] == boot["current_project"]
+
+
 def test_v14_memory_proposals_resolve_entries_and_refresh_index(memory_cfg: AppConfig) -> None:
     """同文件中两条提案分别批准和拒绝，计数逐条归零。"""
     cfg = memory_cfg
@@ -577,6 +660,8 @@ def test_v14_memory_proposals_resolve_entries_and_refresh_index(memory_cfg: AppC
     proposals = {item["title"]: item["proposal_id"] for item in listed["proposals"]}
     approved = memory_proposals(cfg, "approve", proposals["同意样例"], "批准后按中文要点交付。")
     assert approved["status"] == "approved"
+    assert approved["publish_status"] == "disabled" and approved["publish_errors"] == []
+    assert approved["git_status"] == "skipped" and approved["git_commit_sha"] is None
     with open_db(cfg) as conn:
         assert "批准后按中文要点交付" in get_document_row(conn, "core_preferences")["body"]
     assert memory_bootstrap(cfg)["pending_proposals_count"] == 1
@@ -617,8 +702,187 @@ def test_v14_legacy_proposal_list_and_approval_redact_text(memory_cfg: AppConfig
         assert secret not in row["body"] and f"{prefix} [REDACTED:API_KEY]" in row["body"]
 
 
+def test_long_hit_read_and_resume_by_character(memory_cfg: AppConfig) -> None:
+    body = "历史说明。" * 1400 + "\n\n最终决定采用雪松协议。\n\n" + "后续说明。" * 1300
+    doc = MemoryDocument("long", "episodic/long.md", "episodic", "长卡", body, source_agent="fixture",
+                         valid_until="2099-01-01", extra_meta={"event_time": "2024-06-01T12:00:00+08:00"})
+    path = memory_cfg.memory_repo / doc.rel_path
+    raw = atomic_write_text(path, serialize_document(doc))
+    hit, = memory_search(memory_cfg, "雪松协议")["hits"]
+    assert "雪松协议" in hit["snippet"] and "雪松协议" in hit["matched_excerpt"]
+    assert hit["match_offset"] == body.index("雪松协议") and hit["updated_at"] == doc.updated_at
+    assert hit["match_reason"] == "正文段落"
+    first = memory_read(memory_cfg, doc.id)
+    assert first["offset"] == 0 and first["truncated"] and 0 < first["next_offset"] <= 6000
+    part = memory_read(memory_cfg, doc.id, offset=hit["match_offset"])
+    assert part["offset"] == body.index("最终决定") and part["content"].startswith("最终决定采用雪松协议。")
+    assert part["truncated"] and len(part["content"]) <= 6000 and part["total_chars"] == len(body)
+    assert part["source"] == "fixture" and part["event_date"] == "2024-06-01"
+    assert part["valid_until"] == "2099-01-01" and part["body_hash"] == first["body_hash"]
+    assert hashlib.sha256(body.encode()).hexdigest().startswith(part["body_hash"]) and part["body_hash"]
+    cursor = 0
+    while cursor < len(body):
+        page = memory_read(memory_cfg, doc.id, offset=cursor)
+        assert page["offset"] == cursor and len(page["content"]) <= 6000
+        if not page["truncated"]:
+            assert page["next_offset"] is None and page["content"] == body[cursor:]
+            break
+        end = page["next_offset"]
+        assert cursor < end < len(body) and page["content"].startswith(body[cursor:end].rstrip())
+        cursor = end
+    assert path.read_bytes() == raw
+
+
+def test_project_only_without_card_prioritizes_current_correction(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    init_memory_repo(cfg, init_git=False)
+    memory_write(cfg, "project", "旁支", "不应出现", project="elsewhere")
+    memory_write(cfg, "episodic", "别处决定", "不应出现", project="elsewhere")
+    memory_write(cfg, "episodic", "过期", "已失效", 1, project="demo", valid_until="2000-01-01")
+    for i in range(4):
+        old = MemoryDocument(f"old{i}", f"episodic/old{i}.md", "episodic", "早期高分", "历史", project="demo",
+                             salience=1.0, updated_at="2001-01-01T00:00:00+08:00", extra_meta={"source_kind": "backfill"})
+        atomic_write_text(cfg.memory_repo / old.rel_path, serialize_document(old))
+    original = memory_write(cfg, "episodic", "旧决定", "采用甲", 0.2, project="demo")
+    fix = memory_correct(cfg, original["id"], "supersede", "更正", "采用乙")
+    full = memory_bootstrap(cfg, project="demo")
+    assert full["current_project"] is None and full["recent_project_decisions"]
+    assert full["project_match_source"] == "explicit" and full["core_summaries"]
+    data = memory_bootstrap(cfg, cwd=str(cfg.workspace_root / "demo" / "src"), project_only=True)
+    assert (data["resolved_project"], data["project_match_source"]) == ("demo", "cwd")
+    assert data["recent_project_decisions"][0]["id"] == fix["replacement_id"]
+    assert all(item["title"] != "过期" for item in data["recent_project_decisions"])
+    assert not data["core_summaries"] and not data["recent_highlights"] and not data["active_projects"]
+    empty = memory_bootstrap(cfg, project_only=True)
+    assert empty["project_match_source"] == "none" and not empty["recent_project_decisions"]
+
+
+def test_bootstrap_protects_current_card_and_decision_under_pressure(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    cfg.search.bootstrap_max_tokens = 1000
+    for name in ("profile", "preferences", "decision_style", "rules"):
+        doc = MemoryDocument(f"core_{name}", f"core/{name}.md", "core", name, "重要内容" * 200)
+        atomic_write_text(cfg.memory_repo / doc.rel_path, serialize_document(doc))
+    card = memory_write(cfg, "project", "现况", "进行中", project="demo")
+    decision = memory_write(cfg, "episodic", "新决定", "改用离线版", project="demo")
+    result = memory_bootstrap(cfg, project="demo")
+    assert result["current_project"]["id"] == card["id"]
+    assert result["recent_project_decisions"][0]["id"] == decision["id"]
+    assert len(result["core_summaries"]) == 4 and result["budget_truncated"]
+    assert "core_summaries" in result["truncated_sections"] and _estimate_tokens(result) <= 1000
+    delta = memory_bootstrap(cfg, project="demo", project_only=True)
+    assert delta["current_project"] == result["current_project"] and not delta["truncated_sections"]
+
+
+def test_expired_project_is_not_in_bootstrap(memory_cfg: AppConfig) -> None:
+    memory_write(memory_cfg, "project", "停用", "过期状态", project="retired", valid_until="2000-01-01")
+    memory_write(memory_cfg, "episodic", "仍有效", "长期教训", project="retired")
+    assert not memory_bootstrap(memory_cfg)["active_projects"]
+    data = memory_bootstrap(memory_cfg, project="retired")
+    assert data["current_project"] is None and data["recent_project_decisions"][0]["title"] == "仍有效"
+
+
+def test_cold_project_scope(memory_cfg: AppConfig) -> None:
+    for project in ("alpha", "alpha-copy"):
+        doc = MemoryDocument(project, f"archive/{project}.md", "archive", "北岸方案", "冷库经验",
+                             project=project, status="archived", tier="cold")
+        atomic_write_text(memory_cfg.memory_repo / doc.rel_path, serialize_document(doc))
+    assert len(memory_deep_recall(memory_cfg, "北岸方案")["hits"]) == 2
+    hit, = memory_deep_recall(memory_cfg, "北岸方案", project="alpha")["hits"]
+    assert hit["project"] == "alpha" and not memory_deep_recall(memory_cfg, "北岸方案", project="other")["hits"]
+
+
+def test_restore_custom_project_card_preserves_original_path_and_bootstrap(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    card = MemoryDocument("custom-pier", "projects/north-pier.md", "projects", "北港", "沿岸泊位", project="pier")
+    atomic_write_text(cfg.memory_repo / card.rel_path, serialize_document(card))
+    archived = memory_correct(cfg, card.id, "archive")
+    assert memory_read(cfg, archived["rel_path"])["archived"]
+    restored = memory_read(cfg, card.id, restore=True)
+    assert restored["rel_path"] == card.rel_path and restored["bucket"] == "projects"
+    assert memory_bootstrap(cfg, project="pier", project_only=True)["current_project"]["id"] == card.id
+    assert not memory_read(cfg, card.id, restore=True)["reactivated"]
+
+
+@pytest.mark.parametrize("failure", ["index", "commit", "new_edited", "archive_occupied"])
+def test_failed_restore_rolls_back_only_own_bytes(memory_cfg: AppConfig, monkeypatch, failure: str) -> None:
+    from personal_memory.mcp_server import tools
+
+    cfg = memory_cfg
+    card = memory_write(cfg, "project", "北港", "冷卡原始记录", project="port")
+    archived = memory_correct(cfg, card["id"], "archive")
+    cold = cfg.memory_repo / archived["rel_path"]
+    active = cfg.memory_repo / card["rel_path"]
+    before = cold.read_bytes()
+    assert memory_read(cfg, card["id"])["hit_count"] == 1
+    index_file = tools._index_file
+
+    def fail_after_move(conn, path, rel, bucket):
+        assert path == active and active.exists() and not cold.exists()
+        if failure == "commit":
+            index_file(conn, path, rel, bucket)
+            # 真实 SQLite 提交时触发延期外键检查，事务内的建表也随之撤销。
+            conn.execute("CREATE TABLE invalid_ref (ref TEXT REFERENCES documents(id) DEFERRABLE INITIALLY DEFERRED)")
+            conn.execute("INSERT INTO invalid_ref VALUES ('missing')")
+            return
+        if failure == "new_edited":
+            active.write_bytes(b"external active draft\n")
+        if failure == "archive_occupied":
+            cold.write_bytes(b"external archive draft\n")
+        raise OSError("index write failed")
+
+    monkeypatch.setattr(tools, "_index_file", fail_after_move)
+    with pytest.raises(sqlite3.IntegrityError if failure == "commit" else OSError):
+        memory_read(cfg, archived["rel_path"], restore=True)
+    with open_db(cfg) as conn:
+        assert get_document_row(conn, card["id"])["rel_path"] == archived["rel_path"]
+        stats = get_access_stats(conn, card["id"])
+        assert stats["hit_count"] == 1 and not stats["reactivated_at"]
+    if failure == "new_edited":
+        assert active.read_bytes() == b"external active draft\n"
+    elif failure == "archive_occupied":
+        assert cold.read_bytes() == b"external archive draft\n" and active.exists()
+    else:
+        assert cold.read_bytes() == before and not active.exists()
+        assert memory_read(cfg, card["id"])["archived"]
+
+
+def _duplicate_archive(cfg: AppConfig) -> tuple[str, Path, Path]:
+    card = memory_write(cfg, "project", "北港", "旧记录", project="port")
+    archived = memory_correct(cfg, card["id"], "archive")
+    cold = cfg.memory_repo / archived["rel_path"]
+    active = cfg.memory_repo / card["rel_path"]
+    other = MemoryDocument(card["id"], card["rel_path"], "projects", "北港", "独立改稿", project="port")
+    atomic_write_text(active, serialize_document(other))
+    os.utime(cold, (1000, 1000))
+    return card["id"], cold, active
+
+
+def test_explicit_archive_path_reports_duplicate_id_without_touching_files(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    doc_id, cold, active = _duplicate_archive(cfg)
+    before = (cold.read_bytes(), active.read_bytes())
+    with pytest.raises(ValueError, match="冲突"):
+        memory_read(cfg, cold.relative_to(cfg.memory_repo).as_posix().replace("/", "\\"))
+    with pytest.raises(ValueError, match="冲突"):
+        memory_read(cfg, doc_id, restore=True)
+    assert (cold.read_bytes(), active.read_bytes()) == before
+    assert memory_read(cfg, doc_id)["content"] == "独立改稿"
+
+
+def test_newer_archive_rejects_duplicate_on_plain_read(memory_cfg: AppConfig) -> None:
+    doc_id, cold, active = _duplicate_archive(memory_cfg)
+    os.utime(active, (1000, 1000))
+    os.utime(cold, (2000, 2000))
+    before = cold.read_bytes(), active.read_bytes()
+    for ref in (cold.relative_to(memory_cfg.memory_repo).as_posix(), doc_id):
+        with pytest.raises(ValueError, match="冷热两层存在同 ID 原件冲突"):
+            memory_read(memory_cfg, ref)
+    assert (cold.read_bytes(), active.read_bytes()) == before
+
+
 def test_t5_cold_recall_and_reactivation(memory_cfg: AppConfig) -> None:
-    """冷层只在穿透查询命中，读取后迁移且保留既有访问统计。"""
+    """冷层只在穿透查询命中，显式恢复才迁移，保留既有访问统计。"""
     cfg = memory_cfg
     doc_id = "archived_labels"
     old = _put_archive(cfg, doc_id, "终端标签打印离线队列，适合冷层穿透测试。")
@@ -629,9 +893,15 @@ def test_t5_cold_recall_and_reactivation(memory_cfg: AppConfig) -> None:
     assert "memory_read" in recall["hint"]
     assert record_access(cfg, doc_id) == 1
 
-    response = memory_read(cfg, f"archive\\{old.name}")
-    assert response["id"] == doc_id
-    assert response["reactivated"] and response["hit_count"] == 2
+    preview = memory_read(cfg, f"archive\\{old.name}")
+    assert preview["archived"] is True and preview["reactivated"] is False
+    assert preview["hit_count"] == 2 and term in preview["content"] and old.exists()
+    assert not memory_search(cfg, term)["hits"]
+    with open_db(cfg) as conn:
+        assert not get_access_stats(conn, doc_id)["reactivated_at"]
+    response = memory_read(cfg, doc_id, restore=True)
+    assert response["id"] == doc_id and not response["archived"]
+    assert response["reactivated"] and response["hit_count"] == 3
     assert (response["bucket"], response["tier"], response["status"]) == ("episodic", "warm", "active")
     assert term in response["content"] and not old.exists()
     destination = cfg.memory_repo / response["rel_path"]
@@ -642,7 +912,7 @@ def test_t5_cold_recall_and_reactivation(memory_cfg: AppConfig) -> None:
         assert get_document_row(conn, f"archive/{old.name}") is None
         assert get_document_row(conn, doc_id)["rel_path"] == response["rel_path"]
         stat = get_access_stats(conn, doc_id)
-        assert stat["hit_count"] == 2 and stat["reactivated_at"] and stat["last_accessed"]
+        assert stat["hit_count"] == 3 and stat["reactivated_at"] and stat["last_accessed"]
     assert [hit["id"] for hit in memory_search(cfg, term)["hits"]] == [doc_id]
     assert not memory_deep_recall(cfg, term)["hits"]
     assert not memory_read(cfg, doc_id)["reactivated"]
@@ -673,6 +943,22 @@ def test_t7_cli_rebuild_restores_count_and_ranked_results(
         assert conn.execute("SELECT count(*) FROM documents").fetchone()[0] == expected_count
 
 
+def test_tiny_search_budget_keeps_anchor_without_misleading_prefix(memory_cfg: AppConfig) -> None:
+    body = "前" * 18 + "雪松协议" + "后" * 8
+    doc = MemoryDocument("a", "episodic/a.md", "episodic", "样例", body)
+    atomic_write_text(memory_cfg.memory_repo / doc.rel_path, serialize_document(doc))
+    full = memory_search(memory_cfg, "雪松协议")
+    # 分别覆盖只剩两个字符给原文片段、连兼容摘要也需要缩短的预算。
+    for limit in (157, _estimate_tokens(full) - len(body) + 2):
+        memory_cfg.search.search_max_tokens = limit
+        result = memory_search(memory_cfg, "雪松协议")
+        assert result["budget_truncated"] and _estimate_tokens(result) <= limit
+        hit, = result["hits"]
+        assert hit["match_offset"] == 18 and "雪松协议" in hit["snippet"]
+        excerpt = hit["matched_excerpt"]
+        assert not excerpt or (excerpt in body and "雪松协议" in excerpt)
+
+
 def test_compact_budgets_snippets_and_paragraph_boundary(memory_cfg: AppConfig) -> None:
     """超量内容在序列化预算和正文段落限制下截断。"""
     cfg = memory_cfg
@@ -687,8 +973,9 @@ def test_compact_budgets_snippets_and_paragraph_boundary(memory_cfg: AppConfig) 
         _put_archive(cfg, f"old{idx}", "预算校验" * 25)
         memory_write(cfg, "inbox", f"预算校验条目 {idx}", "包含片段和多条命中。" * 30)
     bootstrap = memory_bootstrap(cfg, cwd="C:\\workspace\\Audit Client\\")
-    assert bootstrap["current_project"] is None and bootstrap["recent_project_decisions"] == []
-    assert bootstrap["budget_truncated"] and bootstrap["core_summaries"]
+    assert bootstrap["current_project"]["project"] == "audit-client" and bootstrap["recent_project_decisions"] == []
+    assert bootstrap["budget_truncated"] and "core_summaries" in bootstrap["truncated_sections"]
+    assert {item["id"] for item in bootstrap["core_summaries"]} == {f"c{idx}" for idx in range(8)}
     assert _estimate_tokens(bootstrap) <= cfg.search.bootstrap_max_tokens
     assert memory_bootstrap(cfg, project="audit-client", include_projects=False)["active_projects"] == []
 
@@ -799,6 +1086,12 @@ def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_pa
             search_description = next(tool["description"] for tool in listed if tool["name"] == "memory_search")
             assert "完整项目" in search_description and "旧 slug" in search_description and "加权" not in search_description
             assert all(tool["outputSchema"]["type"] == "object" for tool in listed)
+            schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in listed}
+            assert schemas["memory_bootstrap"]["project_only"]["default"] is False
+            assert schemas["memory_read"]["offset"]["default"] == 0
+            assert schemas["memory_read"]["restore"]["default"] is False
+            assert schemas["memory_read"]["restore"]["type"] == "boolean"
+            assert "project" in schemas["memory_deep_recall"]
 
             def call(name: str, arguments: dict) -> dict:
                 """验证结构化响应与文本兼容响应内容一致。"""
@@ -821,6 +1114,20 @@ def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_pa
             assert moved["status"] == "archived"
             persisted, _ = parse_markdown_file(memory_cfg.memory_repo / moved["rel_path"], moved["rel_path"], "archive")
             assert persisted.source_agent == "antigravity"
+            assert call("memory_read", {"id_or_path": note["id"]})["archived"]
+            assert call("memory_read", {"id_or_path": note["id"], "restore": True})["reactivated"]
+
+            doc_id, cold, active = _duplicate_archive(memory_cfg)
+            before = (cold.read_bytes(), active.read_bytes())
+            for newest, older in ((active, cold), (cold, active)):
+                os.utime(older, (1000, 1000))
+                os.utime(newest, (2000, 2000))
+                for ref in (cold.relative_to(memory_cfg.memory_repo).as_posix(), doc_id):
+                    result = send("tools/call", {"name": "memory_read", "arguments": {"id_or_path": ref, "restore": True}})
+                    assert result.get("isError"), result
+                    message = result["content"][0]["text"]
+                    assert all(word in message for word in ("冷热", "同 ID", "冲突", "人工")), message
+                    assert (cold.read_bytes(), active.read_bytes()) == before
             process.stdin.close()
             assert process.wait(timeout=10) == 0
             reader.join(timeout=5)

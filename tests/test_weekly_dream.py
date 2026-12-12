@@ -293,6 +293,35 @@ def test_weekly_validates_deadline_and_exposes_merged_chain(weekly_fixture, dead
     }
 
 
+@pytest.mark.parametrize("proposed", [None, "2030-02-29", "2031-01-01"])
+def test_weekly_does_not_extend_temporary_sources(weekly_fixture, proposed):
+    cfg, ids, paths, _ = weekly_fixture
+    for path in paths[:2]:
+        doc, _ = parse_markdown_file(path, path.relative_to(cfg.memory_repo).as_posix(), "episodic")
+        doc.valid_until = "2030-06-20"
+        atomic_write_text(path, serialize_document(doc))
+    response = _episode(ids[:2])
+    if proposed is not None:
+        response["merged_episodic"][0]["valid_until"] = proposed
+    report = run_weekly_dream(cfg, now=_NOW, llm_client=MockLLMClient([(response, 20), (_overview(), 50)]))
+    assert report["status"] == "success", report
+    merged, = report["episodic_merges"]
+    path = merged["path"]
+    assert parse_markdown_file(cfg.memory_repo / path, path, "episodic")[0].valid_until == "2030-06-20"
+
+
+def test_weekly_keeps_sources_with_different_deadlines_separate(weekly_fixture):
+    cfg, ids, paths, _ = weekly_fixture
+    for path, deadline in zip(paths[:2], ("2030-06-20", "2030-07-01"), strict=True):
+        doc, _ = parse_markdown_file(path, path.relative_to(cfg.memory_repo).as_posix(), "episodic")
+        doc.valid_until = deadline
+        atomic_write_text(path, serialize_document(doc))
+    before = [path.read_bytes() for path in paths]
+    report = run_weekly_dream(cfg, now=_NOW, llm_client=MockLLMClient([(_episode(ids[:2]), 20), (_overview(), 50)]))
+    assert report["status"] == "partial" and not report["episodic_merges"]
+    assert [path.read_bytes() for path in paths] == before
+
+
 @pytest.mark.parametrize("case", ["single", "duplicate", "unknown", "other-project", "same-day"])
 def test_weekly_rejects_invalid_episode_sources(weekly_fixture, case: str) -> None:
     cfg, ids, paths, _ = weekly_fixture

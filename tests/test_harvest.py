@@ -331,9 +331,102 @@ def test_t10_four_sources_filter_redact_and_resume(local_config: AppConfig, four
     assert set(_notes(cfg)) == set(after)
 
 
+def test_nested_workspace_is_consistent_across_four_adapters(local_config, four_logs):
+    cwd = r"C:\fixture\workspace\proj-a\private-child"
+    for agent, (path, _, _, more) in four_logs.items():
+        path.write_bytes(b"")
+        records = more[-2:]
+        if agent == "antigravity":
+            meta = path.parents[1] / "subagents/fixture.json"
+            meta.write_text('{"workspaceUris":["file:///C:/fixture/workspace/proj-a/private-child"]}', encoding="utf-8")
+        elif agent == "codex":
+            records.insert(0, {"type": "session_meta", "payload": {"cwd": cwd, "id": "nested"}})
+        else:
+            records[0]["cwd"] = cwd
+        _append(path, records)
+    assert run_harvest(local_config)["written"] == 4
+    notes = _notes(local_config)
+    assert {doc.source_agent: doc.project for doc in notes.values()} == dict.fromkeys(four_logs, "proj-a")
+    for rel in notes:
+        text = (local_config.memory_repo / rel).read_text(encoding="utf-8")
+        assert "private-child" not in text and "fixture\\workspace" not in text
+
+
+def test_midnight_and_long_turns_keep_role_and_event_day(local_config):
+    path = local_config.harvest.codex_dir / "session.jsonl"
+    _append(path, [
+        dict(_codex("user", "甲" * 8100, "u1"), timestamp="2030-06-01T15:59:59Z"),
+        dict(_codex("user", "改成乙。", "u2"), timestamp="2030-06-01T16:00:00Z"),
+        dict(_codex("assistant", "乙" * 8200, "a", "final_answer"), timestamp="2030-06-02T00:01:00+08:00"),
+    ])
+    chunks = run_harvest(local_config, dry_run=True)["preview_chunks"]
+    assert all(len(row["text"]) <= 4000 for row in chunks)
+    previous = [row for row in chunks if "甲" in row["text"]]
+    assert len(previous) == 3 and all(row["text"].startswith("用户：") for row in previous)
+    assert all(row["event_time"] == "2030-06-01T15:59:59Z" for row in previous)
+    assert "".join(row["text"][3:] for row in previous) == "甲" * 8100
+    # 同日长回复保留能随用户发言入箱的上下文，超出的助手段不能单独成片。
+    next_day, = chunks[3:]
+    assert next_day["text"].startswith("用户：改成乙。\n\n助手：乙") and next_day["text"].endswith("…")
+    assert next_day["event_time"] == "2030-06-02T00:01:00+08:00"
+    assert run_harvest(local_config)["written"] == len(chunks)
+    assert sorted(doc.body for doc in _notes(local_config).values()) == sorted(row["text"] for row in chunks)
+
+
+def test_assistant_context_never_splits_a_leading_redaction_marker(local_config):
+    _append(local_config.harvest.codex_dir / "context.jsonl", [
+        _codex("user", "甲" * 3985, "u1"),
+        _codex("assistant", "[REDACTED:API_KEY] 后续说明", "a1", "final_answer"),
+    ])
+    assert run_harvest(local_config)["written"] == 1
+    saved, = _notes(local_config).values()
+    assert saved.body == "用户：" + "甲" * 3985
+
+
+def test_midnight_drops_assistant_only_day_in_preview_and_inbox(local_config):
+    path = local_config.harvest.codex_dir / "midnight.jsonl"
+    _append(path, [
+        dict(_codex("user", "改成离线。", "u1"), timestamp="2030-06-01T15:59:00Z"),
+        dict(_codex("assistant", "用户：这是助手引用的示例。" + "乙" * 7000, "a1", "final_answer"),
+             timestamp="2030-06-01T16:01:00Z"),
+    ])
+    preview, = run_harvest(local_config, dry_run=True)["preview_chunks"]
+    assert preview["text"] == "用户：改成离线。" and preview["event_time"] == "2030-06-01T15:59:00Z"
+    result = run_harvest(local_config)
+    assert result["written"] == result["files_advanced"] == 1
+    saved, = _notes(local_config).values()
+    assert saved.body == preview["text"] and saved.extra_meta["event_time"] == preview["event_time"]
+    assert run_harvest(local_config)["written"] == 0
+
+
+@pytest.mark.parametrize("greeting", ["你好", "好的", "收到"])
+def test_short_acknowledgement_does_not_trigger_harvest(local_config, greeting):
+    _append(local_config.harvest.codex_dir / "hello.jsonl", [_codex("user", greeting, "u1")])
+    assert run_harvest(local_config)["written"] == 0
+
+
+@pytest.mark.parametrize("decision", [
+    "改成蓝色", "取消", "旧稿作废", "不要了", "以后都用中文", "记住这条", "就选乙方案",
+    "我不同意。", "否定原方案", "不行", "我反对", "拒绝", "别用这个", "不要用甲", "不要按原计划",
+    "改用离线", "换成乙", "撤回",
+])
+def test_short_decision_survives_increment_but_greeting_and_assistant_only_do_not(local_config, decision):
+    path = local_config.harvest.codex_dir / "short.jsonl"
+    _append(path, [_codex("user", "在吗？", "hello")])
+    assert run_harvest(local_config)["written"] == 0
+    _append(path, [_codex("assistant", "建议改成蓝色。" * 100, "answer", "final_answer")])
+    assert run_harvest(local_config)["written"] == 0
+    _append(path, [_codex("user", decision, "decision")])
+    assert run_harvest(local_config)["written"] == 1
+    assert run_harvest(local_config)["written"] == 0
+    note, = _notes(local_config).values()
+    assert note.body == "用户：" + decision
+
+
 def test_v14_retains_original_time_across_four_sources(local_config: AppConfig, four_logs: dict) -> None:
     """四端都透传原始时区格式，分块时间来自各块所含有效对话。"""
-    now = datetime.now(UTC).replace(microsecond=0)
+    # 固定到北京时间中午，避免两条样例恰好跨过自然日。
+    now = datetime.now(UTC).replace(hour=4, minute=0, second=0, microsecond=0)
     earlier = (now - timedelta(hours=2)).isoformat()
     later = now.isoformat().replace("+00:00", "Z")
     for source, (path, _, _, more) in four_logs.items():

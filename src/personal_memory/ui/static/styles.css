@@ -126,8 +126,23 @@ a { color: var(--accent-cool); text-decoration: none; }
 
 body.sky-pointer .sky-canvas { cursor: pointer; }
 
+.sky-skip-hint {
+  position: absolute;
+  inset-inline: 0;
+  bottom: max(6px, env(safe-area-inset-bottom));
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: center;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .sky-intro { background: #000; }
+
+  .sky-skip-hint { transition: opacity 0.35s var(--ease-soft), visibility 0s linear 0.35s; }
+  .sky-intro .sky-skip-hint { opacity: 0.72; visibility: visible; transition-delay: 0s; }
 
   .sky-intro .sky-reveal {
     transition: opacity 1.2s cubic-bezier(0.33, 1, 0.68, 1);
@@ -823,6 +838,39 @@ input[type="search"]::-webkit-search-cancel-button { appearance: none; }
 .core-budget, .proposal-rewrite { font-variant-numeric: tabular-nums; }
 .core-budget.is-over, .proposal-rewrite { color: var(--accent-warm); }
 
+.vault-correction-receipt,
+.vault-correction {
+  margin-top: 24px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-hair);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+}
+.vault-correction-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 18px;
+  color: var(--accent-moon);
+  font-size: var(--fs-ui-s);
+  overflow-wrap: anywhere;
+}
+.vault-correction-receipt p { margin: 0; }
+.vault-correction-receipt .meta:not(:empty) { margin-top: 4px; }
+.vault-correction-receipt .btn-text { text-decoration: underline; }
+.vault-correction label {
+  display: block;
+  margin-bottom: 12px;
+  color: var(--text-secondary);
+  font-size: var(--fs-ui-s);
+}
+.vault-correction .editor { margin-top: 6px; padding: 8px 12px; min-height: 0; }
+.vault-correction textarea { max-height: 45vh; field-sizing: fixed; }
+.vault-correction input { font-family: inherit; font-size: inherit; }
+.vault-correction .actions { margin-top: 12px; }
+.vault-correction .action-error { margin: 8px 0 0; }
+.vault-correction .action-error:empty { display: none; }
+
 /* =====================================================================
    库藏
    ===================================================================== */
@@ -994,6 +1042,13 @@ input[type="search"]::-webkit-search-cancel-button { appearance: none; }
   padding: 16px 22px;
   font-size: var(--fs-meta);
   color: var(--text-muted);
+}
+
+.list-more-action.btn-text {
+  display: block;
+  margin-top: 5px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .vault-detail {
@@ -1420,6 +1475,33 @@ progress::-moz-progress-bar { background: var(--accent-cool); }
     padding-block-start: 16px;
   }
 }
+.proposal-view-switch { margin-top: 22px; }
+.proposal-comparison.is-diff { display: block; }
+.proposal-comparison.is-diff > section + section { border: 0; padding: 0; }
+.proposal-diff { margin-top: 16px; }
+.diff-lines {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+  border: 1px solid var(--line-hair);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-ui-s);
+  line-height: 1.65;
+}
+.diff-line {
+  display: grid;
+  grid-template-columns: 1.6em minmax(0, 1fr);
+  min-height: 1.65em;
+  padding: 2px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-line.is-removed { background: rgba(120, 43, 50, 0.28); color: #f0b7bb; }
+.diff-line.is-added { background: rgba(36, 105, 76, 0.27); color: #b3e5cc; }
+.diff-sign { font-weight: 600; }
+.proposal-later-label { margin-inline-start: 8px; color: var(--text-secondary); }
+.proposal-reject.btn-text:not(:disabled) { margin-inline-start: auto; color: var(--danger-soft); }
 .action-error { color: var(--danger-soft); font-size: var(--fs-ui-s); }
 .sky-nav-count:empty { display: none; }
 

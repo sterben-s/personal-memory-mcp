@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import time
 import unicodedata
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -29,10 +33,18 @@ from personal_memory.index import (
 )
 from personal_memory.index.indexer import record_project_search_hits
 from personal_memory.index.links import get_document_links
-from personal_memory.index.search import resolve_project_filter
-from personal_memory.models import CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, is_expired, normalize_project_name, now_iso, validate_valid_until
-from personal_memory.storage.markdown_io import atomic_write_text, make_summary, parse_markdown_file, serialize_document, slugify_filename
+from personal_memory.index.search import project_sources, resolve_project_alias, resolve_project_filter
+from personal_memory.models import (
+    CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, MemoryDocument, is_expired, normalize_project_name, now_iso, validate_valid_until,
+)
+from personal_memory.storage.markdown_io import (
+    atomic_write_bytes, atomic_write_text, make_summary, parse_markdown_file, serialize_document, sha256_text, slugify_filename,
+)
 from personal_memory.storage.repo import (
+    ProjectIdentityError,
+    _check_identity_conflict,
+    _project_body_without_status,
+    _project_status,
     append_core_proposal,
     project_note_rel_path,
     reactivate_archived_doc,
@@ -47,7 +59,7 @@ _READ_MAX_TOKENS = 6400
 CORE_SUMMARY_MAX_CHARS = 800
 _CORE_SUMMARY_MAX_CHARS = CORE_SUMMARY_MAX_CHARS
 _DECISION_SUMMARY_MAX_CHARS = 140
-_RECALL_HINT = "调用 memory_read 读取并唤醒。"
+_RECALL_HINT = "memory_read 默认只读归档。如需恢复到活跃库，请显式传入 restore=True。"
 _SUMMARY_FIELDS = ("id", "rel_path", "title", "summary")
 _CORE_ORDER = {
     f"core/{name}.md": rank
@@ -126,6 +138,28 @@ def _append_with_budget(payload: dict[str, Any], key: str, item: dict, text_fiel
     if _estimate_tokens(payload) <= limit:
         return True
     payload["budget_truncated"] = True
+    if key == "hits" and item.get("matched_excerpt"):
+        # 原文片段必须可逐字核对。预算不足时让出重复文本，保留定位锚点。
+        item["matched_excerpt"] = ""
+        if _estimate_tokens(payload) <= limit:
+            return True
+        text = item[text_field]
+        item[text_field] = ""
+        match = re.search(re.escape(payload["query"]), text, re.IGNORECASE)
+        if match and match[0]:
+            # 从完整短语向两侧扩展，按整包 JSON 预算选择可容纳的最大原文窗口。
+            low, high = len(match[0]), len(text)
+            best = ""
+            while low <= high:
+                size = (low + high) // 2
+                start = max(0, min(len(text) - size, match.start() - (size - len(match[0])) // 2))
+                item[text_field] = text[start:start + size]
+                if _estimate_tokens(payload) <= limit:
+                    best = item[text_field]
+                    low = size + 1
+                else:
+                    high = size - 1
+            item[text_field] = best
     if _clip_text(payload, item, text_field, limit):
         return True
     items.pop()
@@ -229,34 +263,61 @@ def _recent_highlights(
     return list(current.values())
 
 
-def _fit_core_summaries(payload: dict, limit: int) -> bool:
-    """优先保留完整核心摘要。核心单独超限时，先保留定位信息，再分配摘要空间。"""
-    summaries = payload["core_summaries"]
-    if _estimate_tokens(payload) <= limit:
-        return True
+def _note_clip(payload: dict, section: str) -> None:
+    if section not in payload["truncated_sections"]:
+        payload["truncated_sections"].append(section)
 
+
+def _fit_bootstrap(payload: dict, limit: int) -> None:
+    """先舍弃旁支，保留核心定位和项目内容，再在核心间均分剩余预算。"""
+    if _estimate_tokens(payload) <= limit:
+        return
     payload["budget_truncated"] = True
-    kept = payload["core_summaries"] = []
-    for item in summaries:
-        kept.append({**item, "summary": ""})
-        if _estimate_tokens(payload) > limit:
-            kept.pop()
-            break
+
+    def trim_list(key: str, field: str) -> None:
+        items = payload[key]
+        while items and _estimate_tokens(payload) > limit:
+            _note_clip(payload, key)
+            if _clip_text(payload, items[-1], field, limit):
+                break
+            items.pop()
+
+    trim_list("active_projects", "summary")
+    trim_list("recent_highlights", "title")
+    if _estimate_tokens(payload) <= limit:
+        return
+
+    summaries = payload["core_summaries"]
+    if summaries:
+        _note_clip(payload, "core_summaries")
+    kept = payload["core_summaries"] = [{**item, "summary": ""} for item in summaries]
+    trim_list("recent_project_decisions", "summary")
+    current = payload["current_project"]
+    if current and _estimate_tokens(payload) > limit:
+        _note_clip(payload, "current_project")
+        if not _clip_text(payload, current, "summary", limit):
+            payload["current_project"] = None
+    while kept and _estimate_tokens(payload) > limit:
+        kept.pop()
+    _require_budget(payload, limit)
     for idx, (item, original) in enumerate(zip(kept, summaries)):
         used = _estimate_tokens(payload)
         share = (limit - used) // (len(kept) - idx)
         item["summary"] = original["summary"]
         _clip_text(payload, item, "summary", used + share)
-    return False
 
 
 def memory_bootstrap(
-    cfg: AppConfig, cwd: str = "", project: str = "", include_projects: bool = True
+    cfg: AppConfig, cwd: str = "", project: str = "", include_projects: bool = True, project_only: bool = False,
 ) -> dict:
-    """优先返回核心摘要，再补充项目决策、近期要事和其他项目印象。"""
+    """全量开场或在已有快照上只补当前项目卡和有效决定。"""
     sync_index(cfg)
-    project_name = normalize_project_name(project) or infer_project_slug(cwd, cfg.workspace_root)
+    explicit = normalize_project_name(project)
+    project_name = explicit or infer_project_slug(cwd, cfg.workspace_root)
     payload = {
+        "resolved_project": _safe_text(project_name),
+        "project_match_source": "explicit" if explicit else "cwd" if project_name else "none",
+        "truncated_sections": [],
         "core_summaries": [],
         "current_project": None,
         "recent_project_decisions": [],
@@ -270,17 +331,29 @@ def memory_bootstrap(
     _require_budget(payload, limit)
 
     with open_db(cfg) as conn, transaction(conn, immediate=False):
-        core = list_core_documents(conn)
-        core.sort(key=lambda row: (_CORE_ORDER.get(row["rel_path"], len(_CORE_ORDER)), row["rel_path"]))
-        payload["core_summaries"] = [_summary(row, core=True) for row in core]
-        if not _fit_core_summaries(payload, limit):
-            return payload
+        if not project_only:
+            core = list_core_documents(conn)
+            core.sort(key=lambda row: (_CORE_ORDER.get(row["rel_path"], len(_CORE_ORDER)), row["rel_path"]))
+            payload["core_summaries"] = [_summary(row, core=True) for row in core]
+            if any(len(_safe_text(row["body"])) > CORE_SUMMARY_MAX_CHARS for row in core):
+                _note_clip(payload, "core_summaries")
 
-        card_project = resolve_project_filter(conn, project_name, active_cards_only=True)
-        projects = list_active_projects(conn) if include_projects or card_project else []
+        primary = resolve_project_alias(cfg, conn, project_name)
+        card_project = primary["project"] if primary else resolve_project_filter(conn, project_name, active_cards_only=True)
+        if include_projects and not project_only:
+            projects = list_active_projects(conn)
+        elif primary:
+            projects = [primary]
+        elif card_project:
+            projects = conn.execute("""SELECT * FROM documents WHERE bucket = 'projects' AND status = 'active'
+                                       AND project = ? ORDER BY updated_at DESC, salience DESC, id""",
+                                    (card_project,)).fetchall()
+        else:
+            projects = []
+        projects = [row for row in projects if not is_expired(row["valid_until"], now)]
         matches = [row for row in projects if card_project and row["project"] == card_project]
-        current = matches[0] if matches else None
-        if len(matches) > 1:
+        current = primary or (matches[0] if matches else None)
+        if not primary and len(matches) > 1:
             try:
                 rel_path = project_note_rel_path(cfg.memory_repo, card_project)
             except (OSError, ValueError):
@@ -288,19 +361,24 @@ def memory_bootstrap(
             else:
                 current = next((row for row in matches if row["rel_path"] == rel_path), current)
         if current is not None:
-            entry = {"project": _safe_text(current["project"]), **_summary(current)}
-            payload["current_project"] = entry
-            if _estimate_tokens(payload) > limit:
-                payload["budget_truncated"] = True
-                if not _clip_text(payload, entry, "summary", limit):
-                    payload["current_project"] = None
+            payload["current_project"] = {"project": _safe_text(current["project"]), **_summary(current)}
 
-        if payload["current_project"] is not None:
+        if project_name:
+            # 无卡项目也可有决定。近两周的纠正优先，其次为近期经验，旧卡按原重要度补位。
+            decision_project = resolve_project_filter(conn, project_name)
+            payload["resolved_project"] = _safe_text(decision_project)
+            sources = project_sources(cfg, conn, project_name, resolved=decision_project)
             decisions = conn.execute(
-                """SELECT id, title, salience, updated_at, summary, body, valid_until FROM documents
-                   WHERE project = ? AND bucket = 'episodic' AND status = 'active'
-                   ORDER BY salience DESC, updated_at DESC, id""",
-                (resolve_project_filter(conn, project_name),),
+                """WITH scoped AS (
+                       SELECT id, title, salience, updated_at, summary, body, valid_until, supersedes_json,
+                              julianday(updated_at) >= julianday(?) AS recent FROM documents
+                       WHERE (project = ? OR id IN (SELECT value FROM json_each(?)))
+                         AND bucket = 'episodic' AND status = 'active'
+                   ) SELECT * FROM scoped
+                   ORDER BY recent DESC, (recent AND supersedes_json != '[]') DESC,
+                            CASE WHEN recent AND supersedes_json != '[]' THEN updated_at END DESC,
+                            salience DESC, updated_at DESC, id""",
+                ((now - timedelta(days=14)).isoformat(), decision_project, json.dumps(list(sources))),
             )
             for row in decisions:
                 if len(payload["recent_project_decisions"]) == 3:
@@ -308,17 +386,20 @@ def memory_bootstrap(
                 if is_expired(row["valid_until"], now):
                     continue
                 entry = {field: row[field] for field in _DECISION_FIELDS}
+                if row["id"] in sources:
+                    entry["source_projects"] = [_safe_text(name) for name in sources[row["id"]]]
+                summary = _safe_summary(row)
                 entry.update(title=_safe_text(row["title"]),
-                             summary=_clip_at_boundary(_safe_summary(row), _DECISION_SUMMARY_MAX_CHARS))
-                if not _append_with_budget(payload, "recent_project_decisions", entry, "summary", limit):
-                    break
+                             summary=_clip_at_boundary(summary, _DECISION_SUMMARY_MAX_CHARS))
+                if len(summary) > _DECISION_SUMMARY_MAX_CHARS:
+                    _note_clip(payload, "recent_project_decisions")
+                payload["recent_project_decisions"].append(entry)
 
-        decision_ids = [entry["id"] for entry in payload["recent_project_decisions"]]
-        for entry in _recent_highlights(cfg, conn, decision_ids, now):
-            if not _append_with_budget(payload, "recent_highlights", entry, "title", limit):
-                break
+        if not project_only:
+            decision_ids = [entry["id"] for entry in payload["recent_project_decisions"]]
+            payload["recent_highlights"] = _recent_highlights(cfg, conn, decision_ids, now)
 
-    if include_projects:
+    if include_projects and not project_only:
         seen = {_project_display_key(card_project)} if payload["current_project"] is not None else set()
         for row in projects:
             key = _project_display_key(row["project"])
@@ -329,8 +410,8 @@ def memory_bootstrap(
             seen.add(key)
             summary = _safe_summary(row)
             entry = {"id": row["id"], "project": _safe_text(row["project"]), "summary": _project_impression(summary)}
-            if not _append_with_budget(payload, "active_projects", entry, "summary", limit):
-                break
+            payload["active_projects"].append(entry)
+    _fit_bootstrap(payload, limit)
     return payload
 
 
@@ -358,6 +439,8 @@ def search_response(
     )
     for hit in hits:
         entry = hit.to_dict()
+        if "source_projects" in entry:
+            entry["source_projects"] = [_safe_text(name) for name in entry["source_projects"]]
         entry["snippet"] = hit.snippet[:max(0, cfg.search.snippet_max_chars)]
         if not _append_with_budget(payload, "hits", entry, "snippet", limit):
             break
@@ -372,9 +455,11 @@ def memory_search(
     return search_response(cfg, query, top_k, project=project, tier_filter=tier_filter, exact_project=True)
 
 
-def memory_deep_recall(cfg: AppConfig, query: str, top_k: int | None = None) -> dict:
-    """只检索冷层摘要，提示使用读取工具唤醒。"""
-    return search_response(cfg, query, top_k, only_archive=True)
+def memory_deep_recall(
+    cfg: AppConfig, query: str, top_k: int | None = None, project: str | None = None,
+) -> dict:
+    """只检索冷层，项目筛选沿用活跃检索的精确匹配规则。"""
+    return search_response(cfg, query, top_k, project=project or "", only_archive=True, exact_project=True)
 
 
 def _index_file(conn: sqlite3.Connection, path: Path, rel_path: str, bucket: str) -> None:
@@ -383,18 +468,32 @@ def _index_file(conn: sqlite3.Connection, path: Path, rel_path: str, bucket: str
     upsert_document(conn, doc, digest, path.stat().st_mtime_ns)
 
 
-def _read_content(body: str, rel_path: str) -> str:
-    """优先保留完整段落，连同截断提示一起限制在 6000 字符。"""
-    if len(body) <= _READ_MAX_CHARS:
-        return body
-    notice = f"\n\n[正文已截断。完整文件：{rel_path}]"
-    if len(notice) >= _READ_MAX_CHARS:
-        notice = "\n\n[正文已截断。完整文件见 rel_path。]"
-    available = _READ_MAX_CHARS - len(notice)
-    end = available
-    for boundary in re.finditer(r"\n[ \t]*\n", body[:available]):
-        end = boundary.start()
-    return body[:end].rstrip() + notice
+def _read_content(body: str, rel_path: str, offset: int) -> dict[str, Any]:
+    """锚点向前找附近行首。续页从上页末尾开始，游标不计截断提示。"""
+    start = min(offset, len(body))
+    if start < len(body):
+        newline = body.rfind("\n", max(0, start - 160), start)
+        if newline >= 0:
+            start = newline + 1
+    end = len(body)
+    notice = ""
+    if end - start > _READ_MAX_CHARS:
+        notice = f"\n\n[正文已截断。完整文件：{rel_path}]"
+        if len(notice) >= _READ_MAX_CHARS:
+            notice = "\n\n[正文已截断。完整文件见 rel_path。]"
+        available = _READ_MAX_CHARS - len(notice)
+        end = start + available
+        # 不在开头的短标题处提前结束，避免把请求定位的命中句留到下一页。
+        boundary = body.rfind("\n\n", start + available // 2, end)
+        if boundary >= 0:
+            end = boundary + 2
+            notice = notice[2:]
+        else:
+            newline = body.rfind("\n", start + available // 2, end)
+            if newline >= 0:
+                end = newline + 1
+    return {"content": body[start:end] + notice, "offset": start, "total_chars": len(body),
+            "truncated": end < len(body), "next_offset": end if end < len(body) else None}
 
 
 def _attach_read_links(payload: dict, conn: sqlite3.Connection) -> None:
@@ -415,25 +514,131 @@ def _attach_read_links(payload: dict, conn: sqlite3.Connection) -> None:
                 break
 
 
-def memory_read(cfg: AppConfig, id_or_path: str) -> dict:
-    """按 ID 或相对路径读取记忆，并在同一事务记录访问和冷层唤醒。"""
+@contextmanager
+def _write_lock(repo: Path) -> Iterator[None]:
+    """先取得跨进程锁再开 SQLite 事务。只重试抢锁，不重放写操作。"""
+    from personal_memory.dream.lock import DreamLock, DreamLockError
+
+    deadline = time.monotonic() + 0.5
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(DreamLock(repo, purpose="mcp"))
+                break
+            except DreamLockError as exc:
+                if time.monotonic() >= deadline:
+                    raise DreamLockError("记忆仓写入锁忙，本次未写入，请稍后重试。") from exc
+                time.sleep(0.05)
+        yield
+
+
+def _snapshot_written(repo: Path, written: dict[str, bytes | None], message: str, result: dict) -> None:
+    """只提交存储层冻结的字节。快照失败时保留已完成的操作并单独报告。"""
+    from personal_memory.storage.git_ops import git_commit_paths
+
+    result.update(git_commit_sha=None, git_status="skipped")
+    if not (repo / ".git").exists():
+        return
+    try:
+        sha = git_commit_paths(repo, written, message, expected_blobs=written)
+        result.update(git_commit_sha=sha, git_status="committed" if sha else "unchanged")
+    except Exception as exc:
+        result.update(git_status="failed", git_error=type(exc).__name__)
+        result["message"] = result.get("message", "") + "文件和索引已保存，Git 快照未能完成。"
+
+
+def memory_read(cfg: AppConfig, id_or_path: str, offset: int = 0, restore: bool = False) -> dict:
+    """默认只记录访问统计，显式恢复归档时才移动原件。"""
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset 必须是非负整数。")
+    if type(restore) is not bool:
+        raise ValueError("restore 必须是布尔值。")
+    written: dict[str, bytes | None] = {}
+    with (_write_lock(cfg.memory_repo) if restore else nullcontext()), ExitStack() as undo:
+        result = _read_page(cfg, id_or_path, offset, written if restore else None, undo)
+        # _read_page 返回时 SQLite 已提交，之后的 Git 失败不回滚记忆。
+        undo.pop_all()
+        if written:
+            _snapshot_written(cfg.memory_repo, written, "MCP：恢复归档记忆", result)
+        return result
+
+
+def _undo_restore(archive: Path, before: bytes, active: Path, written: bytes) -> None:
+    """仅撤销本次迁移。归档路径被占用或活跃卡被外部编辑时保留现场。"""
+    def still_owned() -> bool:
+        return active.resolve() == active and active.is_file() and active.read_bytes() == written
+
+    if archive.resolve() != archive or archive.exists() or archive.is_symlink() or not still_owned():
+        return
+    # 先写同目录临时文件，再以不可覆盖的方式原子放回，避免检查后抢占原路径。
+    temp = archive.with_name(f".restore-{uuid4().hex}.tmp")
+    atomic_write_bytes(temp, before)
+    try:
+        try:
+            if os.name == "nt":
+                os.rename(temp, archive)  # Windows 目标已存在时会失败。
+            else:
+                os.link(temp, archive)
+        except FileExistsError:
+            return
+    finally:
+        temp.unlink(missing_ok=True)
+    if still_owned() and archive.read_bytes() == before:
+        active.unlink()
+
+
+def _check_archive_conflict(repo: Path, conn: sqlite3.Connection, id_or_path: str) -> None:
+    """索引按 ID 去重，按路径查不到时核对归档原件是否被另一份同 ID 卡遮蔽。"""
+    rel = id_or_path.replace("\\", "/").removeprefix("./")
+    if (not rel.startswith("archive/") or not rel.endswith(".md") or ":" in rel or "\x00" in rel
+            or any(part in ("", ".", "..") for part in rel.split("/"))):
+        return
+    path = repo.resolve() / rel
+    if path.resolve() != path or not path.is_file():
+        return
+    try:
+        doc, _ = parse_markdown_file(path, rel, "archive")
+    except FileNotFoundError:
+        return
+    indexed = conn.execute("SELECT rel_path FROM documents WHERE id = ?", (doc.id,)).fetchone()
+    if indexed and indexed["rel_path"] != rel:
+        layers = "归档中" if indexed["rel_path"].startswith("archive/") else "冷热两层"
+        raise ProjectIdentityError(f"{layers}存在同 ID 原件冲突，已保留双方，请人工核对。")
+
+
+def _read_page(cfg: AppConfig, id_or_path: str, offset: int, written: dict[str, bytes | None] | None,
+               undo: ExitStack) -> dict:
     for _ in range(2):
         sync_index(cfg)
         with open_db(cfg) as conn, transaction(conn):
             row = get_document_row(conn, id_or_path)
             if row is None:
+                _check_archive_conflict(cfg.memory_repo, conn, id_or_path)
                 continue
             path = cfg.memory_repo / row["rel_path"]
             try:
                 if path.stat().st_mtime_ns != row["file_mtime_ns"]:
                     continue
+                # event_time 仅保存在 Markdown，避免混用不同版本的元数据和正文。
+                doc, digest = parse_markdown_file(path, row["rel_path"], row["bucket"])
+                if digest != row["content_sha256"]:
+                    continue
             except FileNotFoundError:
                 continue
 
-            reactivated = row["bucket"] == "archive"
+            reactivated = written is not None and row["bucket"] == "archive"
+            # 索引按 ID 去重。归档预览也要核对热库，显式迁移由存储层在落盘前核对。
+            if row["bucket"] == "archive" and not reactivated:
+                _check_identity_conflict(cfg.memory_repo.resolve(), doc.id, ("projects", "episodic", "daily"))
+            elif written is not None and not reactivated:
+                _check_identity_conflict(cfg.memory_repo.resolve(), doc.id, ("archive",))
             if reactivated:
-                doc, _ = parse_markdown_file(path, row["rel_path"], "archive")
-                doc, new_path, _ = reactivate_archived_doc(cfg.memory_repo, doc)
+                archived_before = path.read_bytes()
+                if sha256_text(archived_before.decode("utf-8-sig")) != digest:
+                    continue
+                doc, new_path, old_rel = reactivate_archived_doc(cfg.memory_repo, doc, written_blobs=written)
+                undo.callback(_undo_restore, cfg.memory_repo.resolve() / old_rel, archived_before,
+                              new_path, written[doc.rel_path])
                 # 按同一 ID 更新位置并替换双路全文行，避免级联删除既有访问统计。
                 _index_file(conn, new_path, doc.rel_path, doc.bucket)
                 row = get_document_row(conn, doc.id)
@@ -443,8 +648,13 @@ def memory_read(cfg: AppConfig, id_or_path: str) -> dict:
                 **{key: row[key] for key in ("id", "rel_path", "bucket", "title", "tier", "status", "project")},
                 "tags": json.loads(row["tags_json"]),
                 "hit_count": hit_count,
+                "archived": row["bucket"] == "archive",
                 "reactivated": reactivated,
-                "content": _read_content(row["body"], row["rel_path"]),
+                "valid_until": row["valid_until"] or "",
+                "event_date": str(doc.extra_meta.get("event_time") or doc.created_at)[:10],
+                "source": _safe_text(row["source_agent"]),
+                "body_hash": hashlib.sha256(row["body"].encode("utf-8")).hexdigest()[:16],
+                **_read_content(row["body"], row["rel_path"], offset),
             }
             _attach_read_links(payload, conn)
             return payload
@@ -468,29 +678,28 @@ def memory_write(
         raise ValueError("related_ids 必须是字符串数组。")
     related = list(dict.fromkeys(value for ref in related_ids or [] if (value := _safe_text(ref).strip())))
     repo = cfg.memory_repo
-    if target == "core":
-        from personal_memory.dream.lock import DreamLock
-
-        with DreamLock(repo, purpose="harvest"), open_db(cfg) as conn, transaction(conn):
-            path = append_core_proposal(repo, title, content, source_agent, tags, valid_until=deadline, related_ids=related)
-        rel_path = to_rel_posix(repo, path)
-        return {
-            "status": "queued_for_approval", "id": None, "rel_path": rel_path,
-            "proposal_path": rel_path, "message": "核心变更已写入待审批提案。",
-        }
-
-    if target == "project":
+    if target == "inbox":
+        # 独立 UUID 文件在 SQLite 事务外并行落盘。
+        doc, path = write_inbox_note(repo, title, content, salience, tags, project, source_agent,
+                                     valid_until=deadline, related_ids=related)
         with open_db(cfg) as conn, transaction(conn):
-            doc, path = upsert_project_note(
-                repo, project.strip(), title, content, salience, tags, source_agent, valid_until=valid_until,
-                related_ids=related,
-            )
             _index_file(conn, path, doc.rel_path, doc.bucket)
     else:
-        writer = write_inbox_note if target == "inbox" else write_episodic_note
-        doc, path = writer(repo, title, content, salience, tags, project, source_agent, valid_until=deadline,
-                           related_ids=related)
-        with open_db(cfg) as conn, transaction(conn):
+        with _write_lock(repo), open_db(cfg) as conn, transaction(conn):
+            if target == "core":
+                path = append_core_proposal(repo, title, content, source_agent, tags, valid_until=deadline,
+                                            related_ids=related)
+                rel_path = to_rel_posix(repo, path)
+                return {
+                    "status": "queued_for_approval", "id": None, "rel_path": rel_path,
+                    "proposal_path": rel_path, "message": "核心变更已写入待审批提案。",
+                }
+            if target == "project":
+                doc, path = upsert_project_note(repo, project, title, content, salience, tags, source_agent,
+                                                valid_until=valid_until, related_ids=related)
+            else:
+                doc, path = write_episodic_note(repo, title, content, salience, tags, project, source_agent,
+                                                valid_until=deadline, related_ids=related)
             _index_file(conn, path, doc.rel_path, doc.bucket)
 
     return {"status": "ok", "id": doc.id, "rel_path": doc.rel_path, "message": "记忆已写入并建立索引。"}
@@ -499,15 +708,35 @@ def memory_write(
 def memory_correct(
     cfg: AppConfig, id_or_path: str, action: str, replacement_title: str = "",
     replacement_content: str = "", reason: str = "", source_agent: str = "",
+    *, new_content: str | None = None, valid_until: str | None = None,
 ) -> dict:
     """更正或归档非核心记忆，同步替换索引但保留原 ID 的访问统计。"""
     if action not in ("supersede", "archive"):
         raise ValueError("更正动作必须为 supersede 或 archive。")
-    repo = cfg.memory_repo
+    if new_content is not None and replacement_content and new_content != replacement_content:
+        raise ValueError("new_content 与 replacement_content 不一致。")
+    if valid_until is not None:
+        validate_valid_until(valid_until)
+    content = _safe_text(new_content if new_content is not None else replacement_content).strip()
+    with _write_lock(cfg.memory_repo):
+        return correct_locked(cfg, id_or_path, action, replacement_title, content, reason, source_agent, valid_until)
+
+
+class CorrectionError(ValueError):
+    """可安全展示给调用方的更正冲突。"""
+
+
+def correct_locked(
+    cfg: AppConfig, id_or_path: str, action: str, replacement_title: str, content: str,
+    reason: str, source_agent: str, valid_until: str | None, *,
+    check_source: Callable[[MemoryDocument, bytes], None] | None = None,
+    written_blobs: dict[str, bytes | None] | None = None,
+) -> dict:
+    """调用方持有 DreamLock。对同一份原件执行入口校验和更正，冻结实际写入的版本。"""
+    repo = cfg.memory_repo.resolve()
     sync_index(cfg)
-    created: list[Path] = []
-    original: tuple[Path, str] | None = None
-    old_changed = False
+    written: dict[str, bytes | None] = {}
+    original: tuple[Path, bytes] | None = None
     result: dict[str, Any] = {}
     try:
         with open_db(cfg) as conn, transaction(conn):
@@ -515,10 +744,17 @@ def memory_correct(
             if row is None:
                 raise FileNotFoundError("未找到要更正的记忆。")
             old_path = repo / row["rel_path"]
-            if row["bucket"] == "core" or to_rel_posix(repo, old_path).split("/")[0].casefold() == "core":
-                raise ValueError("核心记忆不可直接更正或归档，请走提案审批。")
-            doc, _ = parse_markdown_file(old_path, row["rel_path"], row["bucket"])
-            original = old_path, old_path.read_bytes().decode("utf-8-sig")
+            if old_path.resolve() != old_path or to_rel_posix(repo, old_path) != row["rel_path"]:
+                raise ValueError("更正路径无效。")
+            if row["bucket"] == "core" or row["rel_path"].split("/")[0].casefold() == "core":
+                raise CorrectionError("核心记忆不可直接更正或归档，请走提案审批。")
+            doc, digest = parse_markdown_file(old_path, row["rel_path"], row["bucket"])
+            before = old_path.read_bytes()
+            if doc.id != row["id"] or digest != row["content_sha256"] or sha256_text(before.decode("utf-8-sig")) != digest:
+                raise CorrectionError("记忆原件已变化，请刷新后再更正。")
+            if check_source is not None:
+                check_source(doc, before)
+            original = old_path, before
             doc.updated_at = now_iso()
             doc.title, doc.body = _safe_text(doc.title), _safe_text(doc.body)
             doc.project = _safe_project(doc.project)
@@ -527,8 +763,40 @@ def memory_correct(
             if reason := _safe_text(reason or str(doc.extra_meta.get("correction_reason", ""))).strip():
                 doc.extra_meta["correction_reason"] = reason
 
+            deadline = doc.valid_until if valid_until is None else valid_until
+            if action == "supersede" and content and doc.bucket == "projects" and doc.status == "active":
+                # 原地更新也适用于手工命名的卡，保留旧 ID、来源、合并指针和访问统计。
+                title = _safe_text(replacement_title or doc.title)
+                heading = f"## 更正（{doc.updated_at[:16].replace('T', ' ')} · {_safe_agent(source_agent)}）— {title}"
+                history = _project_body_without_status(doc.body).strip()
+                doc.body = "\n\n".join(filter(None, (_project_status(content, title), heading, content,
+                                                     "## 更正前记录" if history else "", history)))
+                doc.valid_until = deadline
+                if old_path.read_bytes() != before:
+                    raise CorrectionError("记忆原件已变化，请刷新后再更正。")
+                written[doc.rel_path] = atomic_write_text(old_path, serialize_document(doc))
+                _index_file(conn, old_path, doc.rel_path, doc.bucket)
+                if written_blobs is not None:
+                    written_blobs.update(written)
+                return {"status": doc.status, "id": doc.id, "rel_path": doc.rel_path,
+                        "replacement_id": doc.id, "replacement_rel_path": doc.rel_path}
+
+            # 在重建旧卡索引前冻结已解析的正文出边，不受读取接口每组 12 条的展示限制。
+            related = []
+            if action == "supersede" and content:
+                links = conn.execute("""SELECT dst_id FROM document_links
+                                        WHERE src_id = ? AND link_type = 'wikilink' ORDER BY dst_id""", (doc.id,))
+                refs = [*doc.related_ids, *(link[0] for link in links)]
+                related = list(dict.fromkeys(_safe_text(ref) for ref in refs if ref != doc.id))
+
             stem = _safe_project(old_path.stem)
             if action == "archive":
+                if doc.bucket in ("projects", "daily", "episodic"):
+                    doc.extra_meta["archived_from_bucket"] = doc.bucket
+                    if stem == old_path.stem and _safe_text(doc.rel_path) == doc.rel_path:
+                        doc.extra_meta["archived_from_path"] = doc.rel_path
+                    else:
+                        doc.extra_meta.pop("archived_from_path", None)
                 doc.status, doc.tier, doc.bucket = "archived", "cold", "archive"
                 target_dir = repo / "archive" / datetime.now(CHINA_TZ).strftime("%Y-%m")
             else:
@@ -541,32 +809,49 @@ def memory_correct(
             expected_root = "archive" if action == "archive" else row["rel_path"].split("/")[0]
             if not doc.rel_path.startswith(f"{expected_root}/"):
                 raise ValueError("更正路径不能指向目标目录外部。")
-            atomic_write_text(target, serialize_document(doc))
+            if old_path.read_bytes() != before:
+                raise CorrectionError("记忆原件已变化，请刷新后再更正。")
+            written[doc.rel_path] = atomic_write_text(target, serialize_document(doc))
             if target != old_path:
-                created.append(target)
                 old_path.unlink()
-            old_changed = True
+                written[row["rel_path"]] = None
             _index_file(conn, target, doc.rel_path, doc.bucket)
 
-            content = _safe_text(replacement_content).strip()
             if action == "supersede" and content:
+                from personal_memory.storage.repo import write_episodic_note_with_bytes
+
                 if to_rel_posix(repo, repo / "episodic") != "episodic":
                     raise ValueError("更正目标不在 episodic/ 内。")
-                replacement, path = write_episodic_note(
+                sources = doc.extra_meta.get("source_projects")
+                metadata = {}
+                if not doc.project and isinstance(sources, list) and all(isinstance(s, str) for s in sources):
+                    metadata["source_projects"] = sorted({_safe_project(s) for s in sources if s.strip()})
+                replacement, path, blob = write_episodic_note_with_bytes(
                     repo, _safe_text(replacement_title or doc.title), content, salience=doc.salience,
                     tags=doc.tags, project=doc.project, source_agent=_safe_agent(source_agent), supersedes=[doc.id],
+                    valid_until=deadline, related_ids=related, extra_meta=metadata,
                 )
-                created.append(path)
+                written[replacement.rel_path] = blob
                 _index_file(conn, path, replacement.rel_path, replacement.bucket)
                 result.update(replacement_id=replacement.id, replacement_rel_path=replacement.rel_path)
             result.update(status=doc.status, id=doc.id, rel_path=doc.rel_path)
     except BaseException:
-        # 文件先落盘、索引后提交；同轮出错时撤销尚未提交的文件更改。
-        if old_changed and original is not None:
-            atomic_write_text(*original)
-        for path in reversed(created):
-            path.unlink(missing_ok=True)
+        # 索引未提交时只撤销本次落盘的字节，保留期间出现的外部编辑。
+        if original is not None:
+            old_path, before = original
+            old_rel = old_path.relative_to(repo).as_posix()
+            if old_rel in written and old_path.resolve() == old_path:
+                if written[old_rel] is None and not old_path.exists():
+                    atomic_write_bytes(old_path, before)
+                elif old_path.is_file() and old_path.read_bytes() == written[old_rel]:
+                    atomic_write_bytes(old_path, before)
+            for rel, blob in written.items():
+                path = repo / rel
+                if path != old_path and path.resolve() == path and path.is_file() and path.read_bytes() == blob:
+                    path.unlink()
         raise
+    if written_blobs is not None:
+        written_blobs.update(written)
     return result
 
 
@@ -582,27 +867,33 @@ def memory_proposals(cfg: AppConfig, action: str, proposal_id: str = "", edited_
         return {"status": "ok", "proposals": proposals, "pending_count": len(proposals)}
     if action not in ("approve", "reject") or not proposal_id.strip():
         raise ValueError("审批必须指定 approve/reject 和具体提案 ID。")
-    from subprocess import CalledProcessError
-
-    from personal_memory.dream.lock import DreamLock
-    from personal_memory.storage.git_ops import git_commit_paths
-
     written: dict[str, bytes | None] = {}
-    with DreamLock(cfg.memory_repo, purpose="harvest"):
+    with _write_lock(cfg.memory_repo):
         with open_db(cfg) as conn, transaction(conn):
             result = resolve_core_proposal(cfg.memory_repo, proposal_id, action, _safe_text(edited_content), written_blobs=written)
         sync_index(cfg)
-        if result["mode"] == "rewrite" and (cfg.memory_repo / ".git").exists():
-            try:
-                git_commit_paths(cfg.memory_repo, written, f"MCP：{result['message']}", expected_blobs=written)
-            except (OSError, RuntimeError, ValueError, CalledProcessError):
-                result["message"] += "Git 快照未能完成，文件和索引已保存。"
-        if result["mode"] == "rewrite" and action == "approve" and cfg.publish.enabled:
-            try:
-                from personal_memory.storage.publish import publish_memory_snapshot
-
-                if publish_memory_snapshot(cfg)["errors"]:
-                    result["message"] += "部分开场快照未能同步。"
-            except Exception:
-                result["message"] += "开场快照未能同步。"
+        _snapshot_written(cfg.memory_repo, written, f"MCP：{result['message']}", result)
+        result.update(publish_status="skipped" if action == "reject" else "disabled", publish_errors=[])
+        if action == "approve" and cfg.publish.enabled:
+            _publish_approval(cfg, result)
     return result
+
+
+def _publish_approval(cfg: AppConfig, result: dict) -> None:
+    """区分目标缺失、内容已一致、部分失败和整体失败。"""
+    from personal_memory.storage.publish import publish_memory_snapshot
+
+    try:
+        report = publish_memory_snapshot(cfg)
+        errors = [_safe_text(str(error)) for error in report.get("errors", [])]
+        if report.get("status") in ("failed", "error") and not errors:
+            errors.append("发布失败，未返回错误详情。")
+        for key in ("updated", "unchanged", "skipped"):
+            result[f"publish_{key}"] = len(report.get(key, []))
+        synced = result["publish_updated"] + result["publish_unchanged"]
+        result["publish_status"] = "published" if synced else "skipped"
+    except Exception as exc:
+        errors = [f"{type(exc).__name__}: {_safe_text(str(exc))}"]
+    if errors:
+        result.update(publish_status="failed", publish_errors=errors)
+        result["message"] += "审批已保存，开场快照未能全部同步。"

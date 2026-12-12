@@ -110,8 +110,17 @@ def _edges(
             yield src, dst, kind, ref
 
 
-def rebuild_document_links(conn: sqlite3.Connection) -> None:
-    """在索引写事务内重建关联，使其他文档的引用也能跟随目标变化。"""
+def _target_keys(targets: tuple[LinkTarget, ...]) -> tuple[set[str], set[str]]:
+    ids = {key[0] for key in targets}
+    names = {name for doc_id, path, title in targets
+             for name in (doc_id, path, path.removesuffix(".md"), PurePosixPath(path).stem, title) if name}
+    return ids, names
+
+
+def rebuild_document_links(
+    conn: sqlite3.Connection, *, sources: set[str] | None = None, changed_targets: tuple[LinkTarget, ...] = (),
+) -> None:
+    """批内只构建一次目标映射。指定来源时仅更新受影响的边，包括先前未解析的引用。"""
     ids: set[str] = set()
     paths: dict[str, str] = {}
     stems: dict[str, list[str]] = defaultdict(list)
@@ -133,12 +142,27 @@ def rebuild_document_links(conn: sqlite3.Connection) -> None:
                     return matches[0]
         return None
 
-    rows = conn.execute(f"""
-        SELECT {_SOURCE_COLUMNS} FROM documents
-        WHERE related_ids_json != '[]' OR supersedes_json != '[]' OR instr(body, '[[') > 0
-    """)
-    conn.execute("DELETE FROM document_links")
-    conn.executemany(_INSERT_EDGE, (edge for row in rows for edge in _edges(row[0], _references(row), resolve)))
+    if sources is None:
+        conn.execute("DELETE FROM document_links")
+    else:
+        # 即使新正文已无引用，也要清掉旧出边。
+        conn.executemany("DELETE FROM document_links WHERE src_id = ?", ((src,) for src in sources))
+    if sources is not None and not changed_targets:
+        rows = conn.execute(f"SELECT {_SOURCE_COLUMNS} FROM documents WHERE id IN (SELECT value FROM json_each(?))",
+                            (json.dumps(list(sources)),))
+    else:
+        rows = conn.execute(f"""
+            SELECT {_SOURCE_COLUMNS} FROM documents
+            WHERE related_ids_json != '[]' OR supersedes_json != '[]' OR instr(body, '[[') > 0
+        """)
+    changed_ids, names = _target_keys(changed_targets)
+    for row in rows:
+        refs = list(_references(row))
+        if sources is not None and row[0] not in sources:
+            if not any(ref in (names if kind == "wikilink" else changed_ids) for kind, ref in refs):
+                continue
+            conn.execute("DELETE FROM document_links WHERE src_id = ?", (row[0],))
+        conn.executemany(_INSERT_EDGE, _edges(row[0], iter(refs), resolve))
 
 
 def refresh_document_links(
@@ -175,9 +199,7 @@ def refresh_document_links(
         replace(source_id, _references(row))
     if not changed_targets:
         return
-    ids = {key[0] for key in changed_targets}
-    names = {name for doc_id, path, title in changed_targets
-             for name in (doc_id, path, path.removesuffix(".md"), PurePosixPath(path).stem, title) if name}
+    ids, names = _target_keys(changed_targets)
     # 包括尚未解析成功的引用；先粗筛正文，再按解析结果精确匹配。
     candidates = conn.execute(f"""
         SELECT {_SOURCE_COLUMNS} FROM documents AS d WHERE d.id != ? AND (

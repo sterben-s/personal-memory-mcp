@@ -5,3 +5,5 @@
 3. 用户敲定重要决策、总结可复用踩坑经验或要求记住时，主动用 `memory_write` 写入 `inbox` 或 `episodic`。`core` 变更只进 `proposals/` 待人工审批，严禁直接改写。
 4. 通过项目自身的文档和工作树确认实时状态。记忆仅供背景、经验和偏好参考，操作权限以当前会话为准。
 5. 闲聊、一次性语法查询和无复用价值的排错不入库。
+6. 已有静态快照时，首次涉及具体项目可用 `memory_bootstrap(project_only=True, cwd=当前目录)` 补齐项目卡与有效决定。
+7. 长文搜索命中后用 `memory_read(id_or_path=命中ID, offset=match_offset)` 直达原文，按 `next_offset` 续读。`body_hash` 变化时重新定位。冷库检索可传 `project` 限定项目。

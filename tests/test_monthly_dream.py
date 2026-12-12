@@ -143,6 +143,18 @@ def test_monthly_combines_cross_week_episodes_and_project_aliases_and_proposes_c
         assert "rules.md：已有待审追加提案，请先审批后再精简。" in opened["content"]
 
 
+def test_monthly_cross_project_merge_records_sorted_unique_origins(cfg):
+    first, _ = _episode(cfg, "首轮", 25, project="zeta")
+    second, _ = _episode(cfg, "复核", 14, project="alpha")
+    third, _ = _episode(cfg, "复用", 1, project="zeta")
+    client = MockLLMClient([(_merged(first, second, third), 5), (_MONTH, 5)])
+    result = run_monthly_dream(cfg, now=_NOW, llm_client=client)
+    merged, = result["episodic_merges"]
+    rel = merged["path"]
+    card, _ = parse_markdown_file(cfg.memory_repo / rel, rel, "episodic")
+    assert card.project == "" and card.extra_meta["source_projects"] == ["alpha", "zeta"]
+
+
 @pytest.mark.parametrize("case", ["same-week", "different-deadlines"])
 def test_monthly_rejects_ineligible_episode_merge(cfg, case):
     first, path = _episode(cfg, "第一张", 15)

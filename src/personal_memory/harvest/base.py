@@ -9,7 +9,6 @@ import os
 import re
 import sqlite3
 import sys
-from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext
@@ -254,6 +253,10 @@ def infer_project_slug(
     hint = PureWindowsPath(ntpath.normpath(raw))
     candidate = hint if hint.anchor else workspace / hint
     candidate = PureWindowsPath(ntpath.normpath(str(candidate)))
+    if cwd:
+        location = PureWindowsPath(ntpath.normpath(cwd))
+        if location.is_relative_to(workspace):
+            candidate = location
     if candidate.is_relative_to(workspace):
         parts = candidate.relative_to(workspace).parts
         name = parts[0] if parts else ""
@@ -307,9 +310,16 @@ def _usable_turns(turns: Iterable[HarvestTurn]) -> list[HarvestTurn]:
     ]
 
 
-def _render_turns(turns: Iterable[HarvestTurn]) -> str:
-    """保留轮次角色和原有段落。"""
-    return "\n\n".join(f"{'用户' if turn.role == 'user' else '助手'}：{turn.text}" for turn in turns)
+_DECISION_SIGNAL = re.compile(
+    r"改成|改为|改用|换成|纠正|更正|说错|不对|不是.{0,30}是|取消|作废|撤回|否决|推翻|放弃|不要|不再|不用|别再|禁止"
+    r"|不同意|否定|不行|反对|拒绝|别用"
+    r"|以后都|今后都|记住|记一下|就按|就选|选定|决定|拍板|定了|定为|确认采用|保留原|恢复原|回退|先停"
+)
+
+
+def has_decision_signal(text: str) -> bool:
+    """收割阈值和日梦抽样共用同一组用户决策信号。"""
+    return _DECISION_SIGNAL.search(text) is not None
 
 
 def _split_spans(text: str, max_chars: int) -> Iterator[tuple[int, int]]:
@@ -333,10 +343,51 @@ def _split_spans(text: str, max_chars: int) -> Iterator[tuple[int, int]]:
         start = end
 
 
+def _turn_chunks(
+    turns: Iterable[tuple[HarvestTurn, datetime | None]], max_chars: int,
+) -> Iterator[tuple[str, str]]:
+    """每个日组只输出含真实用户轮次的块，助手回复仅保留能随用户入箱的上下文。"""
+    if max_chars <= 3:
+        raise ValueError("收割分块须能容纳角色头和正文。")
+    parts: list[str] = []
+    size = 0
+    has_user = False
+    latest: tuple[datetime, str] | None = None
+    for turn, instant in turns:
+        is_user = turn.role == "user"
+        prefix = "用户：" if is_user else "助手："
+        limit = max_chars - len(prefix)
+        suffix = ""
+        if not is_user and has_user:
+            limit -= size + 2
+            if len(turn.text) > limit:
+                limit -= 1  # 给截断提示留位。首个脱敏标记也放不下时略过这条回复。
+                marker = _REDACTION_MARKER.match(turn.text)
+                if limit <= 0 or (marker and marker.end() > limit):
+                    continue
+                suffix = "…"
+        for start, end in _split_spans(turn.text, limit):
+            part = prefix + turn.text[start:end].strip() + suffix
+            if parts and size + 2 + len(part) > max_chars:
+                if has_user:
+                    yield "\n\n".join(parts), latest[1] if latest else ""
+                parts, size, latest, has_user = [], 0, None, False
+            size += len(part) + (2 if parts else 0)
+            parts.append(part)
+            has_user |= is_user
+            if instant is not None and (latest is None or instant >= latest[0]):
+                latest = instant, turn.timestamp
+            if not is_user and has_user:
+                break
+    if has_user:
+        yield "\n\n".join(parts), latest[1] if latest else ""
+
+
 def chunk_turns(turns: Iterable[HarvestTurn], max_chars: int = 4000) -> list[str]:
-    """转换为每块至多 max_chars 字符的会话文本。"""
-    text = _render_turns(_usable_turns(turns))
-    return [text[start:end].strip() for start, end in _split_spans(text, max_chars)]
+    """按北京时间自然日和字符上限切分，角色头也计入长度。"""
+    timed = ((turn, _event_datetime(turn.timestamp)) for turn in _usable_turns(turns))
+    groups = groupby(timed, key=lambda pair: pair[1].astimezone(CHINA_TZ).date() if pair[1] else None)
+    return [text for _, group in groups for text, _ in _turn_chunks(group, max_chars)]
 
 
 def _event_datetime(value: str) -> datetime | None:
@@ -352,31 +403,20 @@ def _timed_chunks(
     turns: Iterable[HarvestTurn], *, fallback: datetime, cutoff: datetime,
     agent: str, session: str, project: str, counts: Counter[str], project_from_path: bool = False,
 ) -> Iterator[HarvestChunk]:
-    """分开新旧轮次，每块保留所含轮次中最晚的有效原始时间。"""
-    timed = [(turn, _event_datetime(turn.timestamp)) for turn in turns]
-    for historical, group in groupby(timed, key=lambda item: (item[1] or fallback) < cutoff):
-        parts: list[str] = []
-        starts: list[int] = []
-        ends: list[int] = []
-        times: list[tuple[datetime, str] | None] = []
-        position = 0
-        for turn, instant in group:
-            # 在切分前脱敏每条完整消息，长凭据不会被拆开而绕过检测。
+    """按历史边界与北京时间自然日分组，完整消息脱敏后再切分。"""
+    def redacted_turns() -> Iterator[tuple[HarvestTurn, datetime | None]]:
+        for turn in turns:
             text, hits = redact_text(turn.text)
             counts.update(hits)
-            part = _render_turns([replace(turn, text=text)])
-            starts.append(position)
-            position += len(part)
-            ends.append(position)
-            times.append((instant, turn.timestamp) if instant is not None else None)
-            parts.append(part)
-            position += 2
-        joined = "\n\n".join(parts)
-        for start, end in _split_spans(joined, 4000):
-            overlapping = times[bisect_right(ends, start):bisect_left(starts, end)]
-            latest = max((value for value in overlapping if value is not None), default=None)
-            yield HarvestChunk(agent, session, project, joined[start:end].strip(),
-                               latest[1] if latest else fallback.isoformat(),
+            yield replace(turn, text=text), _event_datetime(turn.timestamp)
+
+    def group_key(pair: tuple[HarvestTurn, datetime | None]):
+        instant = pair[1] or fallback
+        return instant < cutoff, instant.astimezone(CHINA_TZ).date()
+
+    for (historical, _), group in groupby(redacted_turns(), key=group_key):
+        for text, stamp in _turn_chunks(group, 4000):
+            yield HarvestChunk(agent, session, project, text, stamp or fallback.isoformat(),
                                "backfill_chunk" if historical else "harvest_chunk", project_from_path=project_from_path)
 
 
@@ -625,8 +665,10 @@ def _harvest_sources(
                     start_offset=cursor.last_byte_offset, excluded=excluded,
                 ))
                 chars = sum(len(turn.text) for turn in turns)
-                user_turns = sum(turn.role == "user" for turn in turns)
-                if turns and (user_turns >= cfg.harvest.min_user_turns or chars >= cfg.harvest.min_chars):
+                user_turns = [turn for turn in turns if turn.role == "user"]
+                # 助手回复只作为上下文。短否决须在本次游标推进时入箱，不能等下一轮重读。
+                if user_turns and (len(user_turns) >= cfg.harvest.min_user_turns or chars >= cfg.harvest.min_chars
+                                   or any(has_decision_signal(turn.text) for turn in user_turns)):
                     project = infer_project_slug(batch.project_hint, cfg.workspace_root, source_agent=agent, cwd=batch.cwd)
                     project_from_path = (is_opaque_claude_project(project, agent)
                                          and bool(PureWindowsPath(batch.project_hint).root))

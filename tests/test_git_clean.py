@@ -10,14 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from personal_memory.config import AppConfig
+from personal_memory.config import AppConfig, PublishConfig
 from personal_memory.index import get_access_stats, open_db
-from personal_memory.mcp_server.tools import memory_read
+from personal_memory.mcp_server.tools import memory_correct, memory_proposals, memory_read, memory_write
 from personal_memory.storage import git_ops
 from personal_memory.storage.git_ops import (
     GitSnapshotConflictError, ensure_git_repo, git_commit_paths, git_status_porcelain, git_worktree_status, run_git,
 )
-from personal_memory.storage.repo import init_memory_repo
+from personal_memory.storage.repo import append_core_proposal, init_memory_repo
 
 
 @pytest.mark.parametrize(
@@ -84,6 +84,73 @@ def test_repeated_reads_keep_git_and_frontmatter_clean(memory_cfg: AppConfig) ->
     assert hashlib.sha256(result).hexdigest() == original_hash
     assert result.split(b"\n---\n", 1)[0] == original_frontmatter
     assert git_status_porcelain(repo) == ""
+
+
+def test_cold_read_keeps_markdown_and_head_untouched_until_restore(memory_cfg: AppConfig) -> None:
+    cfg = memory_cfg
+    repo = cfg.memory_repo
+    init_memory_repo(cfg, init_git=True)
+    note = memory_write(cfg, "episodic", "归档样例", "旧版港口规划")
+    archived = memory_correct(cfg, note["id"], "archive")
+    git_commit_paths(repo, [archived["rel_path"]], "归档基线")
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in repo.rglob("*.md")}
+    head = run_git(repo, "rev-parse", "HEAD").stdout
+    for key in (note["id"], archived["rel_path"]):
+        assert memory_read(cfg, key)["content"] == "旧版港口规划"
+    assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in repo.rglob("*.md")}
+    assert run_git(repo, "rev-parse", "HEAD").stdout == head and not git_worktree_status(repo)
+    restored = memory_read(cfg, note["id"], restore=True)
+    assert restored["reactivated"] and restored["rel_path"].startswith("episodic/")
+    assert not git_worktree_status(repo)
+
+
+@pytest.mark.parametrize("mode", ["append", "rewrite"])
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_proposal_snapshots_only_written_paths_and_publishes_approval(
+    memory_cfg: AppConfig, tmp_path: Path, mode: str, action: str,
+) -> None:
+    cfg = memory_cfg
+    repo = cfg.memory_repo
+    output = tmp_path / "client.md"
+    cfg.publish = PublishConfig(True, None, output, None)
+    init_memory_repo(cfg, init_git=True)
+    path = append_core_proposal(repo, "测试审批", "港区采用纸质记录。", mode=mode)
+    proposal, = memory_proposals(cfg, "list")["proposals"]
+    (repo / "draft.md").write_bytes(b"unrelated draft\n")
+    run_git(repo, "add", "--", "draft.md")
+    result = memory_proposals(cfg, action, proposal["proposal_id"])
+    assert result["git_commit_sha"] == run_git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    paths = set(run_git(repo, "diff", "--name-only", "HEAD^", "HEAD").stdout.splitlines())
+    assert paths == {path.relative_to(repo).as_posix()} | ({"core/preferences.md"} if action == "approve" else set())
+    assert git_worktree_status(repo) == {"draft.md": "A "}
+    assert not result["publish_errors"]
+    if action == "approve":
+        assert result["publish_status"] == "published" and "纸质记录" in output.read_text(encoding="utf-8")
+    else:
+        assert result["publish_status"] == "skipped" and not output.exists()
+
+
+def test_approval_reports_snapshot_conflict_and_publish_error(memory_cfg: AppConfig, tmp_path: Path, monkeypatch) -> None:
+    cfg = memory_cfg
+    repo = cfg.memory_repo
+    cfg.publish = PublishConfig(True, None, tmp_path, None)
+    init_memory_repo(cfg, init_git=True)
+    memory_write(cfg, "core", "追加偏好", "保留样本。")
+    proposal, = memory_proposals(cfg, "list")["proposals"]
+    head = run_git(repo, "rev-parse", "HEAD").stdout
+
+    def concurrent_edit(*args, **kwargs):
+        with (repo / "core/preferences.md").open("ab") as stream:
+            stream.write(b"draft\n")
+        return git_commit_paths(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git_commit_paths", concurrent_edit)
+    result = memory_proposals(cfg, "approve", proposal["proposal_id"])
+    assert result["status"] == "approved" and not result["git_commit_sha"] and result["git_status"] == "failed"
+    assert result["publish_status"] == "failed" and result["publish_errors"]
+    assert run_git(repo, "rev-parse", "HEAD").stdout == head
+    body = (repo / "core/preferences.md").read_text(encoding="utf-8")
+    assert "保留样本" in body and "draft" in body and not memory_proposals(cfg, "list")["proposals"]
 
 
 @pytest.fixture

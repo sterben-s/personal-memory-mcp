@@ -132,7 +132,6 @@
     overview: null,
     proposals: [],
     reports: [],
-    relations: null,
     periodReports: {},
     reportsError: null,
   };
@@ -154,24 +153,100 @@
   }
 
   // ------------------------------------------------------------------ 极简 Markdown → DOM
-  const INLINE_SRC = "(`[^`\\n]+`)|(\\*\\*[^*\\n]+\\*\\*)|(\\[[^\\]\\n]+\\]\\([^)\\s]+\\))|(\\b(?:mem|proj)_[A-Za-z0-9][A-Za-z0-9_\\-]*)|(https?:\\/\\/[^\\s)）\\]，。；、]+)";
+  const LEGACY_ID = /^(?:mem|proj)_[\w-]+$/;
+  const REPORT_ID_SRC = "(?:mem|proj|daily|ep|prop)_[A-Za-z0-9][A-Za-z0-9_-]*";
+  const REPORT_ID = new RegExp(`^${REPORT_ID_SRC}$`);
+  const INLINE_SRC = (ids) => "(`[^`\\n]+`)|(\\*\\*[^*\\n]+\\*\\*)|(\\[[^\\]\\n]+\\]\\([^)\\s]+\\))|(" + ids + ")|(https?://[^\\s)）\\]，。；、]+)";
+  const VAULT_LINK_BUCKETS = new Set(["projects", "episodic", "daily", "archive"]);
 
-  function memLink(id) {
-    return el("a", { class: "mem-link", href: `#/vault/doc/${enc(id)}`, text: id, title: "在库藏中打开" });
+  function memLink(ref, label = ref) {
+    return el("a", { class: "mem-link", href: `#/vault/doc/${enc(ref)}`, text: label, title: "在库藏中打开" });
   }
 
-  function linkNode(label, href) {
+  function reportDocReference(ref, label, refs, fallback = document.createTextNode(label)) {
+    if (!refs.has(ref)) refs.set(ref, []);
+    refs.get(ref).push({ fallback, label });
+    return fallback;
+  }
+
+  function reportReference(ref, label, refs, fallback = document.createTextNode(label)) {
+    if (ref.startsWith("prop_") && REPORT_ID.test(ref)) {
+      return state.proposals.some((p) => p.proposal_id === ref)
+        ? el("a", { class: "mem-link", href: `#/proposals/${enc(ref)}`, text: label }) : fallback;
+    }
+    return reportDocReference(ref, label, refs, fallback);
+  }
+
+  function safePathParts(parts) {
+    return parts.every((part) => part && !/[ .]$/.test(part) && !/[\/\\:<>"|?*\x00-\x1f]/.test(part)
+      && !/^(?:con|prn|aux|nul|(?:com|lpt)[1-9])(?:\.|$)/i.test(part));
+  }
+
+  function reportPath(href) {
+    if (/[?#]/.test(href)) return null;
+    const path = href.replace(/^\.\.\//, "");
+    if (path === "proposals/") return ["proposals"];
+    let parts;
+    try { parts = path.split("/").map(decodeURIComponent); } catch (_) { return null; }
+    return parts.length >= 2 && safePathParts(parts) ? parts : null;
+  }
+
+  function internalLink(label, href, refs) {
+    const fallback = document.createTextNode(label);
+    if (href === "#/") return el("a", { href, text: label });
+    let parts;
+    try { parts = href.slice(2).split("/").map(decodeURIComponent); } catch (_) { return fallback; }
+    if (parts.some((part) => !part || /[\x00-\x1f]/.test(part))) return fallback;
+    const [room, section, ref] = parts;
+    if (room === "vault" && section === "doc" && parts.length === 3) {
+      if (ref !== ref.trim()) return fallback;
+      if (ref.includes("/")) {
+        const path = ref.split("/");
+        const [bucket, folder] = path;
+        const managed = VAULT_LINK_BUCKETS.has(bucket) || bucket === "core"
+          || (bucket === "inbox" && path.length >= 3 && ["pending", "backfill"].includes(folder));
+        if (!managed || !safePathParts(path) || !/\.md$/i.test(path.at(-1))) return fallback;
+      } else if (/[\\?#]/.test(ref) || ref === "." || ref === "..") return fallback;
+      return refs ? reportDocReference(ref, label, refs, fallback) : memLink(ref, label);
+    }
+    const allowed = (parts.length === 1 && ROOMS.includes(room))
+      || (parts.length === 2 && (room === "core" || room === "profile") && CORE_META.some((m) => m.file === section))
+      || (parts.length === 2 && room === "proposals" && state.proposals.some((p) => p.proposal_id === section))
+      || (room === "vault" && section === "lineage" && parts.length <= 3)
+      || (room === "reports" && parts.length === 3 && state.reports.some((r) => r.date === section && r.kind === ref));
+    return allowed ? el("a", { href: `#/${parts.map(enc).join("/")}`, text: label }) : fallback;
+  }
+
+  function linkNode(label, href, refs) {
     if (/^https?:\/\//i.test(href)) {
       return el("a", { href, target: "_blank", rel: "noopener noreferrer", text: label });
     }
-    if (/^(mem|proj)_[\w-]+$/.test(href)) return memLink(href);
-    if (/^#\//.test(href)) return el("a", { href, text: label });
+    if (href.startsWith("#/")) return internalLink(label, href, refs);
+    if (!refs && LEGACY_ID.test(href)) return memLink(href, label);
+    if (refs) {
+      if (REPORT_ID.test(href)) return reportReference(href, label, refs);
+      const parts = reportPath(href);
+      if (parts) {
+        const [bucket, file] = parts;
+        const path = parts.join("/");
+        if (bucket === "proposals" && (parts.length === 1 || state.proposals.some((p) => p.rel_path === path))) {
+          return el("a", { href: "#/proposals", text: label });
+        }
+        if (bucket === "core" && parts.length === 2 && CORE_META.some((m) => m.file === file)) {
+          return el("a", { href: `#/core/${file}`, text: label });
+        }
+        if (VAULT_LINK_BUCKETS.has(bucket) && /\.md$/i.test(parts.at(-1))) {
+          return reportDocReference(path, label, refs);
+        }
+      }
+    }
     return document.createTextNode(label);
   }
 
-  function inline(text) {
+  function renderInline(text, refs) {
     const frag = document.createDocumentFragment();
-    const re = new RegExp(INLINE_SRC, "g");
+    const ids = refs ? `\\[${REPORT_ID_SRC}\\]|\\b${REPORT_ID_SRC}` : "\\b(?:mem|proj)_[A-Za-z0-9][A-Za-z0-9_-]*";
+    const re = new RegExp(INLINE_SRC(ids), "g");
     let last = 0;
     let m;
     while ((m = re.exec(text))) {
@@ -179,14 +254,18 @@
       const tok = m[0];
       if (m[1]) {
         const code = tok.slice(1, -1);
-        frag.append(/^(mem|proj)_[\w-]+$/.test(code) ? memLink(code) : el("code", { text: code }));
+        const fallback = el("code", { text: code });
+        frag.append(refs && REPORT_ID.test(code) ? reportReference(code, code, refs, fallback)
+          : !refs && LEGACY_ID.test(code) ? memLink(code) : fallback);
       }
-      else if (m[2]) frag.append(el("strong", null, inline(tok.slice(2, -2))));
+      else if (m[2]) frag.append(el("strong", null, renderInline(tok.slice(2, -2), refs)));
       else if (m[3]) {
         const parts = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(tok);
-        frag.append(parts ? linkNode(parts[1], parts[2]) : tok);
-      } else if (m[4]) frag.append(memLink(tok));
-      else if (m[5]) frag.append(linkNode(tok, tok));
+        frag.append(parts ? linkNode(parts[1], parts[2], refs) : tok);
+      } else if (m[4]) {
+        const ref = tok.startsWith("[") ? tok.slice(1, -1) : tok;
+        frag.append(refs ? reportReference(ref, ref, refs, document.createTextNode(tok)) : memLink(ref));
+      } else if (m[5]) frag.append(linkNode(tok, tok, refs));
       last = m.index + tok.length;
     }
     if (last < text.length) frag.append(text.slice(last));
@@ -196,7 +275,8 @@
   const isCJKEdge = (a, b) => /[⺀-￯]$/.test(a) || /^[⺀-￯]/.test(b);
   const joinLines = (buf) => buf.reduce((acc, cur) => (acc ? acc + (isCJKEdge(acc, cur) ? "" : " ") + cur : cur), "");
 
-  function renderMarkdown(src) {
+  function renderMarkdown(src, refs) {
+    const inline = (text) => renderInline(text, refs);
     const frag = document.createDocumentFragment();
     let lines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
     if (lines[0] === "---") {
@@ -267,7 +347,7 @@
       } else if (/^\s*>/.test(line)) {
         const buf = [];
         while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ""));
-        frag.append(el("blockquote", null, renderMarkdown(buf.join("\n"))));
+        frag.append(el("blockquote", null, renderMarkdown(buf.join("\n"), refs)));
       } else if (/^\s*\|/.test(line)) {
         frag.append(parseTable());
       } else if (isList(line)) {
@@ -1110,6 +1190,13 @@
       }
     }
 
+    function skipIntro() {
+      if (introElapsed >= INTRO_DURATION) return false;
+      finishIntro(true);
+      drawOnce();
+      return true;
+    }
+
     const introLeader = { pts: null, incoming: null, end: null, headU: 0 };
     const introHits = { vault: Infinity, proposal: Infinity, report: Infinity };
     const VAULT_U = 0.24;
@@ -1510,9 +1597,10 @@
       if (!G) return;
       overlay.setAttribute("viewBox", `0 0 ${W.toFixed(0)} ${H.toFixed(0)}`);
       const pc = data.proposals.length;
+      const proposalLabel = data.proposalsError ? "提案 · 读取异常" : pc ? `提案 · ${two(pc)}` : "提案 · 已清零";
       groups = [
         labelGroup("vault", W * 0.095, H * 0.29, "库藏", "ov-dot-cool"),
-        labelGroup("proposals", W * 0.462, H * 0.448, pc ? `提案 · ${two(pc)}` : "提案 · 已清零", pc ? "ov-dot-warm" : "", true),
+        labelGroup("proposals", W * 0.462, H * 0.448, proposalLabel, pc || data.proposalsError ? "ov-dot-warm" : "", true),
         labelGroup("profile", G.cx - W * 0.012, G.cy - H * 0.07, "侧写", ""),
       ];
       if (trails[0]) {
@@ -1599,15 +1687,14 @@
           rows = [
             { cls: "ov-kicker", text: `待审提案 · ${String(p.created_at || "").slice(0, 10)}` },
             ...title.map((t, i) => ({ cls: "ov-title", text: t, gap: i ? 26 : 30 })),
-            { cls: "ov-line", text: `目标 ${p.target_file || "核心档案"} · 来自 ${p.source_agent || "做梦"}`, gap: 24 },
+            { cls: "ov-line", text: `目标 ${p.target_file || "核心档案"}${p.source_agent ? ` · 来自 ${p.source_agent}` : ""}`, gap: 24 },
             { cls: "ov-cta", text: "潜入静室审阅 →", gap: 34, cta: true },
           ];
           if (data.proposals.length > 1) rows.splice(rows.length - 1, 0, { cls: "ov-line", text: `共 ${two(data.proposals.length)} 条待审`, gap: 20 });
         } else {
           rows = [
-            { cls: "ov-kicker", text: "提案 · 已清零" },
-            { cls: "ov-title", text: "暂无待审核心提案", gap: 30 },
-            { cls: "ov-line", text: "做梦提炼出的核心变更，会在此亮起暖金星点", gap: 24 },
+            { cls: "ov-kicker", text: data.proposalsError ? "提案" : "提案 · 已清零" },
+            { cls: "ov-title", text: data.proposalsError ? "待审读取异常" : "暂无待审核心提案", gap: 30 },
             { cls: "ov-cta", text: "进入提案静室 →", gap: 34, cta: true },
           ];
         }
@@ -1816,7 +1903,7 @@
       syncOverlay();
     }
 
-    return { start, stop, resize, setData, clearFocus, accelerateIntro };
+    return { start, stop, resize, setData, clearFocus, accelerateIntro, skipIntro };
   })();
 
   // =====================================================================
@@ -1843,9 +1930,14 @@
 
     function go(item) {
       close();
-      input.value = "";
       input.blur();
-      location.hash = item.kind === "doc" ? `#/vault/doc/${enc(item.doc.id)}` : `#/vault/lineage/${enc(item.project)}`;
+      if (item.kind === "doc") {
+        Vault.cat = "all";
+        $("#vault-q").value = input.value;
+        location.hash = `#/vault/doc/${enc(item.doc.id)}`;
+      } else {
+        location.hash = `#/vault/lineage/${enc(item.project)}`;
+      }
     }
 
     function paint() {
@@ -1896,7 +1988,7 @@
       }
       if (my !== seq || input.value.trim() !== q) return;
       const lower = q.toLowerCase();
-      const projects = (state.relations && state.relations.projects) || [];
+      const projects = lineageProjects();
       const lineage = projects.filter((p) => p.toLowerCase().includes(lower)).slice(0, 2).map((project) => ({ kind: "lineage", project }));
       items = [...(res.items || []).slice(0, 7).map((doc) => ({ kind: "doc", doc })), ...lineage];
       active = items.length ? 0 : -1;
@@ -1948,6 +2040,7 @@
     project: "",
     docs: new Map(),
     rels: new Map(),
+    corrections: new Map(),
     writing: new Set(),
     listSeq: 0,
     docSeq: 0,
@@ -1959,11 +2052,17 @@
     const box = $("#vault-list");
     box.replaceChildren();
     if (!Vault.items.length) {
-      box.append(el("li", { class: "list-more", text: Vault.q ? "没有匹配的记忆，换个说法试试。" : "这个分类暂时是空的。" }));
+      const next = Vault.cat === "all" ? "archive" : "all";
+      box.append(el("li", { class: "list-more" }, Vault.q ? "没有匹配的记忆，换个说法试试。" : "这个分类暂时是空的。",
+        Vault.q ? el("button", { type: "button", class: "list-more-action btn-text",
+          text: next === "all" ? "改在全部活跃中搜索" : "查看冷库归档", on: { click: () => {
+            Vault.cat = next;
+            browseVault();
+          } } }) : null));
       return;
     }
     for (const item of Vault.items) {
-      const active = item.id === Vault.selected;
+      const active = item.id === Vault.selected || item.rel_path === Vault.selected;
       box.append(el("li", null, el("a", {
         class: `vl-item${active ? " is-active" : ""}`, href: `#/vault/doc/${enc(item.id)}`, "aria-current": active ? "true" : null,
       },
@@ -1986,22 +2085,24 @@
     const my = ++Vault.listSeq;
     if (Vault.loadedKey === key) {
       paintVaultList();
-      return;
+      return Vault.items;
     }
+    Vault.loadedKey = null;
     fill($("#vault-list"), el("li", { class: "skeleton", text: "正在读取记忆…" }));
     try {
       const res = await getJSON(`search?q=${enc(Vault.q)}&category=${enc(Vault.cat)}`);
+      if (my !== Vault.listSeq) return null;
       if (res.index_error) toast("索引刷新失败", res.index_error);
-      if (my !== Vault.listSeq) return;
       Vault.items = res.items || [];
-      Vault.loadedKey = key;
+      if (!res.index_error) Vault.loadedKey = key;
+      paintVaultList();
+      return res.index_error ? null : Vault.items;
     } catch (err) {
-      if (my !== Vault.listSeq) return;
+      if (my !== Vault.listSeq) return null;
       Vault.items = [];
       fill($("#vault-list"), el("li", { class: "list-more", text: err.message }));
-      return;
+      return null;
     }
-    paintVaultList();
   }
 
   function timelineNode(card, role) {
@@ -2085,21 +2186,139 @@
       recommendations ? el("section", { class: "doc-link-group" }, el("h3", { text: "更多关联记忆" }), recommendations) : null);
   }
 
+  function invalidateVaultData() {
+    // 旧卡也可能出现在其他详情的关联中。
+    Vault.dataVersion++;
+    Vault.docs.clear();
+    Vault.rels.clear();
+    Vault.loadedKey = null;
+    Vault.listSeq++;
+  }
+
+  function correctionSearchSummary(receipt, items) {
+    if (items === null) return `「${receipt.q}」复查未完成，可以重试。`;
+    const oldVisible = receipt.oldId !== receipt.docId && items.some((item) => item.id === receipt.oldId);
+    const oldEntry = receipt.oldId === receipt.docId ? "" : oldVisible ? "，列表仍显示旧卡" : "，本次列表未显示旧卡";
+    const current = items.some((item) => item.id === receipt.docId) ? "列表中已显示更正后的卡片" : "本次列表未包含更正后的卡片";
+    return `「${receipt.q}」复查完成${oldEntry}。${current}。`;
+  }
+
+  function correctionReceipt(id) {
+    const receipt = Vault.corrections.get(id);
+    if (!receipt) return null;
+    const summary = el("p", { class: "meta", text: receipt.summary });
+    const check = receipt.q ? el("button", { type: "button", class: "btn-text", text: "用原词复查召回",
+      on: { click: async () => {
+        check.disabled = true;
+        summary.textContent = "正在复查原检索词…";
+        clearTimeout(vaultSearchTimer);
+        $("#vault-q").value = Vault.q = receipt.q;
+        Vault.cat = receipt.cat;
+        paintVaultBar();
+        Vault.loadedKey = null;
+        const items = await loadVaultList();
+        summary.textContent = receipt.summary = correctionSearchSummary(receipt, items);
+        check.disabled = false;
+      } } }) : null;
+    return el("div", { class: "vault-correction-receipt" },
+      el("div", { role: "status" }, el("p", { text: receipt.message }), summary), check);
+  }
+
+  function correctionPanel(doc, actions) {
+    const content = el("textarea", { class: "editor", rows: 7, spellcheck: "false" });
+    content.value = doc.body ?? "";
+    const reason = el("input", { class: "editor", type: "text" });
+    const feedback = el("p", { class: "action-error", role: "alert" });
+    const submit = el("button", { type: "submit", class: "btn-line", text: "保存更正" });
+    const cancel = el("button", { type: "button", class: "btn-text", text: "取消", on: { click: () => {
+      panel.hidden = true;
+      trigger.setAttribute("aria-expanded", "false");
+      content.value = doc.body ?? "";
+      reason.value = "";
+      feedback.textContent = "";
+      trigger.focus();
+    } } });
+    const panel = el("form", { class: "vault-correction", id: "vault-correction", hidden: true },
+      el("label", null, "新结论/正确正文", content),
+      el("label", null, "更正原因（可选）", reason),
+      el("div", { class: "actions" }, submit, cancel), feedback);
+    const trigger = el("button", { type: "button", class: "btn-text", text: "更正这条",
+      disabled: Vault.writing.has(doc.id), "aria-expanded": "false", "aria-controls": panel.id,
+      on: { click: () => {
+        panel.hidden = false;
+        trigger.setAttribute("aria-expanded", "true");
+        content.focus({ preventScroll: true });
+        content.scrollIntoView({ block: "nearest" });
+      } } });
+    panel.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (Vault.writing.has(doc.id)) return;
+      if (!content.value.trim()) {
+        feedback.textContent = "更正后的正文不能为空。";
+        content.focus();
+        return;
+      }
+      const { q, cat, routeSeq } = Vault;
+      const hash = location.hash;
+      const buttons = [...actions.querySelectorAll("button"), submit, cancel];
+      Vault.writing.add(doc.id);
+      setBusy(buttons, true);
+      content.readOnly = reason.readOnly = true;
+      feedback.textContent = "";
+      let result;
+      try {
+        result = await postJSON(`/api/doc/${enc(doc.id)}/correct`, { content: content.value, reason: reason.value.trim() });
+      } catch (err) {
+        feedback.textContent = err.message;
+        if (!feedback.isConnected || currentRoom !== "vault" || Vault.mode !== "list") toast("更正未完成", err.message, true);
+      } finally {
+        Vault.writing.delete(doc.id);
+        setBusy(buttons, false);
+        content.readOnly = reason.readOnly = false;
+      }
+      if (!result) return;
+
+      invalidateVaultData();
+      const receipt = { q, cat, docId: result.doc_id, oldId: result.old_id, message: result.message };
+      Vault.corrections.delete(doc.id);
+      Vault.corrections.set(result.doc_id, receipt);
+      const reading = currentRoom === "vault" && Vault.mode === "list";
+      const selected = Vault.selected;
+      const sameDoc = selected === doc.id || selected === doc.rel_path;
+      if (reading && sameDoc && (location.hash === `#/vault/doc/${enc(selected)}`
+        || (location.hash === hash && Vault.routeSeq === routeSeq))) {
+        history.replaceState(history.state, "", `#/vault/doc/${enc(result.doc_id)}`);
+        await showVault(["doc", result.doc_id], receipt);
+      } else {
+        toast(result.message);
+        if (reading) await loadVaultList();
+        else if (currentRoom === "vault" && Vault.mode === "lineage") await showLineage();
+      }
+      refreshOverview().catch(() => {});
+    });
+    if (actions.childElementCount) actions.append(el("span", { class: "action-sep", "aria-hidden": "true" }));
+    actions.append(trigger);
+    return panel;
+  }
+
   function renderDoc(doc) {
     const box = $("#vault-detail");
     const statusText = doc.status === "superseded" ? "已过时" : doc.bucket === "archive" || doc.status === "archived" ? "冷库" : null;
     const actions = el("div", { class: "actions" });
-    const addAction = (kind, label, confirmation) => {
+    const addAction = (kind, label, confirmation, title) => {
       if (actions.childElementCount) actions.append(el("span", { class: "action-sep", "aria-hidden": "true" }));
       actions.append(el("button", {
-        type: "button", class: "btn-text", text: label, disabled: Vault.writing.has(doc.id),
+        type: "button", class: "btn-text", text: label, title, disabled: Vault.writing.has(doc.id),
         on: { click: () => writeDoc(kind, doc, actions, confirmation) },
       }));
     };
-    if (doc.can_pin) addAction("pin", doc.pinned ? "取消置顶" : "置顶");
+    if (doc.can_pin) addAction("pin", doc.pinned ? "取消置顶" : "置顶", null,
+      doc.pinned ? null : "保留在活跃库，不自动沉降");
     if (doc.can_supersede) addAction("supersede", "标记过时", "确定标记过时？这条记忆将退出正常召回。");
     if (doc.can_archive) addAction("archive", "归档至冷库", "确定将这条记忆移至冷库？之后可从冷库捞回。");
     if (doc.can_reactivate) addAction("reactivate", "从冷库捞回");
+    const correction = doc.can_correct !== false && doc.status === "active" && ["projects", "episodic"].includes(doc.bucket)
+      ? correctionPanel(doc, actions) : null;
 
     fill(box,
       metaLine([
@@ -2107,8 +2326,8 @@
         doc.project || "未归属项目",
         doc.source_agent ? `来自 ${doc.source_agent}` : null,
         `更新于 ${stamp(doc.updated_at)}`,
-        `命中 ${num(doc.hit_count)}`,
-        doc.pinned ? el("span", { class: "warm", text: "已置顶" }) : null,
+        `工具读取 ${num(doc.hit_count)} 次`,
+        doc.pinned ? el("span", { class: "warm", text: "已置顶", title: "保留在活跃库，不自动沉降" }) : null,
         statusText ? el("span", { class: "cool", text: statusText }) : null,
         validityBadge(doc),
       ]),
@@ -2116,8 +2335,10 @@
       (doc.tags || []).length ? el("div", { class: "tags" }, doc.tags.slice(0, 10).map((t) => el("span", { class: "tag", text: t }))) : null,
       el("hr", { class: "reader-rule" }),
       el("div", { class: "prose" }, renderMarkdown(doc.body || "（正文为空）")),
-      docLinks(doc),
+      correctionReceipt(doc.id),
       actions.childElementCount ? actions : null,
+      correction,
+      docLinks(doc),
     );
   }
 
@@ -2141,14 +2362,8 @@
       return;
     }
 
-    // 文档可能出现在其他详情的关联里，失效整个库藏缓存及写入前发出的读取。
-    Vault.dataVersion++;
-    Vault.docs.clear();
-    Vault.rels.clear();
-    state.relations = null;
-    Vault.loadedKey = null;
-    Vault.listSeq++;
-    toast(result.message);
+    invalidateVaultData();
+    toast(kind === "pin" && result.doc?.pinned ? "已置顶，保留在活跃库，不自动沉降。" : result.message);
     if (reading) {
       const moved = selected === doc.rel_path && result.doc?.rel_path !== doc.rel_path;
       if (moved && location.hash === `#/vault/doc/${enc(selected)}`) {
@@ -2164,23 +2379,32 @@
 
   async function openDoc(id) {
     Vault.selected = id;
-    paintVaultList();
+    if (Vault.loadedKey !== null) paintVaultList();
     const box = $("#vault-detail");
     const my = ++Vault.docSeq;
+    const routeSeq = Vault.routeSeq;
+    const current = () => my === Vault.docSeq && routeSeq === Vault.routeSeq && currentRoom === "vault" && Vault.mode === "list";
     const version = Vault.dataVersion;
     let doc = Vault.docs.get(id);
     if (!doc) {
       fill(box, el("p", { class: "skeleton", text: "正在展开这条记忆…" }));
       try {
         doc = (await getJSON(`doc?id=${enc(id)}`)).doc;
-        if (version !== Vault.dataVersion) return;
-        Vault.docs.set(id, doc);
       } catch (err) {
-        if (version === Vault.dataVersion && my === Vault.docSeq) fill(box, el("div", { class: "reader-empty" }, "没能打开这条记忆。", el("span", { class: "meta", text: err.message })));
+        if (!current()) return;
+        if (version !== Vault.dataVersion) return openDoc(id);
+        fill(box, correctionReceipt(id), el("div", { class: "reader-empty" }, "没能打开这条记忆。",
+          el("span", { class: "meta", text: err.message }),
+          el("button", { type: "button", class: "btn-text", text: "重新读取", on: { click: () => openDoc(id) } })));
         return;
       }
+      if (version !== Vault.dataVersion) {
+        if (current()) return openDoc(id);
+        return;
+      }
+      Vault.docs.set(id, doc);
     }
-    if (my === Vault.docSeq) renderDoc(doc);
+    if (current()) renderDoc(doc);
   }
 
   function buildChains(rel) {
@@ -2213,33 +2437,46 @@
     return { chains, nodes: nodes.size, related };
   }
 
+  function lineageProjects(selected) {
+    const projects = new Set((state.overview?.projects || []).map((p) => p.project));
+    for (const rel of Vault.rels.values()) for (const p of rel.projects || []) projects.add(p);
+    if (selected) projects.add(selected);
+    return [...projects].filter(Boolean).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }
+
   async function showLineage() {
     const version = Vault.dataVersion;
-    const key = Vault.project || "";
+    const routeSeq = Vault.routeSeq;
+    const key = Vault.project;
+    const visible = () => version === Vault.dataVersion && routeSeq === Vault.routeSeq
+      && currentRoom === "vault" && Vault.mode === "lineage" && Vault.project === key;
     const box = $("#lineage-chains");
+    const stat = $("#lineage-stat");
     const select = $("#lineage-project");
-    let rel = Vault.rels.get(key) || (!key && state.relations) || null;
+    function paintProjects() {
+      fill(select, el("option", { value: "", text: "全部项目" }),
+        lineageProjects(key).map((p) => el("option", { value: p, text: p })));
+      select.value = key;
+    }
+    paintProjects();
+    let rel = Vault.rels.get(key);
     if (!rel) {
+      stat.textContent = "";
       fill(box, el("li", { class: "skeleton", text: "正在描绘演变脉络…" }));
+      const query = key ? `?project=${enc(key)}` : "";
       try {
-        rel = await getJSON(`relations${key ? `?project=${enc(key)}` : ""}`);
+        rel = await getJSON(`lineage${query}`);
       } catch (err) {
-        if (version === Vault.dataVersion && Vault.project === key) fill(box, el("li", { class: "list-more", text: err.message }));
+        if (visible()) fill(box, el("li", { class: "list-more", text: err.message }));
         return;
       }
     }
-    if (version !== Vault.dataVersion) return;
-    Vault.rels.set(key, rel);
-    if (!key) state.relations = rel;
-    if (currentRoom !== "vault" || Vault.mode !== "lineage" || Vault.project !== key) return;
+    if (!visible()) return;
     if (rel.index_error) toast("索引刷新失败", rel.index_error);
-    const projects = (state.relations && state.relations.projects) || rel.projects || [];
-    if (select.options.length <= 1 && projects.length) {
-      select.append(...projects.map((p) => el("option", { value: p, text: p })));
-    }
-    select.value = key;
+    else Vault.rels.set(key, rel);
+    paintProjects();
     const { chains, nodes, related } = buildChains(rel);
-    $("#lineage-stat").textContent = `${chains.length} 条演变链 · ${nodes} 个节点 · ${related.length} 条关联`;
+    stat.textContent = `${chains.length} 条演变链 · ${nodes} 个节点 · ${related.length} 条关联`;
     box.replaceChildren();
     if (!chains.length && !related.length) {
       box.append(el("li", { class: "list-more", text: "这个范围内暂无演变或关联记录。" }));
@@ -2278,7 +2515,11 @@
     $("#vault-cats").classList.toggle("is-muted", Vault.mode !== "list");
   }
 
-  async function showVault(parts) {
+  let vaultSearchTimer = 0;
+
+  async function showVault(parts, recheck = null) {
+    clearTimeout(vaultSearchTimer);
+    Vault.q = $("#vault-q").value.trim();
     const my = ++Vault.routeSeq;
     const ref = parts[0] === "doc" ? parts[1] : null;
     if (parts[0] === "lineage") {
@@ -2294,8 +2535,11 @@
     const ov = state.overview;
     if (ov) $("#vault-q").placeholder = `搜索 ${num(ov.counts.active)} 条记忆或冷库…`;
     if (Vault.mode === "lineage") { await showLineage(); return; }
-    await loadVaultList();
+    const items = await loadVaultList();
     if (my !== Vault.routeSeq || currentRoom !== "vault") return;
+    if (recheck?.q && recheck.q === Vault.q && recheck.cat === Vault.cat) {
+      recheck.summary = correctionSearchSummary(recheck, items);
+    }
     const target = ref || Vault.selected || Vault.items[0]?.id;
     if (!target) {
       fill($("#vault-detail"), el("div", { class: "reader-empty", text: "选择左侧一条记忆，在这里静读。" }));
@@ -2311,11 +2555,16 @@
     }
   }
 
-  $$("#vault-cats .seg-item").forEach((b) => b.addEventListener("click", () => {
-    Vault.cat = b.dataset.cat;
+  function browseVault() {
+    clearTimeout(vaultSearchTimer);
     Vault.selected = null;
     if (location.hash !== "#/vault") location.hash = "#/vault";
     else showVault([]);
+  }
+
+  $$("#vault-cats .seg-item").forEach((b) => b.addEventListener("click", () => {
+    Vault.cat = b.dataset.cat;
+    browseVault();
   }));
   $$("#vault-mode .mode-item").forEach((b) => b.addEventListener("click", () => {
     location.hash = b.dataset.mode === "lineage" ? `#/vault/lineage${Vault.project ? `/${enc(Vault.project)}` : ""}` : (Vault.selected ? `#/vault/doc/${enc(Vault.selected)}` : "#/vault");
@@ -2323,25 +2572,69 @@
   $("#lineage-project").addEventListener("change", (e) => {
     location.hash = e.target.value ? `#/vault/lineage/${enc(e.target.value)}` : "#/vault/lineage";
   });
-  {
-    let t = 0;
-    $("#vault-q").addEventListener("input", (e) => {
-      clearTimeout(t);
-      t = setTimeout(() => {
-        Vault.q = e.target.value.trim();
-        Vault.selected = null;
-        if (location.hash !== "#/vault") location.hash = "#/vault";
-        else showVault([]);
-      }, 220);
-    });
-  }
+  $("#vault-q").addEventListener("input", () => {
+    clearTimeout(vaultSearchTimer);
+    vaultSearchTimer = setTimeout(() => {
+      if (currentRoom === "vault" && Vault.mode === "list") browseVault();
+    }, 220);
+  });
 
   // =====================================================================
   //  静室 · 提案
   // =====================================================================
-  const Prop = { editing: false, drafts: new Map(), selected: null, writing: false, reader: null,
+  const Prop = { editing: false, drafts: new Map(), later: new Set(), diffView: false, selected: null, writing: false, reader: null,
     error: null, actionError: null, refreshSeq: 0, needsRefresh: false, refreshing: false, syncFiles: new Set() };
   const pendingProposals = () => state.proposals;
+  const proposalsError = () => state.overview?.proposals_error || Prop.error;
+
+  function proposalQueue() {
+    const pending = pendingProposals();
+    const deferred = new Map(pending.filter((p) => Prop.later.has(p.proposal_id)).map((p) => [p.proposal_id, p]));
+    return [...pending.filter((p) => !deferred.has(p.proposal_id)), ...Array.from(Prop.later, (id) => deferred.get(id)).filter(Boolean)];
+  }
+
+  function lineDiff(before, after) {
+    const split = (text) => text ? text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n") : [];
+    const oldLines = split(before);
+    const newLines = split(after);
+    // 核心正文通常很短，限制大段粘贴时的比较开销和节点数量。
+    if (oldLines.length + newLines.length > 10_000) return null;
+    let start = 0;
+    let endOld = oldLines.length;
+    let endNew = newLines.length;
+    while (start < endOld && start < endNew && oldLines[start] === newLines[start]) start++;
+    while (endOld > start && endNew > start && oldLines[endOld - 1] === newLines[endNew - 1]) {
+      endOld--;
+      endNew--;
+    }
+    const height = endOld - start;
+    const width = endNew - start + 1;
+    if ((height + 1) * width > 2_000_000) return null;
+    const rows = oldLines.slice(0, start).map((line) => ["same", line]);
+    const lcs = new Uint32Array((height + 1) * width);
+    for (let i = height - 1; i >= 0; i--) {
+      for (let j = width - 2; j >= 0; j--) {
+        const k = i * width + j;
+        lcs[k] = oldLines[start + i] === newLines[start + j] ? lcs[k + width + 1] + 1 : Math.max(lcs[k + width], lcs[k + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < height || j < width - 1) {
+      const k = i * width + j;
+      if (i < height && j < width - 1 && oldLines[start + i] === newLines[start + j]) {
+        rows.push(["same", oldLines[start + i]]);
+        i++;
+        j++;
+      } else if (i < height && (j === width - 1 || lcs[k + width] >= lcs[k + 1])) {
+        rows.push(["removed", oldLines[start + i++]]);
+      } else {
+        rows.push(["added", newLines[start + j++]]);
+      }
+    }
+    for (const line of oldLines.slice(endOld)) rows.push(["same", line]);
+    return rows;
+  }
   const proposalSyncPending = (p) => p.mode === "rewrite" && Prop.syncFiles.has(p.target_file);
 
   function invalidateProposalsForCore(file) {
@@ -2354,11 +2647,11 @@
     const n = pendingProposals().length;
     for (const node of $$('[data-bind="proposal-count"]')) node.textContent = n ? ` ${two(n)}` : "";
     for (const node of $$('[data-bind="proposal-count-paren"]')) node.textContent = n ? ` (${two(n)})` : "";
-    Sky.setData({ proposals: pendingProposals() });
+    Sky.setData({ proposals: pendingProposals(), proposalsError: proposalsError() });
   }
 
   function showProposals(parts, animate = true) {
-    const items = pendingProposals();
+    const items = proposalQueue();
     const side = $("#proposal-list");
     const reader = $("#proposal-reader");
     let p = items.find((entry) => entry.proposal_id === (parts[0] || Prop.selected)) || items[0];
@@ -2366,6 +2659,7 @@
     const sameSelection = p?.proposal_id === Prop.selected;
     const previousCurrent = !animate && sameSelection ? $(".proposal-current", reader) : null;
     if (!sameSelection || stale) Prop.editing = false;
+    if (!sameSelection) Prop.diffView = false;
     Prop.selected = p?.proposal_id || null;
 
     fill(side, ...(items.length ? items.map((it) => el("li", null, el("a", {
@@ -2373,8 +2667,10 @@
       href: `#/proposals/${enc(it.proposal_id)}`, "aria-current": it === p ? "true" : null,
     },
     el("span", { class: "side-title", text: it.title }),
-    el("span", { class: "side-meta" }, `${it.target_file || ""} · ${dashDate(it.created_at)}`,
-      it.stale ? el("span", { class: "proposal-stale-label", text: "已过期" }) : null)))) : [el("li", { class: "side-group", text: "暂无待审" })]));
+    el("span", { class: "side-meta" }, [it.target_file, dashDate(it.created_at), it.source_agent].filter(Boolean).join(" · "),
+      it.stale ? el("span", { class: "proposal-stale-label", text: "已过期" }) : null,
+      Prop.later.has(it.proposal_id) ? el("span", { class: "proposal-later-label", text: "稍后看" }) : null))))
+      : [el("li", { class: "side-group", text: proposalsError() ? "待审读取异常" : "暂无待审" })]));
 
     if (!animate && sameSelection && Prop.editing && Prop.reader?.updateEditor) {
       Prop.reader.updateEditor(p);
@@ -2383,8 +2679,8 @@
     Prop.reader = null;
 
     if (!p) {
-      fill(reader, el("div", { class: `reader-empty${animate ? " proposal-enter" : ""}` }, Prop.error ? [
-        "暂时无法读取待审提案。", el("span", { class: "meta", text: Prop.error }),
+      fill(reader, el("div", { class: `reader-empty${animate ? " proposal-enter" : ""}` }, proposalsError() ? [
+        "暂时无法读取待审提案。", el("span", { class: "meta", text: proposalsError() }),
         el("button", { type: "button", class: "btn-text", text: "重新加载", on: { click: () => refreshProposals() } }),
       ] : "暂无待审核心提案。"));
       return;
@@ -2410,7 +2706,14 @@
       const ta = el("textarea", { class: "editor", id: "proposal-edit", spellcheck: "false", "aria-label": editedLabel });
       ta.value = Prop.drafts.get(p.proposal_id) ?? (p.suggested_markdown || "");
       ta.rows = Math.max(10, ta.value.split("\n").length + 2);
-      ta.addEventListener("input", () => { Prop.drafts.set(p.proposal_id, ta.value); paintMode(); });
+      ta.addEventListener("input", () => {
+        Prop.drafts.set(p.proposal_id, ta.value);
+        paintMode();
+        if (rewrite && Prop.diffView) {
+          clearTimeout(diffTimer);
+          diffTimer = setTimeout(paintDiff, 120);
+        }
+      });
       editor = ta;
       body.append(ta);
     } else {
@@ -2419,7 +2722,7 @@
 
     async function finish(action) {
       if (Prop.writing || (action === "approve" && (stale || proposalSyncPending(p)))) return;
-      if (action === "reject" && !window.confirm("确定暂不采纳这条提案？")) return;
+      if (action === "reject" && !window.confirm("拒绝后，这条提案将结束审阅并移出待审列表。确定拒绝？")) return;
       const content = editor?.value.trim();
       if (action === "approve" && editor && !content) {
         status.textContent = "编辑后的提案内容不能为空。";
@@ -2442,6 +2745,7 @@
         succeeded = true;
         state.proposals = state.proposals.filter((entry) => entry.proposal_id !== p.proposal_id);
         Prop.drafts.delete(p.proposal_id);
+        Prop.later.delete(p.proposal_id);
         if (action === "approve") {
           invalidateProposalsForCore(p.target_file);
           if (!Core.drafts.has(p.target_file)) Core.cache.delete(p.target_file);
@@ -2490,8 +2794,20 @@
       showProposals([]);
       if (Prop.editing) $("#proposal-edit")?.focus();
     });
-    const reject = el("button", { type: "button", class: stale ? "btn-line" : "btn-text", text: "暂不采纳" });
+    const reject = el("button", { type: "button", class: stale ? "btn-line proposal-reject" : "btn-text proposal-reject",
+      text: "拒绝此提案" });
     reject.addEventListener("click", () => finish("reject"));
+    const later = el("button", { type: "button", class: "btn-text", text: "稍后看",
+      title: "移到待审列表末尾，继续看下一条", on: { click: () => {
+        if (Prop.writing) return;
+        const queue = proposalQueue();
+        const index = queue.findIndex((entry) => entry.proposal_id === p.proposal_id);
+        if (index < 0 || queue.length < 2) return;
+        const next = queue[(index + 1) % queue.length];
+        Prop.later.delete(p.proposal_id);
+        Prop.later.add(p.proposal_id);
+        location.hash = `#/proposals/${enc(next.proposal_id)}`;
+      } } });
     const syncMessage = el("span", { role: "status" });
     const retry = el("button", { type: "button", class: "btn-text", text: "重新加载",
       on: { click: () => refreshProposals(false, true) } });
@@ -2504,7 +2820,8 @@
         if (button.disabled) button.setAttribute("aria-disabled", "true");
         else button.removeAttribute("aria-disabled");
       }
-      setBusy(editor ? [reject, editor] : [reject], Prop.writing);
+      later.hidden = pendingProposals().length < 2;
+      setBusy(editor ? [reject, later, editor] : [reject, later], Prop.writing);
       syncNotice.hidden = !pending || stale;
       const failed = pending && !Prop.refreshing && Boolean(Prop.error);
       const message = failed ? "暂时无法校验最新核心正文。请重新加载后再审批。" : "正在校验最新核心正文…";
@@ -2517,18 +2834,77 @@
     paintMode();
     const current = el("div", { class: "prose proposal-current" }, previousCurrent
       ? Array.from(previousCurrent.childNodes) : el("p", { class: "meta", text: "正在读取核心档案…" }));
+    const left = el("section", null,
+      el("h2", { class: "section-title", text: rewrite && !stale ? "当前核心档案（替换前）" : "当前核心档案" }), current);
+    const right = el("section", null,
+      el("h2", { class: "section-title", text: Prop.editing ? editedLabel : rewrite ? "精简后全文预览" : "建议并入内容" }), body);
+    const comparison = el("div", { class: "proposal-comparison" }, left, right);
+    const diff = rewrite ? el("div", { class: "proposal-diff", id: "proposal-diff", hidden: true }) : null;
+    const sides = rewrite ? comparisonButton("并排对照", false) : null;
+    const lines = rewrite ? comparisonButton("逐行差异", true) : null;
+    let currentText = null;
+    let currentFailed = false;
+    let diffTimer = 0;
+    function comparisonButton(text, diffView) {
+      return el("button", { type: "button", class: "mode-item", text, on: { click: () => {
+        Prop.diffView = diffView;
+        paintComparison();
+      } } });
+    }
+    function paintComparison() {
+      if (!rewrite) return;
+      const showDiff = Prop.diffView;
+      for (const [button, active] of [[sides, !showDiff], [lines, showDiff]]) {
+        button.setAttribute("aria-pressed", String(active));
+        button.classList.toggle("is-active", active);
+      }
+      comparison.hidden = showDiff && !editor;
+      comparison.classList.toggle("is-diff", showDiff);
+      left.hidden = showDiff;
+      diff.hidden = !showDiff;
+      if (showDiff) paintDiff();
+    }
+    function paintDiff() {
+      if (diff.hidden) return;
+      if (currentText === null) {
+        fill(diff, el("p", { class: "meta", text: currentFailed ? "当前核心档案暂时无法读取。" : "正在读取核心档案…" }));
+        return;
+      }
+      const draft = editor?.value ?? Prop.drafts.get(p.proposal_id);
+      const rows = lineDiff(currentText, draft ?? p.suggested_markdown ?? "");
+      if (!rows) {
+        fill(diff, el("p", { class: "meta", text: "文本较长，请切回并排对照查看全文。" }));
+        return;
+      }
+      fill(diff,
+        draft != null && !editor ? el("p", { class: "meta", text: "按未提交的编辑草稿比较" }) : null,
+        rows.some(([kind]) => kind !== "same") ? null : el("p", { class: "meta", text: "两份正文没有行级差异。" }),
+        el("ul", { class: "diff-lines", "aria-label": "逐行差异" }, rows.map(([kind, text]) =>
+          el("li", { class: `diff-line is-${kind}` },
+            el("span", { class: "diff-sign", text: kind === "removed" ? "-" : kind === "added" ? "+" : " " }),
+            el("span", { text })))));
+    }
     let currentSeq = 0;
     function readCurrent() {
       const seq = ++currentSeq;
+      currentText = null;
+      currentFailed = false;
+      if (rewrite && Prop.diffView) paintDiff();
       getJSON(`core/${enc(p.target_file)}`).then((data) => {
         if (seq !== currentSeq) return;
+        currentText = data.body ?? "";
         currentChars = data.body_chars;
         paintMode();
-        fill(current, renderMarkdown(data.body || "（当前档案为空）"));
+        fill(current, renderMarkdown(currentText || "（当前档案为空）"));
+        if (rewrite && Prop.diffView) paintDiff();
       }).catch(() => {
-        if (seq === currentSeq) fill(current, el("p", { class: "meta", text: "当前核心档案暂时无法读取。" }));
+        if (seq !== currentSeq) return;
+        currentFailed = true;
+        fill(current, el("p", { class: "meta", text: "当前核心档案暂时无法读取。" }));
+        if (rewrite && Prop.diffView) paintDiff();
       });
     }
+    paintComparison();
     readCurrent();
     Prop.reader = { paintControls, updateEditor: editor && ((latest) => {
       if (p !== latest) {
@@ -2551,22 +2927,21 @@
       metaLine([
         `目标 ${p.target_file || "—"}`,
         String(p.created_at || "").slice(0, 10),
-        p.source_agent ? `${p.source_agent} 提炼` : null,
+        p.source_agent ? `来自 ${p.source_agent}` : null,
         modeLabel,
       ]),
       el("h1", { text: p.title }),
       el("hr", { class: "reader-rule" }),
       el("blockquote", { class: "evidence prose" }, el("span", { class: "evidence-label", text: "原因与证据" }), renderMarkdown(p.reason || "（未附原因）")),
       stale ? el("p", { class: "proposal-stale-notice", role: "status",
-        text: p.stale_reason || "核心档案正文已变化，原精简基准已过期，请暂不采纳并重新生成。" }) : null,
+        text: p.stale_reason?.replace("暂不采纳", "拒绝此提案") || "核心档案正文已变化，原精简基准已过期，请拒绝此提案并重新生成。" }) : null,
       syncNotice,
       preserved ? el("div", { class: "proposal-draft" },
         el("label", { for: preserved.id, text: "未提交的编辑草稿（可选中复制）" }), preserved) : null,
-      el("div", { class: "proposal-comparison" },
-        el("section", null, el("h2", { class: "section-title", text: rewrite && !stale ? "当前核心档案（替换前）" : "当前核心档案" }), current),
-        el("section", null, el("h2", { class: "section-title", text: Prop.editing ? editedLabel : rewrite ? "精简后全文预览" : "建议并入内容" }), body),
-      ),
-      el("div", { class: "actions" }, approve, edit, reject),
+      rewrite ? el("div", { class: "mode-switch proposal-view-switch", role: "group", "aria-label": "差异对照视图" }, sides, lines) : null,
+      comparison,
+      diff,
+      el("div", { class: "actions proposal-actions" }, stale ? reject : approve, edit, later, stale ? null : reject, stale ? approve : null),
       status,
     ));
   }
@@ -2586,6 +2961,7 @@
       state.proposals = proposals || [];
       const ids = new Set(state.proposals.map((p) => p.proposal_id));
       for (const id of Prop.drafts.keys()) if (!ids.has(id)) Prop.drafts.delete(id);
+      for (const id of Prop.later) if (!ids.has(id)) Prop.later.delete(id);
       Prop.error = null;
       Prop.needsRefresh = false;
       Prop.syncFiles.clear();
@@ -2593,6 +2969,7 @@
     } catch (err) {
       if (seq !== Prop.refreshSeq) return;
       Prop.error = err.message;
+      syncProposalCounts();
       if (reportError) throw err;
     } finally {
       if (seq === Prop.refreshSeq) {
@@ -2749,6 +3126,22 @@
       dates: cover ? [cover[1], cover[2]] : [] };
   }
 
+  function activateReportLinks(refs, seq) {
+    // 同一份报告里的重复引用只查一次，切走后停止发起新请求。
+    const entries = refs.entries();
+    const current = () => seq === Rep.seq && currentRoom === "reports";
+    async function check() {
+      for (const [ref, links] of entries) {
+        if (!current()) return;
+        const data = await getJSON(`doc?id=${enc(ref)}`).catch(() => null);
+        if (!data?.doc || !current()) continue;
+        for (const { fallback, label } of links) fallback.replaceWith(memLink(ref, label));
+      }
+    }
+    check();
+    check();
+  }
+
   async function showReports(parts) {
     await ready;
     const side = $("#report-list");
@@ -2788,6 +3181,7 @@
     const body = h1Index >= 0 ? lines.filter((_, i) => i !== h1Index).join("\n") : content;
     const periodic = cur.kind !== "daily";
     const summary = periodic ? extractPeriodReport(content) : null;
+    const refs = new Map();
     fill(reader,
       metaLine([
         el("span", { class: periodic ? "warm" : "cool", text: periodic ? REPORT_KIND[cur.kind].label : REPORT_KIND.daily.title }),
@@ -2797,8 +3191,9 @@
       ]),
       el("h1", { text: title }),
       el("hr", { class: "reader-rule" }),
-      el("div", { class: "prose" }, renderMarkdown(body)),
+      el("div", { class: "prose" }, renderMarkdown(body, refs)),
     );
+    activateReportLinks(refs, my);
   }
 
   // =====================================================================
@@ -2866,8 +3261,8 @@
           el("span", { class: "stat-value", text: num(ov.counts.inbox_pending) }),
           el("span", { class: "stat-sub", text: "等待下一次做梦消化" })),
         el("div", { class: "stat" }, el("span", { class: "stat-label", text: "待审提案" }),
-          el("span", { class: "stat-value", text: two(pendingProposals().length) }),
-          el("span", { class: "stat-sub", text: pendingProposals().length ? "前往提案静室审阅" : "已清零" }))),
+          el("span", { class: "stat-value" }, proposalsError() ? stateTag("warn", "待审读取异常") : two(pendingProposals().length)),
+          el("span", { class: "stat-sub", text: proposalsError() || (pendingProposals().length ? "前往提案静室审阅" : "已清零") }))),
 
       embeddingHealth(ov.embedding),
 
@@ -2985,27 +3380,39 @@
   function route() {
     const raw = location.hash.replace(/^#\/?/, "");
     const parts = raw.split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch (_) { return s; } });
-    if (!ROOMS.includes(parts[0])) enterSky();
-    else enterRoom(parts[0], parts.slice(1));
+    if (parts[0] === "core" && parts.length === 2 && CORE_META.some((m) => m.file === parts[1])) {
+      enterRoom("profile", parts.slice(1));
+    } else if (ROOMS.includes(parts[0])) enterRoom(parts[0], parts.slice(1));
+    else enterSky();
   }
 
   $("#room-back").addEventListener("click", () => { location.hash = "#/"; });
 
   document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     const t = e.target;
-    const typing = t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable);
-    if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const typing = t?.matches?.("input, textarea, select") || t?.isContentEditable;
+    const interactive = typing || t?.closest?.("button, a[href], summary, [role='button'], [role='link'], [role='textbox'], [role='combobox']");
+    if (e.key === "/" && !interactive) {
       e.preventDefault();
       if (!currentRoom) {
-        Sky.accelerateIntro();
+        Sky.skipIntro();
         Search.focus();
       } else if (currentRoom === "vault" && Vault.mode === "list") $("#vault-q").focus();
       else { location.hash = "#/"; requestAnimationFrame(() => Search.focus()); }
     } else if (e.key === "Escape") {
-      if (currentRoom && !typing) location.hash = "#/";
-      else if (currentRoom && t.id === "vault-q") t.blur();
+      if (!currentRoom) {
+        const skipped = Sky.skipIntro();
+        if (skipped && t?.id !== "sky-search-input") {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      } else if (!typing) location.hash = "#/";
+      else if (t.id === "vault-q") t.blur();
+    } else if (!currentRoom && (e.key === " " || e.key === "Enter") && !interactive && Sky.skipIntro()) {
+      e.preventDefault();
     }
-  });
+  }, true);
 
   window.addEventListener("hashchange", route);
 
@@ -3026,7 +3433,7 @@
     if (my !== overviewSeq) return;
     state.overview = o;
     Sky.setData({ active: o.counts.active, backfill: o.backfill.remaining, inbox: o.counts.inbox_pending,
-      archive: o.counts.archive, projects: o.projects.length, core: o.core });
+      archive: o.counts.archive, projects: o.project_total ?? o.projects?.length ?? 0, core: o.core, proposalsError: proposalsError() });
     paintRange();
   }
 
@@ -3058,8 +3465,5 @@
 
   Sky.resize();
   const ready = Promise.allSettled([refreshOverview(), refreshProposals(), refreshReports()]);
-  getJSON("relations").then((data) => {
-    if (Vault.dataVersion === 0 && !state.relations) state.relations = data;
-  }).catch(() => {});
   route();
 })();

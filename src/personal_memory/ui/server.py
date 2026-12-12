@@ -30,12 +30,14 @@ from personal_memory.dream import DreamLock, DreamLockError
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index.db import open_db, transaction
 from personal_memory.index.embeddings import get_embedding_stats
-from personal_memory.index.indexer import get_document_row, record_project_search_hits, sync_index
+from personal_memory.index.indexer import (
+    _read_stable_document, _still_current, get_document_row, record_project_search_hits, sync_index, upsert_document,
+)
 from personal_memory.index.links import get_document_links
 from personal_memory.index.search import resolve_project_filter, search_memories
-from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
-from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, normalize_project_name, now_iso
-from personal_memory.storage.git_ops import git_commit_paths
+from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS, CorrectionError, correct_locked
+from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, normalize_project_name, now_iso, validate_valid_until
+from personal_memory.storage.git_ops import git_commit_paths, git_worktree_status
 from personal_memory.storage.markdown_io import (
     atomic_write_text,
     make_summary,
@@ -364,11 +366,16 @@ def build_overview(
     remaining = sum(1 for _ in iter_markdown_stats(repo / "inbox/backfill", recursive=False))
     processed = _count_processed_backfill(repo, cache=backfill_cache)
     total_backfill = remaining + processed
+    overview["proposals_error"] = None
     try:
-        pending = list_pending_proposals(repo)
+        # glob 对非目录也可能返回空列表，不能据此判断已清零。
+        directory = safe_repo_path(repo, "proposals")
+        if directory.exists() and not directory.is_dir():
+            raise NotADirectoryError
+        pending_count = len(list_pending_proposals(repo))
     except (OSError, ValueError):
-        # 提案区暂时读不了不应拖垮整个概览，角标先按 0 显示。
-        pending = []
+        pending_count = None
+        overview["proposals_error"] = "待审提案暂时无法读取，数量未知，请稍后重试。"
     with open_db(cfg) as conn:
         def count(where: str) -> int:
             return int(conn.execute(f"SELECT COUNT(*) FROM documents WHERE {where}").fetchone()[0])
@@ -410,8 +417,9 @@ def build_overview(
             "archive": count("bucket = 'archive'"),
             "inbox_pending": count("bucket = 'inbox' AND status = 'active'"),
             "backfill": remaining,
-            "pending_proposals": len(pending),
+            "pending_proposals": pending_count,
         }
+        overview["project_total"] = count("bucket = 'projects' AND status = 'active'")
         overview["embedding"] = get_embedding_stats(conn, cfg)
         first_day, last_day = conn.execute(
             "SELECT MIN(substr(created_at, 1, 10)), MAX(substr(created_at, 1, 10)) FROM documents "
@@ -585,6 +593,7 @@ def _doc_payload(doc: MemoryDocument, hit_count: int) -> dict[str, Any]:
         "frontmatter_error": bool(doc.extra_meta.get("frontmatter_error")),
         "can_pin": not locked and not archived,
         "can_supersede": not locked and not archived and doc.status == "active",
+        "can_correct": not locked and doc.bucket in ("projects", "episodic") and doc.status == "active",
         "can_archive": not locked and not archived,
         "can_reactivate": archived,
     }
@@ -632,17 +641,52 @@ def _load_doc(cfg: AppConfig, ref: str) -> MemoryDocument:
     return doc
 
 
+def _load_detail(cfg: AppConfig, ref: str) -> MemoryDocument:
+    """命中时仅核验目标原件；索引缺失、文件移动或身份变化时再重新定位。"""
+    ref = ref.strip()
+    if not ref:
+        raise FileNotFoundError("未指定记忆。")
+    by_path = "/" in ref
+    if by_path:
+        readable_repo_path(cfg.memory_repo, ref)
+    with open_db(cfg) as conn:
+        for retry in (False, True):
+            if retry:
+                _sync_best_effort(cfg, what="读取记忆时")
+            if by_path:
+                row = conn.execute("SELECT * FROM documents WHERE rel_path = ?", (ref,)).fetchone()
+            else:
+                row = get_document_row(conn, ref)
+            if row is None:
+                continue
+            rel = row["rel_path"]
+            path = readable_repo_path(cfg.memory_repo, rel)
+            try:
+                item = _read_stable_document(path, rel, infer_bucket(rel) or "inbox")
+            except FileNotFoundError:
+                continue
+            if item.doc.id != row["id"]:
+                continue
+            if item.digest != row["content_sha256"] or item.mtime != row["file_mtime_ns"]:
+                with transaction(conn):
+                    if not _still_current(cfg.memory_repo, {rel: item}, set()):
+                        continue
+                    upsert_document(conn, item.doc, item.digest, item.mtime)
+            return item.doc
+    if by_path:
+        # 未进索引的回溯碎片仍可按受限路径只读预览。
+        return _load_doc(cfg, ref)
+    raise FileNotFoundError("未找到这条记忆，可能已经移动。")
+
+
 def read_doc(cfg: AppConfig, ref: str) -> dict[str, Any]:
     """读取单条记忆的完整正文与元信息。"""
-    doc = _load_doc(cfg, ref)
-    # 路径形式的详情直接读文件，补一次索引同步以便推导反向关系。
-    if "/" in ref:
-        _sync_best_effort(cfg, what="读取脉络时")
+    doc = _load_detail(cfg, ref)
     with open_db(cfg) as conn, transaction(conn, immediate=False):
         stat = conn.execute("SELECT hit_count FROM access_stats WHERE doc_id = ?", (doc.id,)).fetchone()
         payload = _doc_payload(doc, int(stat[0]) if stat else 0)
-        existing = _relation_rows(cfg, conn)
-        payload["relations"] = _doc_relations(doc, existing)
+        existing = _relation_rows(cfg, conn, doc=doc)
+        payload["relations"] = _doc_relations(cfg, conn, doc, existing)
         payload["links"] = {group: [row for row in rows if row["id"] in existing]
                             for group, rows in get_document_links(conn, doc.id).items()}
     return {"doc": payload}
@@ -669,12 +713,27 @@ def _can_display_path(cfg: AppConfig, rel_path: str) -> bool:
         return False
 
 
-def _relation_rows(cfg: AppConfig, conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
-    """统一检查关联目标的路径，只读取关联计算需要的索引列。"""
+_RELATION_COLUMNS = ("id, title, rel_path, bucket, status, project, created_at, updated_at, "
+                     "valid_until, supersedes_json, related_ids_json")
+
+
+def _relation_rows(
+    cfg: AppConfig, conn: sqlite3.Connection, *, project: str = "", doc: MemoryDocument | None = None,
+) -> dict[str, sqlite3.Row]:
+    """在索引内选定邻居或项目，再校验路径。旧卡的反向指针可能没有对应的边。"""
+    where, params = "", ()
+    if doc is not None:
+        pointer = doc.extra_meta.get("superseded_by")
+        where = """WHERE id IN (
+            SELECT dst_id FROM document_links WHERE src_id = ?
+            UNION ALL SELECT src_id FROM document_links WHERE dst_id = ?
+            UNION ALL SELECT ?
+        )"""
+        params = (doc.id, doc.id, pointer if isinstance(pointer, str) else None)
+    elif project:
+        where, params = "WHERE project = ?", (project,)
     rows = conn.execute(
-        """SELECT id, title, rel_path, bucket, status, project, created_at, updated_at,
-                  valid_until, supersedes_json, related_ids_json FROM documents
-           ORDER BY julianday(updated_at) DESC, id"""
+        f"SELECT {_RELATION_COLUMNS} FROM documents {where} ORDER BY julianday(updated_at) DESC, id", params,
     )
     return {row["id"]: row for row in rows if _can_display_path(cfg, row["rel_path"])}
 
@@ -685,7 +744,9 @@ def _relation_card(row: sqlite3.Row, now: datetime) -> dict[str, Any]:
     return {**card, "date": row["created_at"][:10], "valid_until": deadline, "is_expired": is_expired(deadline, now)}
 
 
-def _doc_relations(doc: MemoryDocument, rows: dict[str, sqlite3.Row]) -> dict[str, list[dict[str, Any]]]:
+def _doc_relations(
+    cfg: AppConfig, conn: sqlite3.Connection, doc: MemoryDocument, rows: dict[str, sqlite3.Row],
+) -> dict[str, list[dict[str, Any]]]:
     now = datetime.now(CHINA_TZ)
     outgoing = list(dict.fromkeys(ref for ref in doc.supersedes if ref in rows and ref != doc.id))
     incoming = [ref for ref, row in rows.items() if ref != doc.id and doc.id in json.loads(row["supersedes_json"])]
@@ -701,19 +762,24 @@ def _doc_relations(doc: MemoryDocument, rows: dict[str, sqlite3.Row]) -> dict[st
                 related.setdefault(ref, None)
                 if len(related) == 6:
                     break
-    if doc.project and len(related) < 6:
+    cards = [_relation_card(rows[ref], now) for ref in list(related)[:6]]
+    if doc.project and len(cards) < 6:
         cutoff = (now.date() - timedelta(days=30)).isoformat()
-        for ref, row in rows.items():
-            if (ref not in excluded and row["project"] == doc.project and row["status"] == "active"
-                    and row["bucket"] in ("episodic", "projects") and row["updated_at"][:10] >= cutoff
-                    and not is_expired(row["valid_until"], now)):
-                related.setdefault(ref, None)
-                if len(related) == 6:
+        candidates = conn.execute(f"""
+            SELECT {_RELATION_COLUMNS} FROM documents
+            WHERE project = ? AND status = 'active' AND bucket IN ('episodic', 'projects')
+              AND updated_at >= ? AND id NOT IN (SELECT value FROM json_each(?))
+            ORDER BY julianday(updated_at) DESC, id LIMIT 12
+        """, (doc.project, cutoff, json.dumps([*excluded, *related])))
+        for row in candidates:
+            if not is_expired(row["valid_until"], now) and (row["id"] in rows or _can_display_path(cfg, row["rel_path"])):
+                cards.append(_relation_card(row, now))
+                if len(cards) == 6:
                     break
     return {
         "supersedes": [_relation_card(rows[ref], now) for ref in outgoing],
         "superseded_by": [_relation_card(rows[ref], now) for ref in incoming],
-        "related": [_relation_card(rows[ref], now) for ref in list(related)[:6]],
+        "related": cards,
     }
 
 
@@ -723,10 +789,10 @@ def read_relations(cfg: AppConfig, project: str = "") -> dict[str, Any]:
     now = datetime.now(CHINA_TZ)
     with open_db(cfg) as conn, transaction(conn, immediate=False):
         project = resolve_project_filter(conn, project)
-        rows = _relation_rows(cfg, conn)
-        projects = sorted({row["project"] for row in rows.values() if row["project"]}, key=str.casefold)
-        if project:
-            rows = {ref: row for ref, row in rows.items() if row["project"] == project}
+        rows = _relation_rows(cfg, conn, project=project)
+        # 项目选择器保留其他项目名，不为下拉列表逐篇读取外部项目路径。
+        names = conn.execute("SELECT DISTINCT project FROM documents WHERE project <> ''")
+        projects = sorted((row[0] for row in names), key=str.casefold)
         supersedes, related = [], []
         for ref, row in rows.items():
             for kind, field, edges in (("supersedes", "supersedes_json", supersedes),
@@ -819,6 +885,11 @@ def _mutable_doc(cfg: AppConfig, ref: str, capability: str) -> tuple[MemoryDocum
     """读取可修改的文档；core/、Frontmatter 损坏或越界的文档一律拒绝。"""
     doc = _load_doc(cfg, ref)
     path = readable_repo_path(cfg.memory_repo, doc.rel_path)
+    _validate_mutable(doc, capability)
+    return doc, path
+
+
+def _validate_mutable(doc: MemoryDocument, capability: str) -> None:
     if doc.bucket == "core":
         raise RequestError(403, "核心档案只能通过提案审批或专门的编辑页修改。")
     if doc.extra_meta.get("frontmatter_error"):
@@ -827,7 +898,53 @@ def _mutable_doc(cfg: AppConfig, ref: str, capability: str) -> tuple[MemoryDocum
     _reject_secrets(doc.rel_path, "记忆路径")
     if not _doc_payload(doc, 0)[f"can_{capability}"]:
         raise RequestError(409, "这条记忆当前不支持该操作。")
-    return doc, path
+
+
+def correct_doc(cfg: AppConfig, doc_id: str, data: dict[str, Any], *, background: UiServer) -> dict[str, Any]:
+    """更正活跃项目卡或情景卡。索引随更正事务更新，后台只接收已冻结的版本。"""
+    content, reason, deadline = data.get("content"), data.get("reason", ""), data.get("valid_until")
+    if not isinstance(content, str) or not content.strip():
+        raise RequestError(400, "新正文必须是非空字符串。")
+    if not isinstance(reason, str):
+        raise RequestError(400, "更正原因必须是字符串。")
+    if "valid_until" in data:
+        if not isinstance(deadline, str):
+            raise RequestError(400, "有效期必须是字符串。")
+        try:
+            validate_valid_until(deadline)
+        except ValueError:
+            raise RequestError(400, "有效期请填写有效日期或 ISO 时间戳，留空表示长期有效。") from None
+    _reject_secrets(content, "新正文")
+    _reject_secrets(reason, "更正原因")
+    repo = cfg.memory_repo
+    use_git = (repo / ".git").exists()
+
+    def check_source(doc: MemoryDocument, before: bytes) -> None:
+        if doc.id != doc_id:
+            raise RequestError(404, "没有找到指定 ID 的记忆。")
+        readable_repo_path(repo, doc.rel_path)
+        _validate_mutable(doc, "correct")
+        if use_git:
+            try:
+                status = git_worktree_status(repo).get(doc.rel_path)
+            except (CalledProcessError, OSError):
+                raise RequestError(503, "暂时无法确认原件有无未提交的修改，请稍后再试。") from None
+            if status and not (status in (" M", "??") and background.is_pending_version(doc.rel_path, before)):
+                raise RequestError(409, "这条记忆有未提交的修改，请先处理草稿再更正。")
+
+    message = "已更正并更新索引。"
+    written: dict[str, bytes | None] = {}
+    with _write_guard(cfg):
+        try:
+            result = correct_locked(cfg, doc_id, "supersede", "", content.strip(), reason, "web", deadline,
+                                    check_source=check_source, written_blobs=written)
+        except CorrectionError as exc:
+            raise RequestError(409, str(exc)) from None
+        if use_git:
+            background.queue_snapshot(message, written, publish=False)
+    rel = result["replacement_rel_path"]
+    return {"doc_id": result["replacement_id"], "old_id": result["id"], "bucket": infer_bucket(rel),
+            "rel_path": rel, "message": message}
 
 
 def _save_and_sync(
@@ -1001,6 +1118,11 @@ class UiServer(ThreadingHTTPServer):
             with self._background:
                 self._active_writes -= 1
                 self._background.notify_all()
+
+    def is_pending_version(self, rel_path: str, before: bytes) -> bool:
+        """连续操作时，仅允许接续本控制台尚未完成快照的原样版本。"""
+        with self._background:
+            return self._pending_blobs.get(rel_path) == before
 
     def queue_snapshot(self, message: str, blobs: Mapping[str, bytes | None], *, publish: bool) -> None:
         """在写锁内登记已落盘的字节，同一路径以最后一次操作为准。"""
@@ -1208,7 +1330,9 @@ class UiRequestHandler(BaseHTTPRequestHandler):
                 self._ok(search_docs(cfg, query.get("q", ""), query.get("category", "all"), query.get("project", "")))
             elif ref == "doc":
                 self._ok(read_doc(cfg, query.get("id", "")))
-            elif ref == "relations":
+            elif detail := re.fullmatch(r"doc/([^/\\]+)", ref):
+                self._ok(read_doc(cfg, detail[1]))
+            elif ref in ("lineage", "relations"):
                 self._ok(read_relations(cfg, query.get("project", "")))
             elif ref.startswith("core/"):
                 self._ok(read_core(cfg, ref.removeprefix("core/")))
@@ -1239,6 +1363,9 @@ class UiRequestHandler(BaseHTTPRequestHandler):
             if "content" in data and (not isinstance(content, str) or not content.strip()):
                 raise RequestError(400, "编辑后的提案内容不能为空。")
             return resolve_proposal(cfg, proposal_id, action, content, background=self.server)
+        correction = re.fullmatch(r"doc/([^/\\]+)/correct", ref)
+        if correction:
+            return correct_doc(cfg, correction[1], data, background=self.server)
         if ref == "doc/pin":
             return toggle_pin(cfg, str(data.get("id", "")), background=self.server)
         if ref == "doc/supersede":
