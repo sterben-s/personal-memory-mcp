@@ -60,7 +60,8 @@ def plan_core_compaction(
     dry_run: bool = False, proposal_dirty: bool = False, llm_client: LLMClient | None = None,
 ) -> dict[str, Any]:
     """在调用方的锁和模型预算中生成候选；此阶段不写文件。"""
-    pending_files = {entry["target_file"] for entry in pending if entry["mode"] == "rewrite"}
+    pending_rewrites = {entry["target_file"] for entry in pending if entry.get("mode") == "rewrite"}
+    pending_appends = {entry["target_file"] for entry in pending if entry.get("mode") != "rewrite"}
     checks: list[dict[str, Any]] = []
     proposals: list[dict[str, Any]] = []
     report = {"checks": checks, "proposals": proposals, "model_calls": 0, "tokens_used": 0}
@@ -82,7 +83,9 @@ def plan_core_compaction(
             body = doc.body.strip()
             chars = len(body)
             check["body_chars"] = chars
-            if filename in pending_files:
+            if filename in pending_appends:
+                check["reason"] = "已有待审追加提案，请先审批后再精简。"
+            elif filename in pending_rewrites:
                 check["reason"] = "已有待审整篇替换提案。"
             elif chars < 2:
                 check["reason"] = "正文过短，无需精简。"

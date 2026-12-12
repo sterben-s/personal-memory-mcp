@@ -76,7 +76,9 @@ def test_monthly_combines_cross_week_episodes_and_project_aliases_and_proposes_c
     boundary, boundary_path = _project(cfg, "boundary", "三十天边界", 30)
     _core(cfg, "preferences.md")
     _core(cfg, "decision_style.md")
+    _core(cfg, "rules.md")
     append_core_proposal(repo, "已有精简", "- 用合成样本。", target_file="decision_style.md", mode="rewrite")
+    append_core_proposal(repo, "已有补充", "- 交付前核对样本范围。", target_file="rules.md")
     core_before = {path: path.read_bytes() for path in (repo / "core").glob("*.md")}
     unchanged = {path: path.read_bytes() for path in (outside_path, today_path, dormant_path, read_path, hit_path, web_hit_path, boundary_path)}
     init_memory_repo(cfg, init_git=True)
@@ -117,7 +119,9 @@ def test_monthly_combines_cross_week_episodes_and_project_aliases_and_proposes_c
     assert secondary.extra_meta["superseded_by_path"] == main.rel_path
     assert all(path.read_bytes() == raw for path, raw in {**unchanged, **core_before}.items())
     pending = list_pending_proposals(repo)
-    assert {(row["target_file"], row["mode"]) for row in pending} == {("preferences.md", "rewrite"), ("decision_style.md", "rewrite")}
+    assert {(row["target_file"], row["mode"]) for row in pending} == {
+        ("preferences.md", "rewrite"), ("decision_style.md", "rewrite"), ("rules.md", "append"),
+    }
     assert len(result["core_compactions"]) == 1 and result["core_compactions"][0]["target_file"] == "preferences.md"
     assert result["git_commit_sha"] and "inbox/backfill/fixture.md" in git_worktree_status(repo)
     names = run_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD").stdout
@@ -136,6 +140,7 @@ def test_monthly_combines_cross_week_episodes_and_project_aliases_and_proposes_c
         assert "建议归档的低活跃项目清单" in opened["content"] and "休眠项目" in opened["content"]
         assert "本月主线" in opened["content"] and "核心精简提案" in opened["content"]
         assert "decision_style.md：已有待审整篇替换提案" in opened["content"]
+        assert "rules.md：已有待审追加提案，请先审批后再精简。" in opened["content"]
 
 
 @pytest.mark.parametrize("case", ["same-week", "different-deadlines"])
@@ -154,9 +159,11 @@ def test_monthly_preview_is_readonly_and_cli_returns_one_on_lock(cfg, capsys, mo
     from personal_memory.dream import monthly
 
     _core(cfg, "rules.md")
+    _core(cfg, "preferences.md")
     _episode(cfg, "一周前", 8)
     _episode(cfg, "两周前", 15)
     repo = cfg.memory_repo
+    append_core_proposal(repo, "已有补充", "- 交付前核对样本范围。", target_file="rules.md")
     before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in repo.rglob("*") if p.is_file()}
     client = MockLLMClient([])
     result = run_monthly_dream(cfg, days=21, now=_NOW, dry_run=True, llm_client=client)

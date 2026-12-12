@@ -574,6 +574,16 @@ input[type="search"]::-webkit-search-cancel-button { appearance: none; }
   font-variant-numeric: tabular-nums;
 }
 
+#proposal-list .side-item.is-stale:not(.is-active):not(:hover) .side-title {
+  color: color-mix(in srgb, var(--text-secondary) 78%, var(--text-muted));
+}
+
+.proposal-stale-label {
+  margin-inline-start: 0.65em;
+  color: var(--accent-warm);
+  white-space: nowrap;
+}
+
 .side-group {
   margin: 18px 0 4px 20px;
   font-size: var(--fs-meta);
@@ -1364,6 +1374,30 @@ progress::-moz-progress-bar { background: var(--accent-cool); }
 }
 
 .proposal-enter { animation: room-in 0.4s var(--ease-soft) both; }
+.proposal-stale-notice,
+.proposal-sync-notice {
+  margin: 18px 0;
+  padding: 9px 12px;
+  border-inline-start: 1px solid var(--accent-warm-soft);
+  background: var(--bg-subtle);
+  color: var(--accent-moon);
+  font-size: var(--fs-ui-s);
+}
+.proposal-sync-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+}
+.proposal-sync-notice .btn-text { color: var(--accent-warm); text-decoration: underline; }
+.proposal-draft { margin: 18px 0; }
+.proposal-draft label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+  font-size: var(--fs-ui-s);
+}
+.proposal-draft .editor { min-height: 0; max-height: 30vh; }
 .proposal-body .editor { min-height: 24vh; }
 .proposal-comparison {
   display: grid;

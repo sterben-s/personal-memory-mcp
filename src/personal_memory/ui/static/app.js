@@ -2339,8 +2339,16 @@
   // =====================================================================
   //  静室 · 提案
   // =====================================================================
-  const Prop = { editing: false, draft: null, selected: null, writing: false, error: null };
+  const Prop = { editing: false, drafts: new Map(), selected: null, writing: false, reader: null,
+    error: null, actionError: null, refreshSeq: 0, needsRefresh: false, refreshing: false, syncFiles: new Set() };
   const pendingProposals = () => state.proposals;
+  const proposalSyncPending = (p) => p.mode === "rewrite" && Prop.syncFiles.has(p.target_file);
+
+  function invalidateProposalsForCore(file) {
+    if (!pendingProposals().some((p) => p.target_file === file)) return;
+    Prop.syncFiles.add(file);
+    Prop.needsRefresh = true;
+  }
 
   function syncProposalCounts() {
     const n = pendingProposals().length;
@@ -2349,26 +2357,33 @@
     Sky.setData({ proposals: pendingProposals() });
   }
 
-  function showProposals(parts) {
+  function showProposals(parts, animate = true) {
     const items = pendingProposals();
     const side = $("#proposal-list");
     const reader = $("#proposal-reader");
-    const p = items.find((entry) => entry.proposal_id === (parts[0] || Prop.selected)) || items[0];
-    if (p?.proposal_id !== Prop.selected) {
-      Prop.editing = false;
-      Prop.draft = null;
-      Prop.selected = p?.proposal_id || null;
-    }
+    let p = items.find((entry) => entry.proposal_id === (parts[0] || Prop.selected)) || items[0];
+    const stale = Boolean(p?.stale);
+    const sameSelection = p?.proposal_id === Prop.selected;
+    const previousCurrent = !animate && sameSelection ? $(".proposal-current", reader) : null;
+    if (!sameSelection || stale) Prop.editing = false;
+    Prop.selected = p?.proposal_id || null;
 
     fill(side, ...(items.length ? items.map((it) => el("li", null, el("a", {
-      class: `side-item${it === p ? " is-active" : ""}`, href: `#/proposals/${enc(it.proposal_id)}`,
-      "aria-current": it === p ? "true" : null,
+      class: `side-item${it === p ? " is-active" : ""}${it.stale ? " is-stale" : ""}`,
+      href: `#/proposals/${enc(it.proposal_id)}`, "aria-current": it === p ? "true" : null,
     },
     el("span", { class: "side-title", text: it.title }),
-    el("span", { class: "side-meta", text: `${it.target_file || ""} · ${dashDate(it.created_at)}` })))) : [el("li", { class: "side-group", text: "暂无待审" })]));
+    el("span", { class: "side-meta" }, `${it.target_file || ""} · ${dashDate(it.created_at)}`,
+      it.stale ? el("span", { class: "proposal-stale-label", text: "已过期" }) : null)))) : [el("li", { class: "side-group", text: "暂无待审" })]));
+
+    if (!animate && sameSelection && Prop.editing && Prop.reader?.updateEditor) {
+      Prop.reader.updateEditor(p);
+      return;
+    }
+    Prop.reader = null;
 
     if (!p) {
-      fill(reader, el("div", { class: "reader-empty proposal-enter" }, Prop.error ? [
+      fill(reader, el("div", { class: `reader-empty${animate ? " proposal-enter" : ""}` }, Prop.error ? [
         "暂时无法读取待审提案。", el("span", { class: "meta", text: Prop.error }),
         el("button", { type: "button", class: "btn-text", text: "重新加载", on: { click: () => refreshProposals() } }),
       ] : "暂无待审核心提案。"));
@@ -2379,6 +2394,9 @@
     const body = el("div", { class: "proposal-body" });
     let editor = null;
     const status = el("p", { class: "action-error", role: "alert" });
+    const actionError = () => Prop.actionError?.id === p.proposal_id && !(stale && Prop.actionError.action === "approve")
+      ? Prop.actionError.message : "";
+    status.textContent = actionError();
     const editedLabel = rewrite ? "编辑后的精简全文" : "编辑后并入的内容";
     const modeLabel = rewrite ? el("span", { class: "proposal-rewrite" }) : null;
     let currentChars = p.current_chars;
@@ -2390,10 +2408,9 @@
     };
     if (Prop.editing) {
       const ta = el("textarea", { class: "editor", id: "proposal-edit", spellcheck: "false", "aria-label": editedLabel });
-      ta.value = Prop.draft != null ? Prop.draft : p.suggested_markdown || "";
+      ta.value = Prop.drafts.get(p.proposal_id) ?? (p.suggested_markdown || "");
       ta.rows = Math.max(10, ta.value.split("\n").length + 2);
-      ta.disabled = Prop.writing;
-      ta.addEventListener("input", () => { Prop.draft = ta.value; paintMode(); });
+      ta.addEventListener("input", () => { Prop.drafts.set(p.proposal_id, ta.value); paintMode(); });
       editor = ta;
       body.append(ta);
     } else {
@@ -2401,7 +2418,7 @@
     }
 
     async function finish(action) {
-      if (Prop.writing) return;
+      if (Prop.writing || (action === "approve" && (stale || proposalSyncPending(p)))) return;
       if (action === "reject" && !window.confirm("确定暂不采纳这条提案？")) return;
       const content = editor?.value.trim();
       if (action === "approve" && editor && !content) {
@@ -2410,21 +2427,29 @@
         return;
       }
       Prop.writing = true;
+      // 写入前已发出的查询不能覆盖写入结果，结束后补发。
+      Prop.needsRefresh ||= Prop.refreshing;
+      Prop.refreshing = false;
+      Prop.refreshSeq++;
+      Prop.actionError = null;
       status.textContent = "";
-      setBusy([approve, edit, reject, ...(editor ? [editor] : [])], true);
+      paintControls();
       const originalHash = location.hash;
+      let succeeded = false;
       try {
         const path = `/api/proposals/${enc(p.proposal_id)}/${action}`;
         const result = await postJSON(path, action === "approve" && editor ? { content } : {});
+        succeeded = true;
         state.proposals = state.proposals.filter((entry) => entry.proposal_id !== p.proposal_id);
+        Prop.drafts.delete(p.proposal_id);
         if (action === "approve") {
+          invalidateProposalsForCore(p.target_file);
           if (!Core.drafts.has(p.target_file)) Core.cache.delete(p.target_file);
           Vault.docs.clear();
         }
         if (Prop.selected === p.proposal_id) {
           Prop.selected = null;
           Prop.editing = false;
-          Prop.draft = null;
         }
         syncProposalCounts();
         toast(result.message);
@@ -2433,44 +2458,96 @@
           history.replaceState(null, "", "#/proposals");
         }
       } catch (err) {
+        if (action === "approve") {
+          Prop.needsRefresh = true;
+          // 审批响应丢失时，目标正文也可能已经更新。
+          invalidateProposalsForCore(p.target_file);
+        }
+        Prop.actionError = { id: p.proposal_id, action, message: err.message };
         status.textContent = err.message;
         if (!status.isConnected) toast("审批未完成", err.message, true);
-        return;
       } finally {
         Prop.writing = false;
-        setBusy([approve, edit, reject, ...(editor ? [editor] : [])], false);
-        if (!status.isConnected && currentRoom === "proposals") route();
+        paintControls();
+        if (currentRoom === "proposals") Prop.reader?.paintControls();
       }
-      if (currentRoom === "proposals" && status.isConnected) showProposals([]);
+      if (currentRoom === "proposals" && (succeeded || !status.isConnected)) showProposals([], false);
+      if (Prop.needsRefresh) await refreshProposals(false, true);
     }
 
     const approveLabel = rewrite ? "同意替换核心" : "同意并入核心";
     const confirmLabel = rewrite ? "确认编辑后替换" : "确认编辑后并入";
     const editLabel = rewrite ? "编辑后替换" : "编辑后并入";
-    const approve = el("button", { type: "button", class: "btn-line", text: Prop.editing ? confirmLabel : approveLabel });
+    const approve = el("button", { type: "button", class: stale ? "btn-text" : "btn-line",
+      text: Prop.editing ? confirmLabel : approveLabel });
     approve.addEventListener("click", () => finish("approve"));
-    const edit = el("button", { type: "button", class: `btn-text${Prop.editing ? " is-on" : ""}`, text: Prop.editing ? "取消编辑" : editLabel });
+    const edit = el("button", { type: "button", class: `btn-text${Prop.editing ? " is-on" : ""}`,
+      text: Prop.editing ? "取消编辑" : editLabel });
     edit.addEventListener("click", () => {
+      if (stale || Prop.writing || proposalSyncPending(p)) return;
+      if (Prop.editing) Prop.drafts.delete(p.proposal_id);
       Prop.editing = !Prop.editing;
-      Prop.draft = null;
       showProposals([]);
-      if (Prop.editing) { const ta = $("#proposal-edit"); if (ta) ta.focus(); }
+      if (Prop.editing) $("#proposal-edit")?.focus();
     });
-    const reject = el("button", { type: "button", class: "btn-text", text: "暂不采纳" });
+    const reject = el("button", { type: "button", class: stale ? "btn-line" : "btn-text", text: "暂不采纳" });
     reject.addEventListener("click", () => finish("reject"));
-    setBusy([approve, edit, reject], Prop.writing);
+    const syncMessage = el("span", { role: "status" });
+    const retry = el("button", { type: "button", class: "btn-text", text: "重新加载",
+      on: { click: () => refreshProposals(false, true) } });
+    const syncNotice = el("div", { class: "proposal-sync-notice" }, syncMessage, retry);
+    function paintControls() {
+      const pending = proposalSyncPending(p);
+      const blocked = stale || pending;
+      for (const button of [approve, edit]) {
+        button.disabled = blocked || Prop.writing;
+        if (button.disabled) button.setAttribute("aria-disabled", "true");
+        else button.removeAttribute("aria-disabled");
+      }
+      setBusy(editor ? [reject, editor] : [reject], Prop.writing);
+      syncNotice.hidden = !pending || stale;
+      const failed = pending && !Prop.refreshing && Boolean(Prop.error);
+      const message = failed ? "暂时无法校验最新核心正文。请重新加载后再审批。" : "正在校验最新核心正文…";
+      if (syncMessage.textContent !== message) syncMessage.textContent = message;
+      retry.hidden = !failed;
+      retry.disabled = Prop.writing;
+    }
+    paintControls();
 
     paintMode();
-    const current = el("div", { class: "prose" }, el("p", { class: "meta", text: "正在读取核心档案…" }));
-    getJSON(`core/${enc(p.target_file)}`).then((data) => {
-      currentChars = data.body_chars;
-      paintMode();
-      fill(current, renderMarkdown(data.body || "（当前档案为空）"));
-    }).catch(() => {
-      fill(current, el("p", { class: "meta", text: "当前核心档案暂时无法读取。" }));
-    });
+    const current = el("div", { class: "prose proposal-current" }, previousCurrent
+      ? Array.from(previousCurrent.childNodes) : el("p", { class: "meta", text: "正在读取核心档案…" }));
+    let currentSeq = 0;
+    function readCurrent() {
+      const seq = ++currentSeq;
+      getJSON(`core/${enc(p.target_file)}`).then((data) => {
+        if (seq !== currentSeq) return;
+        currentChars = data.body_chars;
+        paintMode();
+        fill(current, renderMarkdown(data.body || "（当前档案为空）"));
+      }).catch(() => {
+        if (seq === currentSeq) fill(current, el("p", { class: "meta", text: "当前核心档案暂时无法读取。" }));
+      });
+    }
+    readCurrent();
+    Prop.reader = { paintControls, updateEditor: editor && ((latest) => {
+      if (p !== latest) {
+        p = latest;
+        currentChars = p.current_chars;
+        paintMode();
+        readCurrent();
+      }
+      const message = actionError();
+      if (status.textContent !== message) status.textContent = message;
+      paintControls();
+    }) };
 
-    fill(reader, el("div", { class: "proposal-enter" },
+    const draft = stale ? Prop.drafts.get(p.proposal_id) : null;
+    const preserved = draft != null ? el("textarea", { class: "editor", id: "proposal-preserved-draft",
+      readonly: true, spellcheck: "false", rows: 5 }) : null;
+    if (preserved) preserved.value = draft;
+
+    fill(reader, el("div", { class: animate ? "proposal-enter" : null },
       metaLine([
         `目标 ${p.target_file || "—"}`,
         String(p.created_at || "").slice(0, 10),
@@ -2480,8 +2557,13 @@
       el("h1", { text: p.title }),
       el("hr", { class: "reader-rule" }),
       el("blockquote", { class: "evidence prose" }, el("span", { class: "evidence-label", text: "原因与证据" }), renderMarkdown(p.reason || "（未附原因）")),
+      stale ? el("p", { class: "proposal-stale-notice", role: "status",
+        text: p.stale_reason || "核心档案正文已变化，原精简基准已过期，请暂不采纳并重新生成。" }) : null,
+      syncNotice,
+      preserved ? el("div", { class: "proposal-draft" },
+        el("label", { for: preserved.id, text: "未提交的编辑草稿（可选中复制）" }), preserved) : null,
       el("div", { class: "proposal-comparison" },
-        el("section", null, el("h2", { class: "section-title", text: rewrite ? "当前核心档案（将被替换）" : "当前核心档案" }), current),
+        el("section", null, el("h2", { class: "section-title", text: rewrite && !stale ? "当前核心档案（替换前）" : "当前核心档案" }), current),
         el("section", null, el("h2", { class: "section-title", text: Prop.editing ? editedLabel : rewrite ? "精简后全文预览" : "建议并入内容" }), body),
       ),
       el("div", { class: "actions" }, approve, edit, reject),
@@ -2489,19 +2571,37 @@
     ));
   }
 
-  async function refreshProposals(reportError = false) {
-    if (Prop.writing) return;
+  async function refreshProposals(reportError = false, quiet = false) {
+    if (Prop.writing) {
+      Prop.needsRefresh = true;
+      if (currentRoom === "proposals") Prop.reader?.paintControls();
+      return;
+    }
+    const seq = ++Prop.refreshSeq;
+    Prop.refreshing = true;
+    if (currentRoom === "proposals") Prop.reader?.paintControls();
     try {
       const { proposals } = await getJSON("proposals");
-      if (Prop.writing) return;
+      if (seq !== Prop.refreshSeq) return;
       state.proposals = proposals || [];
+      const ids = new Set(state.proposals.map((p) => p.proposal_id));
+      for (const id of Prop.drafts.keys()) if (!ids.has(id)) Prop.drafts.delete(id);
       Prop.error = null;
+      Prop.needsRefresh = false;
+      Prop.syncFiles.clear();
       syncProposalCounts();
     } catch (err) {
+      if (seq !== Prop.refreshSeq) return;
       Prop.error = err.message;
       if (reportError) throw err;
     } finally {
-      if (currentRoom === "proposals") showProposals([]);
+      if (seq === Prop.refreshSeq) {
+        Prop.refreshing = false;
+        if (currentRoom === "proposals") {
+          if (quiet && Prop.error && Prop.reader) Prop.reader.paintControls();
+          else showProposals([], !quiet);
+        }
+      }
     }
   }
 
@@ -2604,6 +2704,8 @@
         Core.cache.set(file, data);
         Core.drafts.delete(file);
         ta.value = body;
+        invalidateProposalsForCore(file);
+        if (Prop.needsRefresh) refreshProposals(false, true);
         toast(saved.message);
         refreshOverview().catch(() => {});
       } catch (err) {
@@ -2861,9 +2963,18 @@
     }
     for (const view of $$(".room-view")) view.hidden = view.dataset.view !== room;
     if (changed) window.scrollTo(0, 0);
+    const hash = location.hash;
     const run = {
       vault: () => showVault(parts),
-      proposals: async () => { await ready; showProposals(parts); },
+      proposals: async () => {
+        await ready;
+        if (currentRoom !== "proposals") return;
+        if (changed) {
+          for (const p of pendingProposals()) if (p.mode === "rewrite") Prop.syncFiles.add(p.target_file);
+          refreshProposals(false, true);
+        }
+        if (location.hash === hash) showProposals(parts);
+      },
       profile: () => showProfile(parts),
       reports: () => showReports(parts),
       health: async () => { await ready; renderHealth(); },

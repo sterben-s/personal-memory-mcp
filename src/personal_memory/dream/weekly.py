@@ -560,7 +560,7 @@ def _run_periodic_dream(
                         time.sleep(min(0.5, remaining))
 
             git_repo = (repo / ".git").exists()
-            dirty = set(git_worktree_status(repo)) if git_repo and not dry_run else set()
+            dirty = set(git_worktree_status(repo)) if git_repo else set()
             daily, projects, core, episodic = [_sources(repo, bucket, start, end)
                                              for bucket in ("daily", "projects", "core", "episodic")]
             all_ids = [s.doc.id for s in (*daily, *projects, *episodic)]
@@ -579,10 +579,10 @@ def _run_periodic_dream(
                 "overview_input_tokens": estimate_prompt_tokens(period.overview_prompt, overview),
                 "episodic_batches": [{"project": _redact(b.project), "count": len(b.sources),
                     "input_tokens": estimate_prompt_tokens(period.episode_prompt, b.prompt)} for b in batches]}
-            if dry_run and period.archive_suggestions:
-                compaction = plan_core_compaction(cfg, repo, pending, dry_run=True)
+            if dry_run:
+                compaction = plan_core_compaction(cfg, repo, pending, dry_run=True, proposal_dirty=proposal_rel in dirty)
                 report["preview"]["core_compaction_candidates"] = sum(row["status"] == "candidate" for row in compaction["checks"])
-            if not dry_run:
+            else:
                 if not cfg.dream.enabled and llm_client is None:
                     raise LLMClientError("配置已关闭模型做梦。")
                 if llm_client is None and urlsplit(cfg.dream.base_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
@@ -637,7 +637,9 @@ def _run_periodic_dream(
                 if proposals and proposal_rel in dirty:
                     issues.append("当天提案文件有未提交改动，保留原文件并跳过新增提案。")
                     proposals = []
-                compaction = plan_core_compaction(cfg, repo, pending, proposal_dirty=proposal_rel in dirty, llm_client=client)
+                compaction = plan_core_compaction(
+                    cfg, repo, [*pending, *proposals], proposal_dirty=proposal_rel in dirty, llm_client=client,
+                )
                 report["model_calls"] += compaction["model_calls"]
                 report["tokens_used"] = client.tokens_used - initial_used
                 for check in compaction["checks"]:

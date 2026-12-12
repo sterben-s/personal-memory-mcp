@@ -24,9 +24,10 @@ from personal_memory.dream import MockLLMClient, run_dream
 from personal_memory.index import open_db, record_access, sync_index
 from personal_memory.models import MemoryDocument
 from personal_memory.storage.git_ops import GitSnapshotConflictError, ensure_git_repo, git_worktree_status, run_git
-from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document
+from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document, sha256_text
 from personal_memory.storage.repo import (
     append_core_proposal,
+    append_core_proposal_with_bytes,
     init_memory_repo,
     upsert_daily_digest_with_bytes,
     upsert_project_note,
@@ -40,6 +41,7 @@ from personal_memory.ui.server import (
     RequestError,
     UiServer,
     create_ui_server,
+    load_proposals,
     probe_gateway_health,
     safe_repo_path,
     validate_bind_host,
@@ -1401,6 +1403,94 @@ def test_proposals_list_pending_only_with_details(repo_cfg: AppConfig) -> None:
     assert {item["suggested_markdown"] for item in proposals} == {"建议一的内容", "建议二的内容"}
     assert {item["reason"] for item in proposals} == {"偏好稳定", "安全需要"}
     assert overview["counts"]["pending_proposals"] == 2
+
+
+@pytest.mark.parametrize(("mode", "core_state", "reason"), [
+    ("rewrite", "unchanged", ""),
+    ("rewrite", "changed", "核心档案正文已变化，原精简基准已过期，请暂不采纳并重新生成。"),
+    ("rewrite", "missing", "核心档案已不存在，无法整篇替换。"),
+    ("rewrite", "directory", "核心档案不是普通文件，无法整篇替换。"),
+    ("rewrite", "broken_frontmatter", ""),
+    ("rewrite", "unreadable", ""),
+    ("rewrite", "no_hash", ""),
+    ("append", "missing", ""),
+])
+def test_proposals_report_stale_status(repo_cfg: AppConfig, mode: str, core_state: str, reason: str) -> None:
+    repo = repo_cfg.memory_repo
+    rel = "core/preferences.md"
+    target = repo / rel
+    original, changed = "原始正文。", "加入新内容后的正文。"
+    source_hash = sha256_text(original) if mode == "rewrite" and core_state != "no_hash" else ""
+    append_core_proposal_with_bytes(repo, "待审提案", "建议正文。", mode=mode, source_body_hash=source_hash)
+    if core_state in ("missing", "directory"):
+        target.unlink()
+        if core_state == "directory":
+            target.mkdir()
+        current_chars = 0
+    elif core_state == "unreadable":
+        target.write_bytes(b"\xff")
+        current_chars = 0
+    elif core_state == "broken_frontmatter":
+        atomic_write_text(target, f"---\ntitle: [\n---\n\n{changed}\n")
+        current_chars = len(changed)
+    else:
+        body = original if core_state == "unchanged" else changed
+        atomic_write_text(target, f"\n{body}\n\n")
+        current_chars = len(body)
+
+    direct, = load_proposals(repo)
+    with LiveServer(repo_cfg) as server:
+        listed, = server.get("/api/proposals")["proposals"]
+    for entry in (direct, listed):
+        assert entry["mode"] == mode
+        assert entry["stale"] is bool(reason) and entry["stale_reason"] == reason
+        assert entry["current_chars"] == current_chars
+        assert entry["suggested_chars"] == len("建议正文。")
+
+
+def test_linked_core_target_makes_rewrite_stale(repo_cfg: AppConfig, tmp_path: Path) -> None:
+    repo = repo_cfg.memory_repo
+    target = repo / "core/preferences.md"
+    outside = tmp_path / "outside-core"
+    outside.mkdir()
+    append_core_proposal(repo, "待审精简", "保留虚构样本。", mode="rewrite")
+    target.unlink()
+    if not _link_directory(target, outside):
+        pytest.skip("当前系统无法创建目录链接")
+    try:
+        direct, = load_proposals(repo)
+        with LiveServer(repo_cfg) as server:
+            listed, = server.get("/api/proposals")["proposals"]
+        for entry in (direct, listed):
+            assert entry["stale"] is True
+            assert entry["stale_reason"] == "核心档案路径无效，无法整篇替换。"
+    finally:
+        if os.name == "nt":
+            target.rmdir()
+        else:
+            target.unlink()
+
+
+def test_approving_append_immediately_makes_same_file_rewrite_stale(repo_cfg: AppConfig) -> None:
+    repo = repo_cfg.memory_repo
+    rel = "core/preferences.md"
+    doc, _ = parse_markdown_file(repo / rel, rel, "core")
+    append_core_proposal(repo, "补充", "现场测试使用虚构样本。")
+    append_core_proposal_with_bytes(
+        repo, "精简", "使用虚构样本。", mode="rewrite", source_body_hash=sha256_text(doc.body.strip()),
+    )
+
+    with LiveServer(repo_cfg) as server:
+        pending = {row["mode"]: row for row in server.get("/api/proposals")["proposals"]}
+        assert pending["append"]["stale"] is pending["rewrite"]["stale"] is False
+        assert server.post(f"/api/proposals/{pending['append']['proposal_id']}/approve", {})["status"] == "approved"
+        rewrite, = server.get("/api/proposals")["proposals"]
+        assert rewrite["proposal_id"] == pending["rewrite"]["proposal_id"]
+        assert rewrite["stale"] is True
+        assert rewrite["stale_reason"] == "核心档案正文已变化，原精简基准已过期，请暂不采纳并重新生成。"
+        status, _, _ = server.request("POST", f"/api/proposals/{rewrite['proposal_id']}/approve", {}, headers=UI_HEADER)
+        assert status == 409
+        assert "现场测试使用虚构样本。" in server.get("/api/core/preferences.md")["body"]
 
 
 def test_approve_proposal_merges_into_core_and_updates_badge(repo_cfg: AppConfig) -> None:

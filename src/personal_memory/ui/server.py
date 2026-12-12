@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from stat import S_ISREG
 from subprocess import CalledProcessError
 from typing import Any
 
@@ -41,6 +42,7 @@ from personal_memory.storage.markdown_io import (
     normalize_lf,
     parse_markdown_file,
     serialize_document,
+    sha256_text,
 )
 from personal_memory.storage.repo import (
     StaleCoreProposalError, infer_bucket, iter_markdown_stats, list_pending_proposals, reactivate_archived_doc,
@@ -433,21 +435,42 @@ def build_overview(
 # ====================================================================== 提案与晨报
 
 def load_proposals(repo: Path) -> list[dict[str, Any]]:
-    """列出待审提案，并附上对照栏所需的正文字数。"""
+    """列出待审提案，并附上正文字数及整篇替换是否已经过期。"""
     safe_repo_path(repo, "proposals")
     proposals = list_pending_proposals(repo)
-    counts: dict[str, int] = {}
+    # 每次查询最多读取每个目标一次：保存正文字数、指纹及不可替换原因。
+    core_state: dict[str, tuple[int, str, str]] = {}
+    not_regular = (0, "", "核心档案不是普通文件，无法整篇替换。")
     for entry in proposals:
         filename = entry["target_file"]
-        if filename in CORE_FILES and filename not in counts:
+        if filename in CORE_FILES and filename not in core_state:
             rel = f"core/{filename}"
             try:
-                doc, _ = parse_markdown_file(safe_repo_path(repo, rel), rel, "core")
-                counts[filename] = len(doc.body.strip())
-            except (OSError, UnicodeError, UnsafePathError):
-                counts[filename] = 0
-        entry["current_chars"] = counts.get(filename, 0)
-        entry["suggested_chars"] = len(entry["suggested_markdown"].strip())
+                path = safe_repo_path(repo, rel)
+                if S_ISREG(path.stat().st_mode):
+                    doc, _ = parse_markdown_file(path, rel, "core")
+                    body = doc.body.strip()
+                    body_hash = "" if doc.extra_meta.get("frontmatter_error") else sha256_text(body)
+                    core_state[filename] = (len(body), body_hash, "")
+                else:
+                    core_state[filename] = not_regular
+            except (FileNotFoundError, NotADirectoryError):
+                core_state[filename] = (0, "", "核心档案已不存在，无法整篇替换。")
+            except IsADirectoryError:
+                core_state[filename] = not_regular
+            except UnsafePathError:
+                core_state[filename] = (0, "", "核心档案路径无效，无法整篇替换。")
+            except (OSError, UnicodeError):
+                core_state[filename] = (0, "", "")
+        chars, body_hash, unavailable_reason = core_state.get(filename, (0, "", ""))
+        stale_reason = ""
+        if entry["mode"] == "rewrite":
+            stale_reason = unavailable_reason
+            source_hash = entry.get("source_body_hash")
+            if not stale_reason and source_hash and body_hash and source_hash != body_hash:
+                stale_reason = "核心档案正文已变化，原精简基准已过期，请暂不采纳并重新生成。"
+        entry.update(current_chars=chars, suggested_chars=len(entry["suggested_markdown"].strip()),
+                     stale=bool(stale_reason), stale_reason=stale_reason)
     return sorted(proposals, key=lambda entry: entry["created_at"], reverse=True)
 
 

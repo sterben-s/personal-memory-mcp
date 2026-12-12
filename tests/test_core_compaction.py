@@ -111,6 +111,39 @@ def test_compaction_preview_filter_force_and_deduplication(cfg, capsys):
     assert len(list_core_proposals(repo)) == 1
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_compaction_skips_pending_append_and_keeps_other_targets(cfg, dry_run):
+    repo = cfg.memory_repo
+    _set_body(cfg)
+    _set_body(cfg, rel="core/rules.md")
+    append_core_proposal(repo, "待审补充", "每次演示保留原样本。", target_file=_FILENAME)
+    client = _client()
+
+    result = run_core_compaction(cfg, dry_run=dry_run, llm_client=client)
+
+    assert result["status"] == ("dry_run" if dry_run else "success")
+    checks = {row["target_file"]: row for row in result["checks"]}
+    assert checks[_FILENAME]["status"] == "skipped"
+    assert checks[_FILENAME]["reason"] == "已有待审追加提案，请先审批后再精简。"
+    assert checks[_FILENAME]["body_chars"] == len(_BODY.strip())
+    assert checks["rules.md"]["status"] == ("candidate" if dry_run else "planned")
+    assert result["model_calls"] == (0 if dry_run else 1)
+    assert [row["target_file"] for row in result["proposals"]] == ([] if dry_run else ["rules.md"])
+
+
+def test_compaction_pending_append_does_not_hide_broken_frontmatter(cfg):
+    repo = cfg.memory_repo
+    atomic_write_text(repo / _REL, f"---\ntitle: [\n---\n\n{_BODY}")
+    append_core_proposal(repo, "待审补充", "每次演示保留原样本。", target_file=_FILENAME)
+
+    result = run_core_compaction(cfg, target_files=[_FILENAME], llm_client=MockLLMClient([]))
+
+    check, = result["checks"]
+    assert check["status"] == "failed" and "Frontmatter" in check["reason"]
+    assert result["status"] == "failed" and result["model_calls"] == 0
+    assert result["proposals"] == []
+
+
 @pytest.mark.parametrize("raw", [
     {**_RESPONSE, "compacted_markdown": "\n  "},
     {**_RESPONSE, "compacted_markdown": _BODY},
@@ -162,7 +195,7 @@ def test_compaction_lock_dirty_path_and_data_only_snapshot(cfg):
     with DreamLock(repo):
         assert run_core_compaction(cfg, llm_client=_client())["status"] == "locked"
     assert list_core_proposals(repo) == []
-    day_path = append_core_proposal(repo, "尚未提交", "一条虚构偏好。")
+    day_path = append_core_proposal(repo, "尚未提交", "一条虚构偏好。", target_file="rules.md")
     rel = day_path.relative_to(repo).as_posix()
     blocked = run_core_compaction(cfg, llm_client=_client())
     assert blocked["status"] == "failed" and blocked["model_calls"] == 0

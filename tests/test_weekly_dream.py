@@ -21,7 +21,7 @@ from personal_memory.models import CHINA_TZ
 from personal_memory.storage.git_ops import ensure_git_repo, git_worktree_status, run_git
 from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document
 from personal_memory.storage.repo import (
-    init_memory_repo, list_pending_proposals, upsert_daily_digest_with_bytes, upsert_project_note,
+    append_core_proposal, init_memory_repo, list_pending_proposals, upsert_daily_digest_with_bytes, upsert_project_note,
     write_episodic_note_with_bytes, write_inbox_note,
 )
 from personal_memory.ui.server import read_doc, read_relations
@@ -333,16 +333,79 @@ def test_weekly_rejects_non_evidenced_duplicate_or_instruction_core(weekly_fixtu
     assert not list((repo / "proposals").glob("*.md"))
 
 
+def test_weekly_compacts_only_core_without_new_append(weekly_fixture) -> None:
+    cfg, _, _, logs = weekly_fixture
+    repo = cfg.memory_repo
+    for filename in ("profile.md", "rules.md"):
+        target = f"core/{filename}"
+        doc, _ = parse_markdown_file(repo / target, target, "core")
+        doc.body = "- 现场测试使用虚构数据。\n" * 80
+        atomic_write_text(repo / target, serialize_document(doc))
+    overview = _overview(core_proposals=[{
+        "target_file": "profile.md", "title": "常驻现场", "reason": "多日都在现场与方案之间往返。",
+        "suggested_markdown": "用户经常兼顾现场与方案设计。", "evidence_ids": logs[:2],
+    }])
+    compacted = {"title": "整理规则", "reason": "合并重复条目。",
+                 "compacted_markdown": "- 测试使用虚构数据。", "removed_notes": []}
+    client = MockLLMClient([({"merged_episodic": []}, 10), (overview, 30), (compacted, 20)])
+
+    result = run_weekly_dream(cfg, now=_NOW, llm_client=client)
+
+    assert result["status"] == "success" and result["issues"] == [], result
+    assert result["model_calls"] == 3
+    assert [row["target_file"] for row in result["core_proposals"]] == ["profile.md"]
+    assert [row["target_file"] for row in result["core_compactions"]] == ["rules.md"]
+    assert {(row["target_file"], row["mode"]) for row in list_pending_proposals(repo)} == {
+        ("profile.md", "append"), ("rules.md", "rewrite"),
+    }
+
+
 def test_weekly_dry_run_zero_writes_and_no_model(weekly_fixture) -> None:
     cfg, _, _, _ = weekly_fixture
     repo = cfg.memory_repo
+    for filename in ("profile.md", "rules.md"):
+        target = f"core/{filename}"
+        doc, _ = parse_markdown_file(repo / target, target, "core")
+        doc.body = "- 现场测试使用虚构数据。\n" * 80
+        atomic_write_text(repo / target, serialize_document(doc))
+    append_core_proposal(repo, "待审补充", "保留离线样本。", target_file="profile.md")
     before = {p.relative_to(repo): (p.stat().st_mtime_ns, p.read_bytes()) for p in repo.rglob("*") if p.is_file()}
     client = MockLLMClient([])
     result = run_weekly_dream(cfg, now=_NOW, days=8, dry_run=True, llm_client=client)
     assert result["status"] == "dry_run" and not client.calls
     assert (result["window_start"], result["window_end"]) == ("2030-06-07", "2030-06-14")
     assert result["preview"]["episodic_batches"][0]["count"] == 3
+    assert result["preview"]["core_compaction_candidates"] == 1
     assert {p.relative_to(repo): (p.stat().st_mtime_ns, p.read_bytes()) for p in repo.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("run_dream_period", [run_weekly_dream, run_monthly_dream])
+def test_periodic_dream_preview_excludes_compaction_when_todays_proposal_is_dirty(weekly_fixture, run_dream_period):
+    cfg, _, _, _ = weekly_fixture
+    repo = cfg.memory_repo
+    target = "core/rules.md"
+    doc, _ = parse_markdown_file(repo / target, target, "core")
+    doc.body = "- 现场测试使用虚构数据。\n" * 80
+    atomic_write_text(repo / target, serialize_document(doc))
+    ensure_git_repo(repo)
+    run_git(repo, "add", "--", target)
+    atomic_write_text(repo / "proposals/2030-06-14-core-proposal.md", "# 其他日期的未提交笔记\n")
+    client = MockLLMClient([])
+    baseline = run_dream_period(cfg, now=_NOW, dry_run=True, llm_client=client)
+    assert baseline["preview"]["core_compaction_candidates"] == 1
+
+    rel = f"proposals/{_NOW.date()}-core-proposal.md"
+    proposal = repo / rel
+    original = atomic_write_text(proposal, "# 当天未提交的人工笔记\n")
+    assert git_worktree_status(repo)[rel] == "??"
+    index_before = (repo / ".git/index").read_bytes()
+
+    result = run_dream_period(cfg, now=_NOW, dry_run=True, llm_client=client)
+
+    assert result["status"] == "dry_run" and result["report_path"] is None and not client.calls
+    assert result["preview"]["core_compaction_candidates"] == 0
+    assert proposal.read_bytes() == original
+    assert (repo / ".git/index").read_bytes() == index_before
 
 
 def test_weekly_checks_lock_and_cli_defaults(weekly_fixture, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
