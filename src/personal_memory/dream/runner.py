@@ -58,6 +58,7 @@ _MAX_BATCH_TOKENS = 120_000
 _MAX_BATCH_FRAGMENTS = 16
 _UNSCOPED_MAX_BATCH_TOKENS = 60_000
 _UNSCOPED_MAX_BATCH_FRAGMENTS = 6
+_WECHAT_MAX_BATCH_FRAGMENTS = 4
 
 
 def _batch_token_limit(project: str, remaining: int) -> int:
@@ -605,10 +606,12 @@ def _add_preview_chunks(groups: _Groups, chunks: Any, history: _Groups | None) -
             continue
         project = item.get("project", "")
         title = item.get("title", "会话收割片段")
+        source_agent = item.get("source_agent", "manual")
         doc = MemoryDocument(
             id=f"preview-harvest-{index}", rel_path="", bucket="inbox", body=body,
             title=title if isinstance(title, str) else "会话收割片段",
             project=project if isinstance(project, str) else "",
+            source_agent=source_agent if isinstance(source_agent, str) else "manual",
         )
         doc.extra_meta = {key: item[key] for key in ("event_time", "kind") if key in item}
         destination = history if _is_backfill(doc) else groups
@@ -639,7 +642,13 @@ def _project_batches(
     for fragment in sorted(fragments, key=lambda item: _fragment_time(item[0]) or earliest):
         occurred = _fragment_time(fragment[0])
         day = occurred.date() if occurred is not None and not _is_backfill(fragment[0]) else None
-        if current and (day != current_day or len(current.fragments) >= max_fragments):
+        if current and (
+            day != current_day
+            or len(current.fragments) >= max_fragments
+            or (len(current.fragments) >= _WECHAT_MAX_BATCH_FRAGMENTS
+                and (fragment[0].source_agent == "wechat"
+                     or any(doc.source_agent == "wechat" for doc, _ in current.fragments)))
+        ):
             yield current
             current = None
         current_day = day

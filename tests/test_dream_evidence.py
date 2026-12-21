@@ -6,6 +6,7 @@ import pytest
 
 from personal_memory.dream import run_dream
 from personal_memory.dream.llm_client import LLMClientError
+from personal_memory.harvest.base import HarvestTurn, chunk_turns
 from personal_memory.storage.markdown_io import parse_markdown_file
 from personal_memory.storage.repo import list_pending_proposals, write_inbox_note
 
@@ -64,6 +65,54 @@ def test_dream_refuses_untraceable_or_misattributed_claims(memory_cfg, case):
     report = extract(memory_cfg, Replies(lambda ids: result))
     assert report["status"] == "failed" and not report["created"]
     assert path.read_bytes() == original and not report["processed"]
+
+
+@pytest.mark.parametrize("case", ["work-summary", "peer-quote", "peer-core", "preference-summary"])
+def test_wechat_work_facts_pass_but_peer_preferences_lack_user_evidence(memory_cfg, case):
+    def collect_wechat(session, *turns):
+        body, = chunk_turns(turns)
+        return write_inbox_note(memory_cfg.memory_repo, "虚构展台沟通", body, project="wechat-work",
+                                source_agent="wechat", kind="harvest_chunk", session_id=session)
+
+    peer_quote = "我喜欢纸质验收单。"
+    doc, path = collect_wechat(
+        "work", HarvestTurn("assistant", f"[对方·样例同事] {peer_quote}"),
+        HarvestTurn("user", "展台原型已验收，我负责在6月18日补交照片。"),
+    )
+    small_talk, small_talk_path = collect_wechat("greeting", HarvestTurn("user", "早上好。"))
+    summary = "展台原型已验收，待用户于6月18日补交照片。"
+    result = output([doc.id], title="展台验收", content=summary, evidence_kind="summary")
+    result.update(discarded_ids=[small_talk.id], discarded_count=1)
+    item = result["episodic_items"][0]
+    if case == "peer-quote":
+        item.update(evidence_kind="user_quote", content=peer_quote)
+    elif case == "preference-summary":
+        item["content"] = "用户偏好纸质验收单。"
+    elif case == "peer-core":
+        quote = "我喜欢纸质验收表。"
+        second, _ = collect_wechat("another", HarvestTurn("user", quote))
+        result["core_proposals"] = [dict(
+            title="验收单样式", reason="两次提到", target_file="preferences.md",
+            suggested_markdown="喜欢纸质验收单。", source_ids=[doc.id, second.id], user_quotes=[peer_quote, quote],
+        )]
+
+    original = path.read_bytes()
+    report = extract(memory_cfg, Replies(lambda ids: result))
+    assert not list_pending_proposals(memory_cfg.memory_repo)
+    if case == "work-summary":
+        assert report["status"] == "success" and report["inbox_consumed"] == 2
+        card = read_card(memory_cfg, report)
+        assert card.body == summary and card.extra_meta["evidence_kind"] == "summary"
+        assert card.extra_meta["source_ids"] == [doc.id]
+    else:
+        reason = {
+            "peer-quote": "完整用户轮次一致",
+            "peer-core": "核心依据须为可核对的完整用户表态",
+            "preference-summary": "个人偏好需另列完整用户原话",
+        }[case]
+        assert report["status"] == "failed" and reason in report["failed_batches"][0]["reason"]
+        assert not report["created"] and not report["processed"]
+        assert path.read_bytes() == original and small_talk_path.is_file()
 
 
 @pytest.mark.parametrize("kind", ["user_quote", "temporary", "inference", "summary"])
@@ -220,8 +269,6 @@ def test_technical_limits_are_not_personal_preferences(memory_cfg, text):
 
 @pytest.mark.parametrize("case", ["implicit", "retracted"])
 def test_conditional_or_withdrawn_quotes_are_not_defaults(memory_cfg, case):
-    from personal_memory.harvest.base import HarvestTurn, chunk_turns
-
     notes = []
     quotes = ["我出差才坐火车，休假坐大巴。", "我去外地办事才坐火车，其他时间坐大巴。"]
     if case == "retracted":

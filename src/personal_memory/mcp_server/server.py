@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
-from contextlib import redirect_stdout
+import time
+from contextlib import redirect_stdout, suppress
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -13,6 +14,7 @@ from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnno
 
 from personal_memory.config import AppConfig
 from personal_memory.mcp_server import tools
+from personal_memory.mcp_server.telemetry import buffer_session_calls, record_tool_call
 from personal_memory.storage.repo import ProjectIdentityError
 
 ToolResponse = Annotated[CallToolResult, dict[str, Any]]
@@ -25,10 +27,14 @@ def _tool_result(payload: dict[str, Any]) -> ToolResponse:
 
 
 class _MemoryMCPServer(MCPServer):
+    def __init__(self, cfg: AppConfig, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._memory_cfg = cfg
+
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context | None = None,
     ) -> CallToolResult | InputRequiredResult:
-        # SDK 参数解析会忽略多余字段，在解析前拒绝旧版审批请求。
+        # SDK 会忽略多余字段，先拒绝旧版审批请求，避免产生观测写入。
         if name == "memory_proposals" and arguments != {"action": "list"}:
             return CallToolResult(
                 is_error=True,
@@ -36,13 +42,29 @@ class _MemoryMCPServer(MCPServer):
                     type="text", text="memory_proposals 只接受 action=list。请在本地工作台人工编辑、批准或拒绝提案。",
                 )],
             )
-        return await super().call_tool(name, arguments, context)
+        start = time.perf_counter()
+        result = None
+        try:
+            result = await super().call_tool(name, arguments, context)
+            return result
+        finally:
+            with suppress(Exception):
+                # 请求分发器显式传递会话状态，直接调用则走即时入队。
+                lifespan = context.request_context.lifespan_context if context is not None else None
+                record_tool_call(
+                    self._memory_cfg, tool_name=name, arguments=arguments, result=result,
+                    session=lifespan if isinstance(lifespan, list) else None,
+                    latency_ms=(time.perf_counter() - start) * 1000,
+                    is_error=result is None or (isinstance(result, CallToolResult) and result.is_error),
+                )
 
 
-def create_server(cfg: AppConfig) -> MCPServer:
+def create_server(cfg: AppConfig, *, stream_telemetry: bool = False) -> MCPServer:
     """将一份已加载的配置绑定到七个结构化工具。"""
     server = _MemoryMCPServer(
+        cfg,
         name="personal-memory",
+        lifespan=None if stream_telemetry else buffer_session_calls,
         instructions=(
             "跨客户端本地记忆服务。简单任务或已有足够背景时，直接处理，零次记忆查询。"
             '除编程和助手对话外，记忆库还可能包含已同步的微信工作交接（project="wechat-work"）'
@@ -163,5 +185,5 @@ def create_server(cfg: AppConfig) -> MCPServer:
 def run_stdio(cfg: AppConfig) -> None:
     """初始化阶段将诊断输出转至 stderr，运行阶段由 SDK 独占协议输出流。"""
     with redirect_stdout(sys.stderr):
-        server = create_server(cfg)
+        server = create_server(cfg, stream_telemetry=True)
     server.run(transport="stdio")

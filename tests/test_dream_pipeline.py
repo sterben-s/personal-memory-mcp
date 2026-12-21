@@ -2386,6 +2386,27 @@ def test_v151_prompt_extracts_redacted_user_utterances_with_original_context() -
     assert "只能依据 user_utterances" in SYSTEM_PROMPT and "以用户实际表态为准" in SYSTEM_PROMPT
 
 
+@pytest.mark.parametrize(("project", "sources", "has_guidance"), [
+    ("wechat-work", ["wechat"], True),
+    ("wechat-personal", ["codex", "wechat"], True),
+    ("wechat-work", ["codex", "manual"], False),
+])
+def test_user_prompt_adds_guidance_only_for_batches_with_wechat(project, sources, has_guidance):
+    peer_text = "[对方·样例同事] 我喜欢纸质验收单。"
+    own_text = "我负责补交展台照片。"
+    body, = chunk_turns([HarvestTurn("assistant", peer_text), HarvestTurn("user", own_text)])
+    fragments = [MemoryDocument(f"chat-{index}", f"inbox/pending/chat-{index}.md", "inbox", "虚构对话", body,
+                                project=project, source_agent=source, created_at=_NOW.isoformat())
+                 for index, source in enumerate(sources)]
+    prompt = json.loads(build_user_prompt(project, fragments, []))
+    assert [row["content"] for row in prompt["user_utterances"]] == [own_text] * len(sources)
+    assert all(peer_text in fragment["content"] for fragment in prompt["fragments"])
+    assert ("wechat_guidance" in prompt) == has_guidance
+    if has_guidance:
+        guidance = prompt["wechat_guidance"]
+        assert all(term in guidance for term in ("[对方·xxx]", "user_quotes", "summary", "core_proposals=[]", "discarded_ids"))
+
+
 def test_core_proposal_prompt_asks_for_user_portraits_and_reserves_rules_for_boundaries() -> None:
     guidance = SYSTEM_PROMPT.split("core_proposals 只能依据", 1)[1].split("\n\n", 1)[0]
     assert "user_utterances" in guidance and "reason 写明原话依据" in guidance
@@ -2843,6 +2864,39 @@ def test_v15_daily_decay_observes_grace_and_can_receive_late_work(memory_cfg: Ap
     with open_db(cfg) as conn:
         assert get_document_row(conn, old.id)["bucket"] == "archive"
         assert get_document_row(conn, late.id)["bucket"] == get_document_row(conn, recent.id)["bucket"] == "daily"
+
+
+@pytest.mark.parametrize(("sources", "sizes"), [
+    (["wechat"] * 9, [4, 4, 1]),
+    (["codex"] * 9, [9]),
+    (["codex"] * 5 + ["wechat"] + ["codex"] * 3, [5, 4]),
+    (["wechat"] + ["codex"] * 8, [4, 5]),
+], ids=["wechat", "non-wechat", "wechat-enters", "wechat-already-present"])
+def test_wechat_daily_batch_limit_for_persisted_fragments(memory_cfg, sources, sizes):
+    for index, source in enumerate(sources):
+        ref = f"chat-{index:02d}"
+        _write_document(memory_cfg, MemoryDocument(
+            ref, f"inbox/pending/{ref}.md", "inbox", "虚构展台进度", "原型进展。" * 600,
+            project="wechat-work", source_agent=source, created_at=_NOW.isoformat(),
+        ))
+    report = run_dream(memory_cfg, skip_harvest=True, dry_run=True, now=_NOW)
+    assert [batch["fragment_count"] for batch in report["preview"]] == sizes
+    assert [row["id"] for batch in report["preview"] for row in batch["prompt_summary"]["fragments"]] == [
+        f"chat-{index:02d}" for index in range(len(sources))
+    ]
+
+
+def test_wechat_daily_batch_limit_for_harvest_preview(memory_cfg):
+    def harvest_preview(cfg, *, dry_run):
+        return {"harvested_count": 5, "preview_chunks": [
+            {"text": "虚构展台进度。", "project": "wechat-work", "source_agent": "wechat",
+             "event_time": _NOW.isoformat()}
+            for _ in range(5)
+        ]}
+
+    report = run_dream(memory_cfg, dry_run=True, harvest_fn=harvest_preview, now=_NOW)
+    assert report["status"] == "dry_run"
+    assert [batch["fragment_count"] for batch in report["preview"]] == [4, 1]
 
 
 def test_v15_batches_use_large_same_day_context_and_cap_fragment_count(memory_cfg: AppConfig) -> None:

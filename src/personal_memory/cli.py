@@ -36,6 +36,10 @@ def _parser() -> argparse.ArgumentParser:
     search.add_argument("--archive", action="store_true", help="仅检索冷层归档")
     search.add_argument("--json", action="store_true", help="输出 JSON")
     commands.add_parser("doctor", help="只读检查本机依赖、配置和索引")
+    telemetry = commands.add_parser("telemetry", help="查看本地 MCP 调用体检")
+    telemetry.add_argument("--days", type=int, default=7, help="统计最近多少天，默认 7")
+    telemetry.add_argument("--recent", type=int, default=10, help="显示最近多少次调用，默认 10，0 表示不显示")
+    telemetry.add_argument("--json", action="store_true", help="输出 JSON")
     ui = commands.add_parser("ui", help="按需启动仅监听本机的 Web 控制台")
     ui.add_argument("--host", default="127.0.0.1", help="监听地址：127.0.0.1、localhost 或 ::1")
     ui.add_argument("--port", type=int, default=3789, help="监听端口（默认 3789）")
@@ -99,6 +103,43 @@ def _show_search(cfg: AppConfig, args: argparse.Namespace) -> None:
         print(result["hint"])
     if result["budget_truncated"]:
         print("响应已按配置预算截断。")
+
+
+def _show_telemetry(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """打印本地观测报告。"""
+    from personal_memory.mcp_server.telemetry import summarize_telemetry
+
+    report = summarize_telemetry(cfg, days=args.days, recent=args.recent)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+        return 0
+    print(f"MCP 调用体检 · 最近 {report['days']} 天（北京时间）")
+    print(f"调用 {report['total_calls']} 次 · 错误 {report['error_calls']} 次 · "
+          f"预算截断 {report['budget_truncated_count']} 次")
+    print(f"检索空命中 {report['search_zero_hit_count']} 次（{report['search_zero_hit_rate']:.1%}）")
+    latency = report["latency_ms"]
+    print(f"耗时（毫秒） · P50 {latency['p50']:.1f} · P95 {latency['p95']:.1f} · "
+          f"最长 {latency['max']:.1f} · 平均 {latency['avg']:.1f}")
+    bursts = report["burst_windows"]
+    print(f"60 秒突刺（至少 5 次调用） · {bursts['count']} 段 · 单窗最高 {bursts['max_calls']} 次")
+    if report["by_tool"]:
+        print("工具调用")
+        for tool, stats in report["by_tool"].items():
+            print(f"  {tool} · {stats['count']} 次 · 平均 {stats['avg_latency_ms']:.1f} 毫秒")
+        modes = "，".join(f"{mode} {count} 次" for mode, count in report["by_mode"].items())
+        print(f"调用模式 · {modes}")
+        projects = report["by_project"]
+        top = [(name, count) for name, count in projects.items() if name][:10]
+        print("项目分布 · " + "，".join(f"{name} {count} 次" for name, count in [*top, ("未指定", projects.get("", 0))]))
+    if report["recent_calls"]:
+        print("最近调用")
+        for call in report["recent_calls"]:
+            status = " · 错误" if call["is_error"] else ""
+            preview = f" · {call['query_preview']}" if call["query_preview"] else ""
+            print(f"  {call['called_at'][:19].replace('T', ' ')} · {call['mode']} · "
+                  f"{call['project'] or '未指定'} · {call['latency_ms']:.1f} 毫秒 · "
+                  f"命中 {call['hit_count']} 条{status}{preview}")
+    return 0
 
 
 def _config_path(args: argparse.Namespace) -> tuple[Path, bool]:
@@ -370,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_ui_server(cfg, host=args.host, port=args.port, open_browser=not args.no_open)
         else:
             cfg = load_config(args.config, args.repo)
+            if args.command == "telemetry":
+                return _show_telemetry(cfg, args)
             if args.command in ("harvest", "dream"):
                 return _run_phase2(cfg, args)
             if args.command in ("weekly-dream", "monthly-dream"):
