@@ -31,7 +31,8 @@ from personal_memory.index import (
     transaction,
     upsert_document,
 )
-from personal_memory.index import search
+from personal_memory.index import graph_query, search
+from personal_memory.entity_meta import safe_label
 from personal_memory.index.embeddings import refresh_after_write
 from personal_memory.index.indexer import record_project_search_hits
 from personal_memory.index.links import get_document_links
@@ -175,6 +176,79 @@ def _append_with_budget(payload: dict[str, Any], key: str, item: dict, text_fiel
     return False
 
 
+def _append_context(payload, candidates, *, limit, extra_limit, cap, bootstrap=False, entities=None):
+    """基线只读。按完整证据、同卡实体、参与导航的次序试装，标志也计入增量。"""
+    ceiling = min(limit, _estimate_tokens(payload) + min(extra_limit, limit // 6))
+    result = payload
+    history = []
+    seen = {r['id'] for section in ('hits', 'recent_project_decisions', 'recent_highlights')
+            for r in payload.get(section, ())}
+    if payload.get('current_project'):
+        seen.add(payload['current_project']['id'])
+    clipped = False
+
+    def attempt(candidate):
+        nonlocal result, clipped
+        if _estimate_tokens(candidate) <= ceiling:
+            history.append(result)
+            result = candidate
+            return True
+        clipped = True
+        return False
+
+    labels = {}
+    for navigation in (False, True):
+        if navigation:
+            for i, row in enumerate(result.get('related_context', ())):
+                for key, value in labels.get(row['id'], {}).items():
+                    items = list(result['related_context'])
+                    items[i] = {**items[i], key: value}
+                    attempt({**result, 'related_context': items})
+        if navigation and entities:
+            for i, hit in enumerate(result.get('hits', ())):
+                if data := entities.get(hit['id']):
+                    hits = list(result['hits'])
+                    hits[i] = {**hit, 'entities': data}
+                    attempt({**result, 'hits': hits})
+        for item in candidates:
+            if (item.get('use') == 'participant_only') != navigation or item['id'] in seen:
+                continue
+            previous = result.get('related_context', [])
+            if len(previous) >= min(cap, 2):
+                break
+            if not navigation and item.get('snippet'):
+                labels[item['id']] = {k: item[k] for k in ('people', 'conversation_name') if k in item}
+                item = {k: v for k, v in item.items() if k not in labels[item['id']]}
+            if attempt({**result, 'related_context': [*previous, item]}):
+                seen.add(item['id'])
+    if clipped:
+        result = {**result, 'budget_truncated': True}
+        if bootstrap:
+            while True:
+                marked = {**result, 'truncated_sections': [*result['truncated_sections'], 'related_context']}
+                if _estimate_tokens(marked) <= ceiling:
+                    result = marked
+                    break
+                if not history:
+                    break
+                result = {**history.pop(), 'budget_truncated': True}
+    _require_budget(result, limit)
+    return result
+
+
+def _project_context(conn, name, now, query, cfg, *, target='', tier_filter='', mode='search'):
+    if not name or name in search.CONTAINERS:
+        return []
+    try:
+        rows = graph_query.project_context(conn, (name, target), now=now, terms=query,
+                                           tier_filter=tier_filter, mode=mode)
+        return [item.context(cfg.search.snippet_max_chars) for item in rows]
+    except sqlite3.OperationalError:
+        if not conn.in_transaction:
+            raise
+        return []
+
+
 def _safe_text(value: str) -> str:
     """统一清洗可展示或可写入的文本。"""
     return redact_text(value)[0]
@@ -256,8 +330,8 @@ def _recent_highlights(
     if decision_ids:
         exclude = f"AND id NOT IN ({','.join('?' for _ in decision_ids)})"
     rows = conn.execute(
-        f"""SELECT id, title, project, updated_at, rel_path FROM documents
-            WHERE bucket = 'episodic' AND status = 'active'
+        f"""SELECT id, title, project, updated_at, rel_path FROM documents d
+            WHERE bucket = 'episodic' AND status = 'active' AND {search.ORDINARY_SCOPE}
               AND julianday(updated_at) >= julianday(?) {exclude}
             ORDER BY (CASE WHEN salience >= 0.6 THEN 1 ELSE 0 END) DESC,
                      updated_at DESC, salience DESC, id ASC""",
@@ -398,7 +472,6 @@ def memory_bootstrap(
     cfg: AppConfig, cwd: str = "", project: str = "", include_projects: bool = True, project_only: bool = False,
 ) -> dict:
     """全量开场或在已有快照上只补当前项目卡和有效决定。"""
-    sync_index(cfg)
     explicit = normalize_project_name(project)
     project_name = explicit or infer_project_slug(cwd, cfg.workspace_root)
     payload = {
@@ -417,7 +490,7 @@ def memory_bootstrap(
     now = datetime.now(UTC)
     _require_budget(payload, limit)
 
-    with open_db(cfg) as conn, transaction(conn, immediate=False):
+    with search._search_snapshot(cfg) as conn:
         if not project_only:
             core = list_core_documents(conn)
             core.sort(key=lambda row: (_CORE_ORDER.get(row["rel_path"], len(_CORE_ORDER)), row["rel_path"]))
@@ -456,11 +529,11 @@ def memory_bootstrap(
             payload["resolved_project"] = _safe_text(decision_project)
             sources = project_sources(cfg, conn, project_name, resolved=decision_project)
             decisions = conn.execute(
-                """WITH scoped AS (
+                f"""WITH scoped AS (
                        SELECT id, title, salience, updated_at, summary, body, valid_until, supersedes_json,
                               project, bucket, rel_path, content_sha256, file_mtime_ns, julianday(updated_at) AS stamp,
-                              julianday(updated_at) >= julianday(?) AS recent FROM documents
-                       WHERE (project = ? OR id IN (SELECT value FROM json_each(?)))
+                              julianday(updated_at) >= julianday(?) AS recent FROM documents d
+                       WHERE (project = ? OR id IN (SELECT value FROM json_each(?))) AND {search.ORDINARY_SCOPE}
                          AND bucket IN ('episodic','inbox') AND status = 'active'
                    ) SELECT * FROM scoped WHERE bucket = 'episodic' OR recent
                    ORDER BY recent DESC, (bucket = 'inbox'), (recent AND supersedes_json != '[]') DESC,
@@ -485,6 +558,9 @@ def memory_bootstrap(
         if not project_only:
             decision_ids = [entry["id"] for entry in payload["recent_project_decisions"]]
             payload["recent_highlights"] = _recent_highlights(cfg, conn, decision_ids, now)
+        related = []
+        if current and not primary and current['project'] == project_name:
+            related = _project_context(conn, project_name, now, '', cfg, target=current['id'], mode='bootstrap')
 
     if include_projects and not project_only:
         seen = {_project_display_key(card_project)} if payload["current_project"] is not None else set()
@@ -499,7 +575,7 @@ def memory_bootstrap(
             entry = {"id": row["id"], "project": _safe_text(row["project"]), "summary": _project_impression(summary)}
             payload["active_projects"].append(entry)
     _fit_bootstrap(payload, limit)
-    return payload
+    return _append_context(payload, related, limit=limit, extra_limit=360, cap=2, bootstrap=True)
 
 
 def search_response(
@@ -519,20 +595,20 @@ def search_response(
         echo_limit = max(limit // 3, _estimate_tokens({**payload, "query": ""}))
         _clip_text(payload, payload, "query", echo_limit)
 
-    hits = search_memories(
-        cfg, query, top_k=cfg.search.default_top_k if top_k is None else top_k,
-        project=normalize_project_name(project), tier_filter=tier_filter,
-        only_archive=only_archive, exact_project=exact_project,
-    )
-    # 普通检索也能命中项目历史。一次只为命中的项目取边界，保留原始 match_offset。
-    projects = [hit.id for hit in hits if hit.bucket == "projects"]
-    histories = {}
-    if projects:
-        with open_db(cfg) as conn:
-            histories = dict(conn.execute(
-                "SELECT id, body FROM documents WHERE id IN (SELECT value FROM json_each(?)) AND instr(body, ?)",
-                (json.dumps(projects), _HISTORY_START),
-            ))
+    count = cfg.search.default_top_k if top_k is None else top_k
+    name = search.normalize_search_project(project)
+    topic = query.replace('\x00', ' ').strip()
+    if count <= 0 or not topic:
+        return payload
+    with search._search_snapshot(cfg) as conn:
+        hits = search_memories(cfg, query, top_k=count, project=name, tier_filter=tier_filter,
+                               only_archive=only_archive, exact_project=exact_project, snapshot=conn)
+        # 正文已由搜索在同一快照内取得，直接复用历史边界。
+        histories = {hit.id: hit.decision_text for hit in hits
+                     if hit.bucket == 'projects' and _HISTORY_START in hit.decision_text}
+        related = []
+        if not only_archive and exact_project and name:
+            related = _project_context(conn, name, datetime.now(CHINA_TZ), topic, cfg, tier_filter=tier_filter)
     for hit in hits:
         entry = hit.to_dict()
         if "source_projects" in entry:
@@ -545,6 +621,7 @@ def search_response(
         entry["snippet"] = snippet[:max(0, cfg.search.snippet_max_chars)]
         if not _append_with_budget(payload, "hits", entry, "snippet", limit):
             break
+    payload = _append_context(payload, related, limit=limit, extra_limit=280, cap=count)
     record_project_search_hits(cfg, (row["id"] for row in payload["hits"] if row["bucket"] == "projects"))
     return payload
 
@@ -614,7 +691,7 @@ def _episode_evidence(doc: MemoryDocument) -> dict[str, Any]:
         result = []
         for value in values:
             if (isinstance(value, str) and re.fullmatch(r"[\w-]{1,96}", value)
-                    and value == _safe_text(value) and value not in result):
+                    and safe_label(value, kind='id') and value not in result):
                 result.append(value)
                 if len(result) == 8:
                     break
@@ -627,6 +704,26 @@ def _episode_evidence(doc: MemoryDocument) -> dict[str, Any]:
         "source_status": "manual_correction" if kind == "manual_correction" else status,
         "evidence_kind": kind, "supersedes": safe_ids(doc.supersedes),
     }
+
+
+def _attach_read_entities(payload, conn, doc):
+    baseline = _estimate_tokens(payload)
+    if baseline >= _READ_MAX_TOKENS:
+        return
+    try:
+        data = graph_query.read_entities(conn, doc, now=datetime.now(CHINA_TZ))
+    except sqlite3.OperationalError:
+        if not conn.in_transaction:
+            raise
+        return
+    selected = {}
+    for key, values in data.items():
+        for value in values:
+            trial = {**selected, key: [*selected.get(key, []), value]}
+            if _estimate_tokens({**payload, 'entities': trial}) <= min(_READ_MAX_TOKENS, baseline + 240):
+                selected = trial
+    if selected:
+        payload['entities'] = selected
 
 
 def _attach_read_links(payload: dict, conn: sqlite3.Connection) -> None:
@@ -799,7 +896,9 @@ def _read_page(cfg: AppConfig, id_or_path: str, offset: int, written: dict[str, 
                     payload["source_ids_truncated"] = True
                 while payload["supersedes"] and _estimate_tokens(payload) > _READ_MAX_TOKENS:
                     payload["supersedes"].pop()
+            # 旧读页按字符分页，链接和实体只使用该页剩余的响应预算。
             _attach_read_links(payload, conn)
+            _attach_read_entities(payload, conn, doc)
             return payload
     raise FileNotFoundError(f"找不到记忆：{id_or_path}")
 

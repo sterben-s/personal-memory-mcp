@@ -187,6 +187,12 @@ memory_search(query="明天要寄一批新茶，帮我列清单", next_step="以
 
 简单任务、依据已充分的任务直接完成。搜索摘要有歧义、出现冲突或重要条件需要原话时才补读。主动入箱的明确变更可以在整理前被找到，以 `source_kind=explicit_note` 标明，仍需核实。已知要更正哪张旧卡时，经当次授权优先用 `memory_correct` 保留替代关系。临时选择只适用于本次。
 
+### 从项目找到沟通记录
+
+例如 `memory_search(query="交付样板", project="星桥展馆")`。即使 `hits` 为空，也请查看可选的 `related_context`。项目开场先排好正式决定，再用剩余预算补充近 14 天的沟通，最多两条，每个会话一条。明确搜索主题时也能找到较早的记录，带 `historical=true`。已认领的工作沟通只存一张卡，仍可用 `project="wechat-work"` 按来源查找。
+
+用 `subject="林岚"` 查询「参与项目」时，`participant_only` 仅说明这张卡涉及该名字。同名可能是不同人，`verify_context` 也要核对原句和日期。`memory_read` 在原有 `links` 之外可返回 `entities`，其中 `conversations[].id` 可以直接补读沟通卡。关联仅查一跳，不授予操作权限。
+
 ## MCP 工具速查
 
 | 工具 | 用途 |

@@ -9,7 +9,13 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
 
+from personal_memory.dream.routing import (
+    RETRACTION, EpisodeBinding, RouteContext, RouteError, aggregate_batch, bind_routes, literal_terms,
+    personal_turn, route_bytes, route_fields,
+)
+from personal_memory.entity_meta import safe_session
 from personal_memory.harvest.base import has_decision_signal, iter_harvest_user_turns, redact_fragment
+from personal_memory.wechat_privacy import clean_wechat_text
 from personal_memory.index.tokenizer import tokenize_text
 from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS, _clip_at_boundary
 from personal_memory.models import CHINA_TZ, MemoryDocument, normalize_project_name, validate_valid_until
@@ -88,9 +94,7 @@ class DreamSchemaError(DreamOutputError):
 
 def _redact(text: str) -> str:
     """复用收割脱敏器，覆盖手工收件箱、既有标题和模型输出。"""
-    from personal_memory.harvest.redactor import redact_text
-
-    return redact_text(text)[0]
+    return clean_wechat_text(text)
 
 
 def _occurrence_time(value: object) -> datetime | None:
@@ -109,11 +113,16 @@ def _fragment_time(doc: MemoryDocument) -> datetime | None:
     return _occurrence_time(doc.extra_meta.get("event_time")) or _occurrence_time(doc.created_at)
 
 
+def _clean_fragment(doc: MemoryDocument) -> str:
+    body = redact_fragment(doc.body)[0]
+    return clean_wechat_text(body) if doc.source_agent == 'wechat' else body
+
+
 def _prompt_fragment(doc: MemoryDocument) -> dict[str, str]:
     occurred = _fragment_time(doc)
     day = occurred.date().isoformat() if occurred is not None else "未知"
     fragment = {"event": f"[发生日期: {day}]", "id": _redact(doc.id), "title": _redact(doc.title),
-                "content": redact_fragment(doc.body)[0]}
+                "content": _clean_fragment(doc)}
     if doc.valid_until:
         fragment["valid_until"] = doc.valid_until
     return fragment
@@ -137,13 +146,13 @@ def _sample_utterances(rows: list[dict[str, str]], limit: int) -> list[dict[str,
     return rows
 
 
-def _user_utterances(fragments: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
+def _user_utterances(fragments: Sequence[Mapping[str, str]], wechat_ids: set[str]) -> list[dict[str, str]]:
     """先按片、再按批选取证据，最后才压缩单轮，避免漏掉末尾翻案。"""
     result: list[dict[str, str]] = []
     for fragment in fragments:
         rows = []
         for _, turn, trusted in iter_harvest_user_turns(fragment["content"]):
-            if not trusted:
+            if not trusted or (fragment['id'] in wechat_ids and not personal_turn(turn)):
                 continue
             cleaned = _SYSTEM_INJECTED_BLOCK.sub(" ", turn)
             content = " ".join(_redact(cleaned).split())
@@ -199,7 +208,7 @@ def _active_memory_context(
 
 def build_user_prompt(
     project: str, fragments: Sequence[MemoryDocument], active_memories: Sequence[Mapping[str, str]],
-    *, confirmed_core: Mapping[str, str] | None = None,
+    *, confirmed_core: Mapping[str, str] | None = None, known_projects: Sequence[dict] = (),
 ) -> str:
     """序列化完整碎片、用户原话以及定长的记忆背景。"""
     prompt_fragments = [_prompt_fragment(doc) for doc in fragments]
@@ -213,12 +222,16 @@ def build_user_prompt(
     fragment_days = {occurred.date() for doc in fragments if (occurred := _fragment_time(doc)) is not None}
     payload: dict[str, Any] = {
         "project": _redact(project),
-        "user_utterances": _user_utterances(prompt_fragments),
+        "user_utterances": _user_utterances(prompt_fragments, {_redact(d.id) for d in fragments if d.source_agent == 'wechat'}),
         "active_memories": _active_memory_context(active_memories, fragment_days, prompt_fragments),
         "fragments": prompt_fragments,
     }
     if any(doc.source_agent == "wechat" for doc in fragments):
         payload["wechat_guidance"] = _WECHAT_GUIDANCE
+        if project == 'wechat-work':
+            payload['wechat_guidance'] += '微信工作聚合原片禁更新项目、替代和关联，三个数组留空。'
+    if known_projects and aggregate_batch(project, fragments) and len(known_projects) <= 12 and route_bytes(known_projects) <= 2048:
+        payload.update(route_fields(known_projects))
     if confirmed_core:
         payload["confirmed_core"] = {
             _redact(name): _clip_at_boundary(_redact(body), CORE_SUMMARY_MAX_CHARS)
@@ -315,7 +328,11 @@ def _has_open_final_quote(content: str) -> bool:
 
 
 def _memory_item(item: Mapping[str, Any], *, episodic: bool, scoped_project: str) -> dict[str, Any]:
-    title = _text(item, "title", single_line=True, limit=30)
+    if episodic and scoped_project == 'wechat-work':
+        # 项目身份可能含连续空格，不能把模型给出的另一名称折叠成目录中的名称。
+        title = _text(item, 'title', limit=30).partition('\n')[0]
+    else:
+        title = _text(item, 'title', single_line=True, limit=30)
     content = _text(item, "content")
     if not title or not content:
         raise DreamSchemaError("title 和 content 必须为非空字符串。")
@@ -427,7 +444,7 @@ _CONDITIONAL = re.compile(
     r"只有|仅当|只在|才(?!能[力型]|华|料|艺)|除非|平时|例外|仅限|否则|有时|并非|不一定|不总是|"
     r"如果|假如|要是|的时候|情况下|其余|其他时间|取决于"
 )
-_RETRACTION = re.compile(r"别记|不要记|忘掉|撤回|作废|前面.{0,8}不算|说错|改口|收回|刚才.{0,12}错|更正一下|取消上")
+_RETRACTION = RETRACTION
 _TECHNICAL_DEFAULT = re.compile(
     r"默认(?:端口|参数|配置|设置|值|路径|目录|文件名|地址|选项|字段|超时|编码|模式|开关|版本|大小|语言|格式|阈值)"
     r"|(?:端口|参数|配置|字段|路径|选项|开关|系统|程序|接口|协议|服务器|客户端)默认"
@@ -437,12 +454,14 @@ _TECHNICAL_DEFAULT = re.compile(
 def _literal_turns(doc: MemoryDocument) -> set[str]:
     if doc.extra_meta.get("kind") not in ("harvest_chunk", "backfill_chunk"):
         return set()
-    body = redact_fragment(doc.body)[0]
+    body = _clean_fragment(doc)
     return {" ".join(_redact(turn).split()) for _, turn, trusted in iter_harvest_user_turns(body)
-            if trusted and turn.strip() and not _SYSTEM_INJECTED_BLOCK.search(turn)}
+            if trusted and turn.strip() and not _SYSTEM_INJECTED_BLOCK.search(turn)
+            and (doc.source_agent != 'wechat' or personal_turn(turn))}
 
 
-def bind_evidence(result: dict[str, Any], fragments: Sequence[MemoryDocument]) -> None:
+def bind_evidence(result: dict[str, Any], fragments: Sequence[MemoryDocument], *,
+                  routes: RouteContext | None = None) -> tuple[EpisodeBinding, ...]:
     """在同一批原片还可核对时校验。校验失败由调用方保留整批，不制造缺来源的半成品。"""
     docs = {doc.id: doc for doc in fragments}
     turns = {ref: _literal_turns(doc) for ref, doc in docs.items()}
@@ -470,6 +489,8 @@ def bind_evidence(result: dict[str, Any], fragments: Sequence[MemoryDocument]) -
         if _DEFAULT_CLAIM.search(_TECHNICAL_DEFAULT.sub("", text)):
             if any(disputed(ref) for ref in refs):
                 raise DreamSchemaError("同一会话存在撤回，不能据此归纳偏好。")
+            if any(docs[ref].source_agent == 'wechat' for ref in refs):
+                raise DreamSchemaError('微信沟通不能作为默认偏好的摘要依据。')
             statements = [t for ref in refs for t in turns[ref]]
             if not statements or any(_CONDITIONAL.search(t) or _UNSAFE_GENERALIZATION.search(t)
                                      or _UNCERTAIN.search(t) for t in statements):
@@ -494,9 +515,10 @@ def bind_evidence(result: dict[str, Any], fragments: Sequence[MemoryDocument]) -
             # 避免另一句未经核实的模型标题盖过原话。
             item["title"] = "用户原话" if len(content) > 30 else content
             item["tags"] = []
-        elif kind == "summary":
+            item['_literal_quote'] = True
+        else:
             guard_summary([item["title"], content, *item["tags"]], refs)
-            if _ONE_OFF.search(content) or _UNSAFE_GENERALIZATION.search(content):
+            if kind == 'summary' and (_ONE_OFF.search(content) or _UNSAFE_GENERALIZATION.search(content)):
                 kind = "temporary"
         if item["supersedes_ids"] and any(_UNSAFE_GENERALIZATION.search(t)
                                            for ref in refs for t in turns[ref]):
@@ -524,7 +546,7 @@ def bind_evidence(result: dict[str, Any], fragments: Sequence[MemoryDocument]) -
             quote = " ".join(text.split())
             if (disputed(ref) or quote not in turns[ref] or "我" not in quote or len(quote) > 400 or _ONE_OFF.search(quote)
                     or _UNSAFE_GENERALIZATION.search(quote) or _CONDITIONAL.search(quote)
-                    or _UNCERTAIN.search(quote)):
+                    or _UNCERTAIN.search(quote) or (docs[ref].source_agent == 'wechat' and not safe_session(session))):
                 # 日梦阶段只收无歧义的正向直接表态。条件偏好保留原句，留待专项归纳。
                 raise DreamSchemaError("核心依据须为可核对的完整用户表态，不能使用临时要求。")
             sessions.add(session.strip())
@@ -536,10 +558,21 @@ def bind_evidence(result: dict[str, Any], fragments: Sequence[MemoryDocument]) -
         if _UNIVERSAL.search(claim) and any(_CONDITIONAL.search(q) or not _UNIVERSAL.search(q) for q in quotes):
             raise DreamSchemaError("不能把有条件的表态归纳成绝对偏好。")
         proposal["reason"] += "（待人工核实的用户原话：" + "、".join(evidence) + "）"
+    try:
+        return bind_routes(result, fragments, routes=routes)
+    except RouteError as exc:
+        raise DreamSchemaError(str(exc)) from None
+
+
+_RESERVED = frozenset(('people', 'source_projects', 'wechat_scope', 'conversation_name', 'wechat_contact',
+                       'route_card_id', 'session_id', 'session_group', 'source_agent', 'event_time', 'source_kind',
+                       'event_time_estimated', 'wechat_context', 'known_projects', 'target_project', 'extra_meta',
+                       'supersedes', 'project_id', 'card_id', 'rel_path'))
 
 
 def parse_dream_output(
     raw: str | Mapping[str, Any], *, scoped_project: str = "", batch_ids: Sequence[str] | None = None,
+    routes: RouteContext | None = None,
 ) -> dict[str, Any]:
     """兼容完整 JSON 围栏，严格校验结构及调用方提供的原始项目归属。"""
     scoped_project = normalize_project_name(scoped_project)
@@ -553,6 +586,11 @@ def parse_dream_output(
         raise DreamSchemaError("做梦响应不是有效的 JSON 对象。") from None
     if not isinstance(data, Mapping) or any(not isinstance(data.get(key), list) for key in _GROUPS):
         raise DreamSchemaError("做梦响应缺少规定的数组字段。")
+    if _RESERVED.intersection(data) or any(k in data for k in ('project', 'route_ref', 'related_ids', 'supersedes_ids')):
+        raise DreamSchemaError('响应顶层含保留字段。')
+    aggregate = bool(routes and routes.scope == 'work_aggregate' and scoped_project == 'wechat-work')
+    if aggregate and data['project_updates']:
+        raise DreamSchemaError('工作聚合批不能更新项目。')
     discarded = data.get("discarded_count")
     if type(discarded) is not int or discarded < 0:
         raise DreamSchemaError("做梦响应的 discarded_count 必须是非负整数。")
@@ -572,6 +610,9 @@ def parse_dream_output(
             try:
                 if not isinstance(item, Mapping):
                     raise DreamSchemaError("条目必须为对象。")
+                if (_RESERVED.intersection(item) or (key != 'episodic_items' and
+                        any(k in item for k in ('route_ref', 'related_ids', 'supersedes_ids')))):
+                    raise DreamSchemaError('产物含保留字段。')
                 if key == "core_proposals":
                     normalized = _proposal(item)
                     if "user_quotes" in item:
@@ -581,6 +622,17 @@ def parse_dream_output(
                         normalized["user_quotes"] = quotes
                 else:
                     normalized = _memory_item(item, episodic=key == "episodic_items", scoped_project=scoped_project)
+                if key == 'episodic_items':
+                    if aggregate and routes.visible:
+                        # 仅用于本地逐字核对，不把脱敏、清理或截断后出现的同名当作证据。
+                        normalized['_route_terms'] = literal_terms(routes.catalog, item['title'] + '\n' + item['content'])
+                    if aggregate and (normalized['supersedes_ids'] or normalized.get('related_ids')):
+                        raise DreamSchemaError('工作聚合批不能替代或关联记忆。')
+                    if 'route_ref' in item:
+                        ref = item['route_ref']
+                        if not aggregate or not isinstance(ref, str) or (ref and ref not in routes.visible):
+                            raise DreamSchemaError('项目建议不在本批可见目录内。')
+                        normalized['route_ref'] = ref
                 if key == "episodic_items" and "evidence_kind" in item:
                     kind = item["evidence_kind"]
                     if kind not in ("summary", "inference", "temporary", "user_quote"):

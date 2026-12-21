@@ -39,6 +39,33 @@ _ACTIVE_FILTER = "(d.bucket IN ('core', 'projects', 'episodic', 'daily', 'inbox'
 _ARCHIVE_FILTER = "d.bucket = 'archive'"
 _LOG = logging.getLogger(__name__)
 
+# 所有召回路共用，必须在各自的候选截取之前应用。旧容器可能保留原大小写且没有微信元数据。
+CONTAINERS = ('wechat-work', 'wechat-personal')
+OUTSIDE_CONTAINERS = "d.project COLLATE NOCASE NOT IN ('wechat-work','wechat-personal')"
+ORDINARY_SCOPE = f"""(d.bucket NOT IN ('episodic','inbox') OR (
+    {OUTSIDE_CONTAINERS} AND d.source_agent <> 'wechat' AND NOT EXISTS (
+        SELECT 1 FROM entity_links wx WHERE wx.doc_id=d.id AND wx.kind='project' AND wx.channel<>'ordinary'
+    )))"""
+
+# 来源反查和按人反查都须核对仍然存在的唯一目标。不能用正文 Wiki 引用补路由。
+ROUTED_SCOPE = """(d.bucket='episodic' AND d.status='active' AND NOT memory_expired(d.valid_until)
+    AND EXISTS (SELECT 1 FROM entity_links s WHERE s.doc_id=d.id AND s.kind='source_project'
+                AND s.entity_key='wechat-work' AND s.channel='work_routed')
+    AND EXISTS (SELECT 1 FROM document_links l JOIN documents p ON p.id=l.dst_id
+                JOIN entity_links pe ON pe.doc_id=p.id AND pe.kind='project' AND pe.entity_key=p.project
+                WHERE l.src_id=d.id AND l.link_type='related' AND p.bucket='projects'
+                  AND p.project=d.project AND p.status='active' AND p.tier<>'cold' AND NOT memory_expired(p.valid_until)
+                  AND NOT EXISTS (SELECT 1 FROM documents other INDEXED BY idx_docs_project
+                                  WHERE other.project=p.project AND other.bucket='projects'
+                                    AND other.status='active' AND other.id<>p.id)))"""
+
+
+def normalize_search_project(project: str) -> str:
+    """仅微信保留容器名忽略大小写，业务项目沿用精确身份。"""
+    name = normalize_project_name(project)
+    folded = name.casefold()
+    return folded if folded in CONTAINERS else name
+
 
 def _semantic_rows(
     conn: sqlite3.Connection, cfg: AppConfig, query: str, scope: str, params: tuple[str, ...], limit: int,
@@ -446,21 +473,6 @@ def resolve_project_alias(cfg: AppConfig, conn: sqlite3.Connection, project: str
     return None
 
 
-@lru_cache(maxsize=1024)
-def _read_sources(root: Path, rel: str, digest: str) -> tuple[str, ...]:
-    """按当前索引的内容指纹缓存来源，Markdown 改写后自动失效。"""
-    path = root / rel
-    if path.resolve() != path or not path.is_relative_to(root / "episodic"):
-        return ()
-    doc, actual = parse_markdown_file(path, rel, "episodic")
-    if digest != actual:
-        raise ValueError("合并卡已变化，等待下一次索引同步。")
-    sources = doc.extra_meta.get("source_projects")
-    if not isinstance(sources, list) or not all(isinstance(s, str) and s.strip() for s in sources):
-        return ()
-    return tuple(sorted(set(sources)))
-
-
 def project_sources(cfg: AppConfig, conn: sqlite3.Connection, project: str, *,
                     resolved: str | None = None) -> dict[str, tuple[str, ...]]:
     """保留原名命中，仅在普通项目过滤允许回退时兼容旧 slug。"""
@@ -468,22 +480,16 @@ def project_sources(cfg: AppConfig, conn: sqlite3.Connection, project: str, *,
     if not name:
         return {}
     names = {name, resolved if resolved is not None else resolve_project_filter(conn, name)}
-    rows = conn.execute("""WITH candidates AS (
-            SELECT id, rel_path, content_sha256, updated_at,
-                   (supersedes_json != '[]' OR source_agent = 'monthly-dream') AS merged
-            FROM documents WHERE bucket = 'episodic' AND status = 'active' AND project = ''
-        ) SELECT * FROM candidates WHERE merged
-          UNION ALL SELECT * FROM (SELECT * FROM candidates WHERE NOT merged ORDER BY updated_at DESC, id LIMIT 32)""")
-    root = cfg.memory_repo.resolve()
-    matches = {}
-    for row in rows:
-        try:
-            sources = _read_sources(root, row["rel_path"], row["content_sha256"])
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if not names.isdisjoint(sources):
-            matches[row["id"]] = sources
-    return matches
+    rows = conn.execute("""SELECT s.doc_id, s.entity_key FROM entity_links s WHERE s.kind='source_project'
+        AND s.doc_id IN (SELECT e.doc_id FROM entity_links e INDEXED BY idx_entity_lookup
+                         CROSS JOIN documents d ON d.id=e.doc_id
+                         WHERE e.kind='source_project' AND e.entity_key IN (SELECT value FROM json_each(?))
+                         AND d.project='' AND d.bucket='episodic' AND d.status='active')
+        ORDER BY s.doc_id,s.entity_key""", (json.dumps(sorted(names)),))
+    matches: dict[str, list[str]] = {}
+    for key, source in rows:
+        matches.setdefault(key, []).append(source)
+    return {key: tuple(values) for key, values in matches.items()}
 
 
 @contextmanager
@@ -507,10 +513,13 @@ def search_memories(
     bucket: str = "",
     exact_project: bool = False,
     embedding_backend: embeddings.EmbeddingBackend | None = None,
+    snapshot: sqlite3.Connection | None = None,
     activation_snapshot: sqlite3.Connection | None = None,
     subject_pattern: re.Pattern[str] | None = None,
 ) -> list[SearchHit]:
     """同步索引后融合词法与可选的语义召回，并保留原业务排序。"""
+    if snapshot is not None and activation_snapshot is not None:
+        raise ValueError('普通检索和前瞻检索不能同时指定快照。')
     query = query.replace("\x00", " ").strip()
     if not query or top_k <= 0:
         return []
@@ -540,7 +549,17 @@ def search_memories(
     rank = "bm25(documents_fts, 0.0, 5.0, 3.0, 1.0)"
     long_query = sum(not c.isspace() for c in query) >= 3
     limit = top_k * 4
-    with (_search_snapshot(cfg) if activation_snapshot is None else nullcontext(activation_snapshot)) as conn:
+    existing = activation_snapshot if activation_snapshot is not None else snapshot
+    requested = normalize_search_project(project) if exact_project else ''
+    container = requested in CONTAINERS
+    if activation_snapshot is not None and container:
+        # 显式容器只核验本地活跃情景正文，旧卡可能没有渠道边。先排除原片再分配候选名额。
+        scope += " AND d.bucket='episodic' AND d.status='active' AND d.tier<>'cold' AND d.project=? COLLATE NOCASE"
+        params += (requested,)
+        project = requested
+    elif not only_archive and (activation_snapshot is not None or (requested and not container)):
+        scope += f' AND {ORDINARY_SCOPE}'
+    with (_search_snapshot(cfg) if existing is None else nullcontext(existing)) as conn:
         sources = {}
         if activation_snapshot is not None:
             # 项目时间线含已作废的历史标题与正文。先验现况，再分配各路候选名额。
@@ -552,8 +571,7 @@ def search_memories(
 
             conn.create_function("activation_current", 1, matches_current, deterministic=True)
             scope += " AND (d.bucket != 'projects' OR activation_current(d.body))"
-        if project and exact_project:
-            requested = normalize_project_name(project)
+        if project and exact_project and not (activation_snapshot is not None and container):
             project = resolve_project_filter(conn, requested, active_cards_only=(bucket == "projects"))
             if project:
                 if not only_archive and bucket in ("", "episodic"):
@@ -563,11 +581,13 @@ def search_memories(
                     primary = resolve_project_alias(cfg, conn, requested)
                     if primary is not None:
                         extra_ids.append(primary["id"])
-                scope += " AND (d.project = ?"
+                scope += " AND (d.project = ? COLLATE NOCASE" if container else " AND (d.project = ?"
                 params += (project,)
                 if extra_ids:
                     scope += " OR d.id IN (SELECT value FROM json_each(?))"
                     params += (json.dumps(extra_ids),)
+                if requested == 'wechat-work' and not only_archive and activation_snapshot is None:
+                    scope += f' OR {ROUTED_SCOPE}'
                 scope += ")"
         now = datetime.now(CHINA_TZ)
         conn.create_function("memory_expired", 1, lambda deadline: is_expired(deadline, now), deterministic=True)
@@ -640,7 +660,9 @@ def search_memories(
                 score=score, snippet=snippet, hit_count=row["hit_count"], tags=tags,
                 valid_until=row["valid_until"] or "", is_expired=bool(row["is_expired"]),
                 matched_excerpt=excerpt, match_offset=offset, match_reason=reason, updated_at=row["updated_at"],
-                source_projects=sources.get(row["id"], ()),
+                source_projects=sources.get(row["id"], ('wechat-work',) if requested == 'wechat-work'
+                                            and row['project'].casefold() != project and row['bucket'] == 'episodic'
+                                            and not only_archive else ()),
                 similarity=similarities.get(row["id"]), file_mtime_ns=row["file_mtime_ns"],
                 source_kind="explicit_note" if explicit else "", manual_correction=row["id"] in corrections,
                 topic_anchor=topic_anchor, decision_text=body,

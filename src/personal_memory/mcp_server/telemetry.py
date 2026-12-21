@@ -13,7 +13,6 @@ from threading import Lock, Timer
 from typing import Any
 
 from personal_memory.config import AppConfig
-from personal_memory.harvest.redactor import redact_text
 from personal_memory.index.db import open_db, transaction
 from personal_memory.models import CHINA_TZ
 
@@ -67,8 +66,10 @@ _flush_scheduled = False
 def _safe_excerpt(value: object, limit: int) -> str:
     if not isinstance(value, str):
         return ""
-    redacted = redact_text(value[:240])[0]
-    # 粗裁可能截掉私钥结束标记，仍须遮蔽余下片段。
+    from personal_memory.wechat_privacy import clean_wechat_text
+
+    # 必须先完整识别账号与凭据，避免预览边界截掉识别所需的后缀。
+    redacted = clean_wechat_text(value)
     redacted = _PRIVATE_KEY_TAIL.sub("[REDACTED:PRIVATE_KEY]", redacted)
     redacted = _PREVIEW_SENSITIVE.sub(lambda match: f"[REDACTED:{match.lastgroup}]", redacted)
     # 体检单直接打印预览，先去掉控制字符和换行。

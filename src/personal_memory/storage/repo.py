@@ -423,7 +423,7 @@ def _record_sources(doc: MemoryDocument, content: str, ids: list[str] | None) ->
 
 def upsert_daily_digest_with_bytes(
     repo_root: Path, day_str: str, project: str, summary: str, source_agent: str = "dream",
-    *, source_ids: list[str] | None = None,
+    *, source_ids: list[str] | None = None, wechat_context: bool = False,
 ) -> tuple[MemoryDocument, Path, bytes]:
     """按发生日及项目合并日志，调用方负责串行化同日写入。"""
     from personal_memory.harvest.redactor import redact_text
@@ -456,6 +456,9 @@ def upsert_daily_digest_with_bytes(
             extra_meta={"kind": "daily_digest"},
         )
 
+    if wechat_context:
+        # 同日混合日志后续即使追加普通项目，也不能重新进入周期证据。
+        doc.extra_meta['wechat_context'] = True
     _record_sources(doc, label + "\n" + content, source_ids)
     preamble, *sections = re.split(r"(?m)^## ([^\n]+)(?:\n|$)", doc.body)
     for index in range(0, len(sections), 2):

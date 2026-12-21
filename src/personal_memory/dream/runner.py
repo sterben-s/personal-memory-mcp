@@ -26,13 +26,19 @@ from personal_memory.dream.llm_client import (
 from personal_memory.dream.lock import DreamLock, DreamLockError
 from personal_memory.dream.prompts import (
     SYSTEM_PROMPT, DreamOutputError, DreamSchemaError, _fragment_time, _occurrence_time,
-    bind_evidence, build_user_prompt, parse_dream_output,
+    bind_evidence, build_user_prompt, parse_dream_output, redact_user_prompt,
 )
+from personal_memory.dream.routing import (
+    EpisodeBinding, RouteCatalog, RouteContext, RouteError, build_catalog, check_project_updates,
+    recheck_routes, route_bytes, select_routes,
+)
+from personal_memory.entity_meta import is_wechat_context, safe_people
+from personal_memory.wechat_privacy import clean_wechat_text
 from personal_memory.harvest.base import is_opaque_claude_project
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index import delete_document, open_db, sync_index, transaction, upsert_document
 from personal_memory.index.embeddings import sync_embeddings_best_effort
-from personal_memory.models import CHINA_TZ, MemoryDocument, now_iso
+from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, now_iso
 from personal_memory.storage.git_ops import GitSnapshotConflictError, git_commit_paths, git_worktree_status
 from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file, serialize_document, sha256_text
 from personal_memory.storage.repo import (
@@ -82,6 +88,7 @@ class _Batch:
     prompt: str
     input_tokens: int
     backfill: bool
+    routes: RouteContext | None = None
 
 
 def _is_backfill(doc: MemoryDocument) -> bool:
@@ -97,25 +104,26 @@ def _report_bad_fragment(report: dict[str, Any], rel: str, error: BaseException 
         cause = "编码不是有效 UTF-8" if isinstance(error, UnicodeDecodeError) else "读取失败"
         if pending:
             report["unreadable_pending"] += 1
-    path = redact_text(rel)[0]
+    path = clean_wechat_text(rel)
     reason = f"收件箱原片{cause}，已保留，待人工处理。"
     _mark_partial(report, f"{path}：{reason}")
     report["failed_batches"].append({
         "queue": "pending" if pending else "backfill", "reason": reason,
-        "sources": [redact_text(doc.rel_path)[0] for doc, _ in fragments] or [path],
+        "sources": [clean_wechat_text(doc.rel_path) for doc, _ in fragments] or [path],
     })
 
 
 def _load_inputs(
     cfg: AppConfig, report: dict[str, Any], *, include_backfill: bool,
-    previous: dict[tuple[str, str], MemoryDocument],
-) -> tuple[_Groups, _Groups, dict[str, dict[str, MemoryDocument]], dict[str, str]]:
+    previous: dict[tuple[str, str], MemoryDocument], now: datetime, harvest_preview: Any = None,
+) -> tuple[_Groups, _Groups, dict[str, dict[str, MemoryDocument]], dict[str, str], RouteCatalog]:
     """读取即时与历史队列，并单独收集不允许替代的已确认核心正文。"""
     groups: _Groups = defaultdict(list)
     history: _Groups = defaultdict(list)
     active: dict[str, dict[str, MemoryDocument]] = defaultdict(dict)
     confirmed_core: dict[str, str] = {}
     project_cards: set[str] = set()
+    originals: list[_Fragment] = []
     inbox: list[tuple[MemoryDocument, str]] = []
     workspace_name = cfg.workspace_root.name.casefold()
     repo = cfg.memory_repo.resolve()
@@ -142,8 +150,10 @@ def _load_inputs(
             if bucket == "inbox":
                 _report_bad_fragment(report, rel_path)
             continue
-        if bucket == "projects" and doc.project:
-            project_cards.add(doc.project)
+        if bucket == 'projects':
+            originals.append((doc, digest))
+            if doc.project:
+                project_cards.add(doc.project)
         if doc.status != "active":
             if bucket == "episodic" and doc.status == "superseded":
                 previous[(doc.project, doc.id)] = doc
@@ -171,7 +181,15 @@ def _load_inputs(
                 history[project].append((doc, digest))
         else:
             groups[project].append((doc, digest))
-    return groups, history, active, confirmed_core
+    wechat = cfg.harvest.wechat
+    excluded = {wechat.work_project.strip(), wechat.personal_project.strip()}
+    excluded.update(name for name in project_cards if name.casefold() == workspace_name)
+    _add_preview_chunks(groups, harvest_preview, history if include_backfill else None)
+    work = chain(groups.get('wechat-work', ()), history.get('wechat-work', ()))
+    enabled = any(doc.source_agent == 'wechat' and doc.extra_meta.get('wechat_scope') == 'work_aggregate'
+                  for doc, _ in work)
+    catalog = build_catalog(originals if enabled else (), now=now, excluded=excluded, repo=repo)
+    return groups, history, active, confirmed_core, catalog
 
 
 def _snapshot(path: Path) -> bytes | None:
@@ -247,6 +265,7 @@ def _apply_batch(
     expected_blobs: dict[str, bytes | None],
     visible_ids: set[str],
     report: dict[str, Any],
+    *, bindings: tuple[EpisodeBinding, ...], routes: RouteContext | None,
 ) -> tuple[dict[str, list[str]], list[MemoryDocument]]:
     """完成整批写入后冻结快照版本，普通写入异常时恢复已改文件。"""
     repo = cfg.memory_repo.resolve()
@@ -334,6 +353,16 @@ def _apply_batch(
                     raise _UnreadableFragment(note.rel_path) from exc
                 source_blobs[note.rel_path] = source
 
+            # 原片摘要已复核，先校验全部项目更新，避免在后续条目被拒前写入日报或主卡。
+            try:
+                check_project_updates(response['project_updates'], {doc.id: doc for doc, _ in fragments}, project)
+            except RouteError as exc:
+                raise DreamSchemaError(str(exc)) from None
+            try:
+                recheck_routes(repo, bindings, routes, now=now, protected=dirty_before, expected_blobs=expected_blobs)
+            except (ValueError, OSError) as exc:
+                raise _DirtyDreamPath from exc
+
             if summary := response["daily_summary"]:
                 day = (first_event or now).date().isoformat()
                 rel = f"daily/{day}.md"
@@ -344,7 +373,8 @@ def _apply_batch(
                 if rel in expected_blobs and expected_blobs[rel] != before:
                     raise _DirtyDreamPath
                 _, _, written = upsert_daily_digest_with_bytes(
-                    repo, day, project, summary, source_ids=response["summary_source_ids"],
+                    repo, day, clean_wechat_text(project), summary, source_ids=response["summary_source_ids"],
+                    wechat_context=any(doc.source_agent == 'wechat' for doc, _ in fragments),
                 )
                 blobs[rel] = written
                 undo.callback(_restore_owned, path, before, blobs, rel)
@@ -396,11 +426,13 @@ def _apply_batch(
                     current, _ = parse_markdown_file(_repo_path(repo, old.rel_path), old.rel_path, old.bucket)
                 except FileNotFoundError:
                     continue
-                if current.id == ref and not current.extra_meta.get("frontmatter_error"):
+                if (current.id == ref and current.project == old.project == project and current.status == 'active'
+                        and not is_expired(current.valid_until, now) and not current.extra_meta.get('frontmatter_error')
+                        and not (current.bucket == 'episodic' and is_wechat_context(current))):
                     valid_related.add(ref)
             replacements: dict[str, tuple[MemoryDocument, str]] = {}
-            for item in response["episodic_items"]:
-                target_project = project or item["project"]
+            for item, binding in zip(response['episodic_items'], bindings, strict=True):
+                target_project = binding.target_project
                 ids = []
                 when = source_time(item)
                 if repeats_corrected_version(item, target_project, when):
@@ -416,8 +448,9 @@ def _apply_batch(
                         current, digest = parse_markdown_file(_repo_path(repo, old.rel_path), old.rel_path, old.bucket)
                     except FileNotFoundError:
                         continue
-                    if (current.id != doc_id or current.project != project or current.status != "active"
-                            or current.extra_meta.get("frontmatter_error")):
+                    if (current.id != doc_id or not current.project == old.project == target_project
+                            or current.status != 'active' or is_expired(current.valid_until, now)
+                            or is_wechat_context(current) or current.extra_meta.get('frontmatter_error')):
                         continue
                     if newer_correction(current, when):
                         raise _DirtyDreamPath
@@ -431,12 +464,17 @@ def _apply_batch(
                     ids.append(doc_id)
                 extra_meta = {"source_ids": item["source_ids"], "evidence_kind": item["evidence_kind"]}
                 if backfill:
-                    extra_meta.update(source_kind="backfill", event_time=historical_at)
+                    extra_meta['source_kind'] = 'backfill'
+                    if not binding.extra_meta:
+                        extra_meta['event_time'] = historical_at
+                extra_meta.update({k: list(v) if isinstance(v, tuple) else v for k, v in binding.extra_meta.items()})
+                related = list(binding.related_ids) if binding.routed else [
+                    ref for ref in binding.related_ids if target_project == project and ref in valid_related]
                 note, path, written = write_episodic_note_with_bytes(
                     repo, item["title"], item["content"], project=target_project, source_agent="dream",
                     salience=item["salience"], tags=item["tags"], supersedes=ids,
                     timestamp=historical_at or timestamp, valid_until=item["valid_until"],
-                    related_ids=[ref for ref in item.get("related_ids", []) if ref in valid_related],
+                    related_ids=related,
                     extra_meta=extra_meta,
                 )
                 undo.callback(_restore_owned, path, None, blobs, note.rel_path)
@@ -613,7 +651,11 @@ def _add_preview_chunks(groups: _Groups, chunks: Any, history: _Groups | None) -
             project=project if isinstance(project, str) else "",
             source_agent=source_agent if isinstance(source_agent, str) else "manual",
         )
-        doc.extra_meta = {key: item[key] for key in ("event_time", "kind") if key in item}
+        doc.extra_meta = {key: item[key] for key in ('event_time', 'kind', 'session_id', 'event_time_estimated',
+                                                    'wechat_scope', 'conversation_name') if key in item}
+        if doc.source_agent == 'wechat':
+            doc.extra_meta['people'] = list(safe_people(item.get('people')))
+            doc.body = clean_wechat_text(doc.body)
         destination = history if _is_backfill(doc) else groups
         if destination is not None:
             destination.setdefault(doc.project, []).append((doc, ""))
@@ -625,13 +667,31 @@ def _candidate(doc: MemoryDocument) -> dict[str, str]:
 
 def _make_batch(
     project: str, fragments: tuple[_Fragment, ...], known: list[dict[str, str]], core: Mapping[str, str],
+    *, catalog: RouteCatalog | None = None, limit: int | None = None,
 ) -> _Batch:
-    prompt = build_user_prompt(project, [doc for doc, _ in fragments], known, confirmed_core=core)
-    return _Batch(project, fragments, prompt, estimate_prompt_tokens(SYSTEM_PROMPT, prompt), _is_backfill(fragments[0][0]))
+    docs = [doc for doc, _ in fragments]
+    baseline = redact_user_prompt(build_user_prompt(project, docs, known, confirmed_core=core))
+    budget = _batch_token_limit(project, limit if limit is not None else _MAX_BATCH_TOKENS)
+    routes = select_routes(catalog, docs, project=project)
+    prompt = baseline
+    while routes.visible:
+        rows = routes.rows
+        trial = redact_user_prompt(build_user_prompt(project, docs, known, confirmed_core=core, known_projects=rows))
+        actual = json.loads(trial).get('known_projects', [])
+        if actual != rows:
+            routes = routes.subset(row['ref'] for row in rows if row in actual)
+            continue
+        if (len(trial.encode()) - len(baseline.encode()) <= 2048
+                and estimate_prompt_tokens(SYSTEM_PROMPT, trial) + _MIN_COMPLETION_TOKENS <= budget):
+            prompt = trial
+            break
+        routes = routes.subset(list(routes.visible)[:-1])
+    return _Batch(project, fragments, prompt, estimate_prompt_tokens(SYSTEM_PROMPT, prompt), _is_backfill(docs[0]), routes)
 
 
 def _project_batches(
     project: str, fragments: list[_Fragment], known: list[dict[str, str]], limit: int, core: Mapping[str, str],
+    *, catalog: RouteCatalog | None = None,
 ) -> Iterator[_Batch]:
     """即时队列按发生日聚合，历史队列按发生时间顺序合批。"""
     limit = _batch_token_limit(project, limit)
@@ -652,10 +712,10 @@ def _project_batches(
             yield current
             current = None
         current_day = day
-        candidate = _make_batch(project, (*current.fragments, fragment) if current else (fragment,), known, core)
+        candidate = _make_batch(project, (*current.fragments, fragment) if current else (fragment,), known, core, catalog=catalog, limit=limit)
         if current and candidate.input_tokens + _MIN_COMPLETION_TOKENS > limit:
             yield current
-            candidate = _make_batch(project, (fragment,), known, core)
+            candidate = _make_batch(project, (fragment,), known, core, catalog=catalog, limit=limit)
         if candidate.input_tokens + _MIN_COMPLETION_TOKENS > limit:
             yield candidate
             current = None
@@ -688,7 +748,7 @@ def _save_served_project(cfg: AppConfig, project: str) -> None:
 
 def _prepare_history_batches(
     history: _Groups, known: dict[str, list[dict[str, str]]], limit: int, core: Mapping[str, str],
-    *, max_days: int | None = None,
+    *, max_days: int | None = None, catalog: RouteCatalog | None = None,
 ) -> Iterator[_Batch]:
     """历史回溯按发生日期从近到远倒序消化；同天内按项目分批、不跨天混批。"""
     by_day: dict[Any, _Groups] = defaultdict(lambda: defaultdict(list))
@@ -703,7 +763,7 @@ def _prepare_history_batches(
     for day_key in ordered_days:
         day_groups = by_day[day_key]
         for project in sorted(day_groups):
-            yield from _project_batches(project, day_groups[project], known.get(project, []), limit, core)
+            yield from _project_batches(project, day_groups[project], known.get(project, []), limit, core, catalog=catalog)
 
 
 def _retry_state(cfg: AppConfig, dry_run: bool) -> tuple[list[datetime], dict[str, int]]:
@@ -760,7 +820,7 @@ def _remove_holds(groups: _Groups, counts: dict[str, int], report: dict[str, Any
             _mark_partial(report, reason)
             report["held_count"] += 1
             report["failed_batches"].append({"queue": "pending", "reason": reason,
-                                             "sources": [redact_text(doc.rel_path)[0]]})
+                                             "sources": [clean_wechat_text(doc.rel_path)]})
         if ready:
             groups[project] = ready
         else:
@@ -778,30 +838,32 @@ def _retry_limit(fragment: _Fragment, windows: list[datetime], counts: dict[str,
 
 def _pending_batches(
     project: str, fragments: list[_Fragment], known: list[dict[str, str]], limit: int,
-    core: Mapping[str, str], windows: list[datetime], counts: dict[str, int],
+    core: Mapping[str, str], windows: list[datetime], counts: dict[str, int], *, catalog: RouteCatalog | None = None,
 ) -> Iterator[_Batch]:
     """前轮异常后，按年龄保守分批，不将一次出错的旧原片和新片打包。"""
     if not windows and not counts:
-        yield from _project_batches(project, fragments, known, limit, core)
+        yield from _project_batches(project, fragments, known, limit, core, catalog=catalog)
         return
     ordered = sorted(fragments, key=lambda f: _fragment_time(f[0]) or datetime.min.replace(tzinfo=CHINA_TZ))
     for size, group in groupby(ordered, key=lambda f: _retry_limit(f, windows, counts)):
-        for batch in _project_batches(project, list(group), known, limit, core):
+        for batch in _project_batches(project, list(group), known, limit, core, catalog=catalog):
             if not size or len(batch.fragments) <= size:
                 yield batch
             else:
                 for offset in range(0, len(batch.fragments), size):
-                    yield _make_batch(project, batch.fragments[offset:offset + size], known, core)
+                    yield _make_batch(project, batch.fragments[offset:offset + size], known, core, catalog=catalog, limit=limit)
 
 
 def _prepare_batches(
     groups: _Groups, known: dict[str, list[dict[str, str]]], limit: int, core: Mapping[str, str],
     *, after: str | None = None, windows: list[datetime] | None = None, counts: dict[str, int] | None = None,
+    catalog: RouteCatalog | None = None,
 ) -> Iterator[_Batch]:
     """从上轮最后获服务的项目之后开始，再于本轮项目间轮转。"""
     order = sorted(groups)
     start = bisect_right(order, after) if after is not None else 0
-    projects = deque(_pending_batches(project, groups[project], known.get(project, []), limit, core, windows or [], counts or {})
+    projects = deque(_pending_batches(project, groups[project], known.get(project, []), limit, core,
+                                       windows or [], counts or {}, catalog=catalog)
                      for project in order[start:] + order[:start])
     while projects:
         project_batches = projects.popleft()
@@ -840,6 +902,8 @@ def _preview_batch(batch: _Batch, limit: int) -> dict[str, Any]:
         "project": prompt["project"], "fragment_count": len(batch.fragments),
         "queue": "backfill" if batch.backfill else "pending",
         "estimated_prompt_tokens": batch.input_tokens,
+        "known_projects_count": len(prompt.get('known_projects', [])),
+        "known_projects_bytes": route_bytes(prompt.get('known_projects', [])),
         "fits_budget": batch.input_tokens + _MIN_COMPLETION_TOKENS <= _batch_token_limit(batch.project, limit),
         "prompt_summary": {
             "active_memories": prompt["active_memories"],
@@ -861,7 +925,7 @@ def _extract(
         _mark_partial(report, reason)
         report["failed_batches"].append({
             "queue": "backfill" if batch.backfill else "pending", "reason": reason,
-            "sources": [redact_text(doc.rel_path)[0] for doc, _ in batch.fragments],
+            "sources": [clean_wechat_text(doc.rel_path) for doc, _ in batch.fragments],
         })
 
     reset = getattr(client, "reset_budget", None)
@@ -881,10 +945,11 @@ def _extract(
             while pending:
                 # 二分后的后半批必须等前半批成功更新目录后再生成提示词。
                 fragments = pending.popleft()
-                current = batch if fragments is batch.fragments else _make_batch(
-                    batch.project, fragments, known[batch.project], core,
-                )
-                remaining = _batch_token_limit(current.project, limit - (client.tokens_used - start_used))
+                remaining = _batch_token_limit(batch.project, limit - (client.tokens_used - start_used))
+                current = batch
+                if fragments is not batch.fragments or batch.input_tokens + _MIN_COMPLETION_TOKENS > remaining:
+                    current = _make_batch(batch.project, fragments, known[batch.project], core,
+                                          catalog=batch.routes.catalog if batch.routes else None, limit=remaining)
                 if current.input_tokens + _MIN_COMPLETION_TOKENS > remaining:
                     if len(current.fragments) == 1:
                         retain(current, budget_message)
@@ -906,12 +971,13 @@ def _extract(
                     context = json.loads(current.prompt)
                     # 提示词中的项目名已脱敏，只能用本地原始归属做校验与落盘。
                     response = parse_dream_output(raw, scoped_project=current.project,
-                                                  batch_ids=[doc.id for doc, _ in current.fragments])
-                    bind_evidence(response, [doc for doc, _ in current.fragments])
+                                                  batch_ids=[doc.id for doc, _ in current.fragments], routes=current.routes)
+                    bindings = bind_evidence(response, [doc for doc, _ in current.fragments], routes=current.routes)
                     protected = _protected_worktree(cfg, dirty_before, expected_blobs)
                     changes, written_cards = _apply_batch(
                         cfg, current.project, current.fragments, active, previous,
                         response, now, protected, expected_blobs, {item["id"] for item in context["active_memories"]}, report,
+                        bindings=bindings, routes=current.routes,
                     )
                 except TokenBudgetExceeded:
                     retain(current, budget_message)
@@ -951,7 +1017,8 @@ def _extract(
                             del docs[doc.id]
                         if doc.status == "active":
                             docs[doc.id] = doc
-                            catalog.append(_candidate(doc))
+                            if doc.bucket != 'episodic' or not is_wechat_context(doc):
+                                catalog.append(_candidate(doc))
                     for field, paths in changes.items():
                         report[field].extend(paths)
                     report["discarded_count"] += response["discarded_count"]
@@ -1027,10 +1094,10 @@ def _continue_dream(
     backfill_created: set[str] = set()
     if not skip_llm and (dry_run or cfg.dream.enabled):
         previous: dict[tuple[str, str], MemoryDocument] = {}
-        groups, history, active, core = _load_inputs(cfg, report, include_backfill=include_backfill, previous=previous)
-        if dry_run:
-            _add_preview_chunks(groups, harvest_preview, history if include_backfill else None)
-        known = {project: [_candidate(doc) for doc in active.get(project, {}).values()]
+        groups, history, active, core, catalog = _load_inputs(
+            cfg, report, include_backfill=include_backfill, previous=previous, now=now, harvest_preview=harvest_preview)
+        known = {project: [_candidate(doc) for doc in active.get(project, {}).values()
+                           if doc.bucket != 'episodic' or not is_wechat_context(doc)]
                  for project in groups.keys() | history.keys()}
         limit = cfg.dream.max_tokens_per_run
         after = _last_served_project(cfg) if groups and not dry_run else None
@@ -1040,8 +1107,9 @@ def _continue_dream(
         report["retry_candidates"] = sum(
             bool(_retry_limit(fragment, windows, counts)) for rows in groups.values() for fragment in rows
         )
-        batches = chain(_prepare_batches(groups, known, limit, core, after=after, windows=windows, counts=counts),
-                        _prepare_history_batches(history, known, limit, core, max_days=backfill_days))
+        batches = chain(_prepare_batches(groups, known, limit, core, after=after, windows=windows,
+                                         counts=counts, catalog=catalog),
+                        _prepare_history_batches(history, known, limit, core, max_days=backfill_days, catalog=catalog))
         if dry_run:
             report["preview"] = [_preview_batch(batch, limit) for batch in batches]
         elif groups or history:

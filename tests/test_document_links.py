@@ -36,7 +36,7 @@ def test_v3_migration_preserves_stats_and_vectors_and_backfills_edges(memory_cfg
         old_stats = conn.execute("SELECT rowid, * FROM access_stats").fetchall()
         old_vectors = conn.execute("SELECT rowid, * FROM document_embeddings").fetchall()
     with open_db(cfg) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
         assert conn.execute("SELECT DISTINCT file_mtime_ns FROM documents").fetchone()[0] == -1
     assert sync_index(cfg)["upserted"] == 0
     with open_db(cfg) as conn:
@@ -45,6 +45,86 @@ def test_v3_migration_preserves_stats_and_vectors_and_backfills_edges(memory_cfg
         assert [tuple(row) for row in conn.execute("SELECT src_id, dst_id, link_type FROM document_links")] == [
             ("新卡", "旧卡", "wikilink"),
         ]
+
+
+def test_v6_migration_backfills_only_entities_and_retries_interrupted_scan(memory_cfg, monkeypatch):
+    from contextlib import closing
+
+    import pytest
+
+    from personal_memory.index import indexer
+    from personal_memory.index.db import _SCHEMA
+
+    cfg = memory_cfg
+    doc = _note(cfg, "旧片", body="虚构样本", project="星桥", extra_meta={"people": ["林岚"]})
+    path = cfg.memory_repo / doc.rel_path
+    original = path.read_bytes()
+    info = path.stat()
+    _, digest = parse_markdown_file(path, doc.rel_path, doc.bucket)
+    cfg.index_dir.mkdir()
+
+    def snapshot(conn):
+        tables = ("documents_fts", "documents_trigram", "document_links", "access_stats", "project_search_hits",
+                  "document_embeddings", "embedding_cache_profile", "dream_runs", "harvest_cursors")
+        return {table: [tuple(row) for row in conn.execute(f"SELECT rowid, * FROM {table}")] for table in tables}
+
+    # 直接建立旧表并填入非默认 rowid，避免借新版初始化器模拟旧库。
+    with closing(sqlite3.connect(cfg.db_path, isolation_level=None)) as conn:
+        conn.executescript(_SCHEMA + """
+            ALTER TABLE documents ADD COLUMN valid_until TEXT DEFAULT '';
+            ALTER TABLE documents ADD COLUMN related_ids_json TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE documents ADD COLUMN file_size INTEGER;
+            CREATE INDEX idx_docs_file_metadata ON documents(rel_path,file_mtime_ns,file_size,id);
+            CREATE TABLE project_search_hits(doc_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                                             last_hit TEXT NOT NULL);
+            CREATE TABLE document_links(src_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                dst_id TEXT NOT NULL, link_type TEXT NOT NULL, raw_ref TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(src_id,dst_id,link_type));
+            CREATE INDEX idx_document_links_dst ON document_links(dst_id);
+            CREATE TABLE embedding_cache_profile(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                model_key TEXT NOT NULL, dim INTEGER NOT NULL CHECK(dim>0));
+            PRAGMA user_version = 6;
+        """)
+        conn.execute("""INSERT INTO documents(id,rel_path,bucket,title,summary,body,tier,status,project,created_at,
+                     updated_at,content_sha256,file_mtime_ns,indexed_at,file_size)
+                     VALUES ('旧片',?,'episodic','旧片','虚构样本','虚构样本','warm','active','星桥',?,?,?,?,'旧值',?)""",
+                     (doc.rel_path, doc.created_at, doc.updated_at, digest, info.st_mtime_ns, info.st_size))
+        conn.executescript("""
+            INSERT INTO documents_fts(rowid,doc_id,title_seg,tags_seg,body_seg) VALUES(31,'旧片','旧片','','虚构样本');
+            INSERT INTO documents_trigram(rowid,doc_id,title_raw,body_raw) VALUES(32,'旧片','旧片','虚构样本');
+            INSERT INTO access_stats(doc_id,hit_count) VALUES('旧片',8);
+            INSERT INTO project_search_hits VALUES('旧片','2031-05-01');
+            INSERT INTO document_embeddings SELECT id,'虚构',1,X'0000803F',content_sha256,updated_at FROM documents;
+            INSERT INTO embedding_cache_profile VALUES(1,'虚构',1);
+            INSERT INTO dream_runs(run_id,started_at,status) VALUES('虚构轮次','2031-05-01','success');
+            INSERT INTO harvest_cursors VALUES('wechat','虚构',11,2,33,'2031-05-01');
+        """)
+        before = snapshot(conn)
+    with open_db(cfg.db_path) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 7
+        assert tuple(conn.execute('SELECT file_mtime_ns,file_size FROM documents').fetchone()) == (info.st_mtime_ns, None)
+        assert not conn.execute('SELECT * FROM entity_links').fetchall()
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError('虚构读取中断')
+        patch.setattr(indexer, 'parse_markdown_file', fail)
+        with pytest.raises(OSError, match='虚构读取中断'):
+            sync_index(cfg)
+    with open_db(cfg) as conn:
+        assert conn.execute('SELECT file_size FROM documents').fetchone()[0] is None
+    assert sync_index(cfg)['upserted'] == 0
+    with open_db(cfg) as conn:
+        assert tuple(conn.execute('SELECT indexed_at,file_size FROM documents').fetchone()) == ('旧值', info.st_size)
+        assert [tuple(row) for row in conn.execute('SELECT * FROM entity_links ORDER BY kind')] == [
+            ('旧片', 'person', '林岚', '林岚', 'ordinary', 0, 0), ('旧片', 'project', '星桥', '星桥', 'ordinary', 0, 0)]
+        assert snapshot(conn) == before
+        statements = []
+        conn.set_trace_callback(statements.append)
+        monkeypatch.setattr(indexer, 'parse_markdown_file', fail)
+        changes = conn.total_changes
+        assert sync_index(cfg, conn=conn)['upserted'] == 0
+        assert conn.total_changes == changes and not any('entity_links' in sql for sql in statements)
+    assert path.read_bytes() == original and path.stat().st_mtime_ns == info.st_mtime_ns
 
 
 def test_links_resolve_aliases_paths_titles_and_refresh_on_target_change(memory_cfg):

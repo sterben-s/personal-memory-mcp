@@ -11,6 +11,7 @@ from pathlib import Path
 
 from personal_memory.config import AppConfig
 from personal_memory.index.db import indexed_file_size, open_db, transaction
+from personal_memory.index.entities import replace_entity_links
 from personal_memory.index.links import rebuild_document_links, refresh_document_links
 from personal_memory.index.tokenizer import segment_for_fts
 from personal_memory.models import MemoryDocument, now_iso, validate_valid_until
@@ -104,6 +105,7 @@ def _write_document(
             doc.created_at, doc.updated_at, content_sha256, file_mtime_ns, now_iso(), valid_until, related_ids, file_size,
         ),
     )
+    replace_entity_links(conn, doc, insert=insert)
     conn.execute(
         "INSERT INTO documents_fts (doc_id, title_seg, tags_seg, body_seg) VALUES (?, ?, ?, ?)",
         (doc.id, segment_for_fts(doc.title), segment_for_fts(" ".join(doc.tags)), segment_for_fts(doc.body)),
@@ -128,7 +130,8 @@ def upsert_document(
                 _delete_document(conn, old_id)
         _delete_fts_rows(conn, doc.id)
         size = indexed_file_size(conn, doc.rel_path, file_mtime_ns)
-        _write_document(conn, doc, content_sha256, file_mtime_ns, size, insert=False)
+        is_new = not any(old_id == doc.id for old_id, _, _ in previous)
+        _write_document(conn, doc, content_sha256, file_mtime_ns, size, insert=is_new)
         changed = () if previous == (new_target,) else (*previous, new_target)
         refresh_document_links(conn, doc.id, changed_targets=changed)
 
@@ -211,7 +214,7 @@ def _empty_index(conn: sqlite3.Connection):
     retained = ("access_stats", "project_search_hits", "document_embeddings")
     for table in retained:
         conn.execute(f"CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}")
-    for table in ("document_links", "documents_fts", "documents_trigram", "documents"):
+    for table in ("entity_links", "document_links", "documents_fts", "documents_trigram", "documents"):
         conn.execute(f"DELETE FROM {table}")
     yield
     for table in retained:
@@ -258,6 +261,7 @@ def _apply_changes(conn: sqlite3.Connection, parsed: dict[str, _Parsed], missing
         elif (row[3], row[5]) != (item.mtime, item.size):
             conn.execute("""UPDATE documents SET file_mtime_ns = ?, file_size = ?, valid_until = ?,
                             related_ids_json = ? WHERE id = ?""", (item.mtime, item.size, *_static_metadata(item.doc), key))
+            replace_entity_links(conn, item.doc)
 
     if not rebuild:
         # doc_id 在 FTS5 中未建索引，每张表每批至多扫描一次。新 ID 无旧行。

@@ -28,6 +28,7 @@ from personal_memory.dream.prompts import (
     _unwrap_json_fence,
 )
 from personal_memory.dream.runner import _DirtyDreamPath, _restore_owned, _snapshot
+from personal_memory.entity_meta import is_wechat_context
 from personal_memory.index import open_db, transaction
 from personal_memory.index.embeddings import sync_embeddings_best_effort
 from personal_memory.index.indexer import upsert_document
@@ -156,7 +157,7 @@ def _stage_a(sources: list[_Source], limit: int, workspace: str, issues: list[st
     groups: dict[str, list[_Source]] = defaultdict(list)
     for source in sources:
         # 不让合并产物代替逐字证据，也不让阶段性事项、推断丢失性质。
-        if source.doc.extra_meta.get("evidence_kind") in ("user_quote", "temporary", "inference"):
+        if is_wechat_context(source.doc) or source.doc.extra_meta.get("evidence_kind") in ("user_quote", "temporary", "inference"):
             continue
         project = source.doc.project
         if monthly:
@@ -207,6 +208,10 @@ def _overview_prompt(
         Path(s.doc.rel_path).name: _redact(s.doc.body) for s in core},
         "pending_core": [{"target_file": p["target_file"], "title": p["title"],
                           "content": p["suggested_markdown"][:240]} for p in pending[-16:]]}
+    # 旧日报没有来源标记，按原有二级标题排除整天，避免混合摘要被当作独立证据。
+    daily = [s for s in daily if not is_wechat_context(s.doc) and not re.search(
+        r'(?m)^ {0,3}##[ \t]+wechat-(?:work|personal)[ \t]*$', s.doc.body)]
+    episodic = [s for s in episodic if not is_wechat_context(s.doc)]
     logs, cards = [_entry(s) for s in daily], [_entry(s) for s in projects]
     evidence = {s.doc.id: s.day for s in daily if s.day is not None}
     max_body = max((len(row["content"]) for row in [*logs, *cards]), default=0)
@@ -292,7 +297,7 @@ def _origin_ids(doc: MemoryDocument) -> set[str]:
 def _episode_plan(
     result: Mapping[str, Any], batch: _Batch, timestamp: str, dirty: set[str], period: _Period,
 ) -> list[_Episode]:
-    known = {s.doc.id: s for s in batch.sources}
+    known = {s.doc.id: s for s in batch.sources if not is_wechat_context(s.doc)}
     used: set[str] = set()
     merged = []
     for item in _items(result, "merged_episodic"):

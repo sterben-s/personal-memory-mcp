@@ -22,7 +22,9 @@ from typing import Any, BinaryIO, Literal, Protocol
 from uuid import uuid4
 
 from personal_memory.config import AppConfig
+from personal_memory.entity_meta import safe_label, safe_people, safe_scope, safe_session
 from personal_memory.harvest.redactor import redact_text
+from personal_memory.wechat_privacy import clean_wechat_text
 from personal_memory.index import open_db, transaction, upsert_document
 from personal_memory.models import CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, MemoryDocument, normalize_project_name, now_iso
 from personal_memory.storage.markdown_io import (
@@ -56,6 +58,8 @@ class HarvestTurn:
     text: str
     event_id: str = ""
     timestamp: str = ""
+    peer_name: str = ""
+    _legacy_digest: bytes = b""
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +73,10 @@ class HarvestChunk:
     event_time: str = ""
     kind: Literal["harvest_chunk", "backfill_chunk"] = "harvest_chunk"
     project_from_path: bool = False
+    people: tuple[str, ...] = ()
+    conversation_name: str = ""
+    wechat_scope: str = ""
+    event_time_estimated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +98,7 @@ class HarvestBatch:
     cursor: HarvestCursor
     cwd: str = ""  # 仅供当前采集判定，不得落盘。
     conversation_name: str = ""  # 微信适配器提供已匹配白名单的会话显示名。
+    wechat_scope: str = "unknown"
 
 
 class HarvestSource(Protocol):
@@ -419,9 +428,17 @@ def iter_harvest_user_turns(body: str, first_line: int = 1) -> Iterator[tuple[in
         yield origin[0], "\n".join(text).rstrip(), origin[1]
 
 
+@dataclass(frozen=True, slots=True)
+class _TurnSlice:
+    text: str
+    stamp: str
+    people: tuple[str, ...]
+    estimated: bool
+
+
 def _turn_chunks(
     turns: Iterable[tuple[HarvestTurn, datetime | None]], max_chars: int,
-) -> Iterator[tuple[str, str]]:
+) -> Iterator[_TurnSlice]:
     """每个日组只输出含真实用户轮次的块，助手回复仅保留能随用户入箱的上下文。"""
     header = _TURN_FORMAT + "\n"
     max_chars -= len(header)
@@ -431,6 +448,12 @@ def _turn_chunks(
     size = 0
     has_user = False
     latest: tuple[datetime, str] | None = None
+    people: list[str] = []
+    estimated = False
+
+    def current() -> _TurnSlice:
+        return _TurnSlice(header + "\n\n".join(parts), latest[1] if latest else "", tuple(people), estimated)
+
     for turn, instant in turns:
         is_user = turn.role == "user"
         prefix = "用户：" if is_user else "助手："
@@ -451,27 +474,37 @@ def _turn_chunks(
                     continue
                 suffix = "…"
         for start, end in _split_spans(text, limit):
-            part = prefix + text[start:end].strip() + suffix
+            fragment = text[start:end].strip()
+            if not is_user and not start and text.startswith('[对方·') and ']' not in fragment:
+                break
+            part = prefix + fragment + suffix
             if parts and size + 2 + len(part) > max_chars:
                 if has_user:
-                    yield header + "\n\n".join(parts), latest[1] if latest else ""
+                    yield current()
                 parts, size, latest, has_user = [], 0, None, False
+                people.clear()
+                estimated = False
             size += len(part) + (2 if parts else 0)
             parts.append(part)
             has_user |= is_user
+            estimated |= instant is None
+            if not is_user and turn.peer_name and len(people) < 8:
+                peer = safe_label(turn.peer_name, kind='person')
+                if peer and peer not in people and (start or fragment != f'[对方·{peer}]'):
+                    people.append(peer)
             if instant is not None and (latest is None or instant >= latest[0]):
                 latest = instant, turn.timestamp
             if not is_user and has_user:
                 break
     if has_user:
-        yield header + "\n\n".join(parts), latest[1] if latest else ""
+        yield current()
 
 
 def chunk_turns(turns: Iterable[HarvestTurn], max_chars: int = 4000) -> list[str]:
     """按北京时间自然日和字符上限切分，角色头也计入长度。"""
     timed = ((turn, _event_datetime(turn.timestamp)) for turn in _usable_turns(turns))
     groups = groupby(timed, key=lambda pair: pair[1].astimezone(CHINA_TZ).date() if pair[1] else None)
-    return [text for _, group in groups for text, _ in _turn_chunks(group, max_chars)]
+    return [part.text for _, group in groups for part in _turn_chunks(group, max_chars)]
 
 
 def _event_datetime(value: str) -> datetime | None:
@@ -486,12 +519,15 @@ def _event_datetime(value: str) -> datetime | None:
 def _timed_chunks(
     turns: Iterable[HarvestTurn], *, fallback: datetime, cutoff: datetime,
     agent: str, session: str, project: str, counts: Counter[str], project_from_path: bool = False,
+    conversation_name: str = '', wechat_scope: str = '',
 ) -> Iterator[HarvestChunk]:
     """按历史边界与北京时间自然日分组，完整消息脱敏后再切分。"""
     def redacted_turns() -> Iterator[tuple[HarvestTurn, datetime | None]]:
         for turn in turns:
             text, hits = redact_text(turn.text)
             counts.update(hits)
+            if agent == 'wechat':
+                text = clean_wechat_text(text)
             yield replace(turn, text=text), _event_datetime(turn.timestamp)
 
     def group_key(pair: tuple[HarvestTurn, datetime | None]):
@@ -499,9 +535,11 @@ def _timed_chunks(
         return instant < cutoff, instant.astimezone(CHINA_TZ).date()
 
     for (historical, _), group in groupby(redacted_turns(), key=group_key):
-        for text, stamp in _turn_chunks(group, 4000):
-            yield HarvestChunk(agent, session, project, text, stamp or fallback.isoformat(),
-                               "backfill_chunk" if historical else "harvest_chunk", project_from_path=project_from_path)
+        for part in _turn_chunks(group, 4000):
+            yield HarvestChunk(agent, session, project, part.text, part.stamp or fallback.isoformat(),
+                               'backfill_chunk' if historical else 'harvest_chunk', project_from_path=project_from_path,
+                               people=part.people, conversation_name=conversation_name, wechat_scope=wechat_scope,
+                               event_time_estimated=part.estimated)
 
 
 @contextmanager
@@ -538,7 +576,21 @@ def _persist_chunks(
             meta["project_from_path"] = True  # 只保存已判定的标记，不保存本地 cwd。
         if chunk.session_id:
             meta["session_id"] = chunk.session_id
-        title = f"微信会话：{conversation_name}" if chunk.source_agent == "wechat" and conversation_name else "会话收割片段"
+        title = '会话收割片段'
+        if chunk.source_agent == 'wechat':
+            meta['wechat_scope'] = chunk.wechat_scope
+            if chunk.people:
+                meta['people'] = list(chunk.people)
+            if chunk.event_time_estimated:
+                meta['event_time_estimated'] = True
+            if chunk.conversation_name:
+                meta['conversation_name'] = chunk.conversation_name
+                title = f'微信会话：{chunk.conversation_name}'
+            elif conversation_name:
+                # 保留旧版脱敏标题的全文可搜性，含占位符的值不写入会话字段。
+                label = clean_wechat_text(conversation_name)
+                if '[REDACTED:' in label and len(label) <= 64 and label.isprintable():
+                    title = f'微信会话：{label}'
         doc = MemoryDocument(
             id=f"inb_{now:%Y%m%d}_{uid}", rel_path=rel_path, bucket="inbox", title=title,
             body=chunk.text, project=chunk.project, source_agent=chunk.source_agent, extra_meta=meta,
@@ -558,7 +610,7 @@ def _warn_legacy_redaction(cfg: AppConfig) -> None:
         print("警告：忽略 harvest.redact_secrets=false，采集始终强制脱敏。", file=sys.stderr)
 
 
-def _prepare_chunks(chunks: Iterable[HarvestChunk]) -> tuple[list[HarvestChunk], Counter[str]]:
+def _prepare_chunks(chunks: Iterable[HarvestChunk], *, self_names: Sequence[str] = ()) -> tuple[list[HarvestChunk], Counter[str]]:
     """在持久化前统一脱敏正文及会话元数据。"""
     counts: Counter[str] = Counter()
 
@@ -567,12 +619,26 @@ def _prepare_chunks(chunks: Iterable[HarvestChunk]) -> tuple[list[HarvestChunk],
         counts.update(matches)
         return replaced
 
-    prepared = [
-        replace(chunk, text=redact(chunk.text, fragment=True), project=redact(chunk.project),
-                session_id=redact(chunk.session_id), source_agent=redact(chunk.source_agent),
-                event_time=chunk.event_time if _event_datetime(chunk.event_time) is not None else "")
-        for chunk in chunks if chunk.text.strip()
-    ]
+    prepared = []
+    for chunk in chunks:
+        if not chunk.text.strip():
+            continue
+        text = redact(chunk.text, fragment=True)
+        event_time = chunk.event_time if _event_datetime(chunk.event_time) is not None else ''
+        if chunk.source_agent == 'wechat':
+            name = safe_label(chunk.conversation_name, kind='conversation')
+            project = safe_label(chunk.project, kind='project')
+            session = safe_session(chunk.session_id)
+            prepared.append(replace(
+                chunk, text=clean_wechat_text(text), project=project, session_id=session, event_time=event_time,
+                conversation_name=name, people=safe_people(chunk.people, exclude=(name, *self_names)),
+                wechat_scope=safe_scope(chunk.wechat_scope) if project and session else 'unknown',
+                event_time_estimated=chunk.event_time_estimated is not False or not event_time,
+            ))
+        else:
+            prepared.append(replace(chunk, text=text, project=redact(chunk.project), session_id=redact(chunk.session_id),
+                                    source_agent=redact(chunk.source_agent), event_time=event_time,
+                                    people=(), conversation_name='', wechat_scope=''))
     return prepared, counts
 
 
@@ -581,7 +647,7 @@ def write_harvest_chunks(
 ) -> dict[str, Any]:
     """脱敏、落盘并建索引，只返回数量和分类计数，预览不写入。"""
     _warn_legacy_redaction(cfg)
-    prepared, counts = _prepare_chunks(chunks)
+    prepared, counts = _prepare_chunks(chunks, self_names=cfg.harvest.wechat.self_names)
     if prepared and not dry_run:
         connection = open_db(cfg) if conn is None else nullcontext(conn)
         with connection as db, _undo_created() as created, transaction(db):
@@ -603,6 +669,11 @@ def _preview_db(cfg: AppConfig) -> Iterator[sqlite3.Connection | None]:
         yield conn
 
 
+def _event_digest(session: str, event_key: str | tuple[int, int], role: str, text: str) -> bytes:
+    key = json.dumps((session, event_key, role, text))
+    return hashlib.sha256(key.encode("ascii")).digest()
+
+
 def _unique_turns(
     conn: sqlite3.Connection | None, source: str, path_key: str, batch: HarvestBatch,
     *, dry_run: bool, start_offset: int, excluded: set[int],
@@ -617,8 +688,13 @@ def _unique_turns(
             continue
         # 无事件 ID 时使用原始读取位置，同一次延期回放仍有稳定的去重键。
         event_key = turn.event_id or (start_offset, ordinal)
-        key = json.dumps((batch.session_id, event_key, turn.role, turn.text))
-        digest = hashlib.sha256(key.encode("ascii")).digest()
+        digest = _event_digest(batch.session_id, event_key, turn.role, turn.text)
+        if turn._legacy_digest and conn is not None and (not dry_run or preview_has_history):
+            if conn.execute(
+                "SELECT 1 FROM harvest_seen_events WHERE source_agent=? AND source_file=? AND event_digest=?",
+                (source, path_key, turn._legacy_digest),
+            ).fetchone():
+                continue
         entry = source, path_key, digest
         if not dry_run and conn is not None:
             if not conn.execute("INSERT OR IGNORE INTO harvest_seen_events VALUES (?, ?, ?)", entry).rowcount:
@@ -786,18 +862,17 @@ def _harvest_sources(
                     chunks, matches = _prepare_chunks(_timed_chunks(
                         turns, fallback=fallback, cutoff=cutoff, agent=agent, session=batch.session_id,
                         project=project, counts=counts, project_from_path=project_from_path,
-                    ))
+                        conversation_name=batch.conversation_name, wechat_scope=batch.wechat_scope,
+                    ), self_names=cfg.harvest.wechat.self_names)
                     counts.update(matches)
                     report["chunks"] += len(chunks)
                     if dry_run:
-                        report["preview_chunks"].extend(asdict(chunk) for chunk in chunks)
+                        for chunk in chunks:
+                            preview = asdict(chunk)
+                            preview['people'] = list(chunk.people)
+                            report['preview_chunks'].append(preview)
                     else:
-                        conversation_name = ""
-                        if agent == "wechat" and chunks and batch.conversation_name:
-                            label, matches = redact_text(batch.conversation_name)
-                            counts.update(matches)
-                            conversation_name = " ".join(label.split())
-                        doc_ids = _persist_chunks(cfg, conn, chunks, created, conversation_name=conversation_name)
+                        doc_ids = _persist_chunks(cfg, conn, chunks, created, conversation_name=batch.conversation_name)
                         if doc_ids:
                             report["indexed"] = True
                             if agent == "wechat":

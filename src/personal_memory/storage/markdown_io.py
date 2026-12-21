@@ -228,6 +228,20 @@ def parse_markdown_file(path: Path, rel_path: str, bucket: str) -> tuple[MemoryD
         valid_until=valid_until,
         related_ids=related_ids,
     )
+    # 文档链接仍兼容旧列表的过滤规则，实体渠道必须校验过滤前的原值。
+    invalid = set()
+    for key in ("id", "project", "source_agent", "title"):
+        if key not in meta:
+            continue
+        raw = meta[key]
+        if (not isinstance(raw, str) or any(not c.isprintable() and c != "　" for c in raw)
+                or (key in ("id", "source_agent") and (not raw or raw != raw.strip()))):
+            invalid.add(key)
+    for key in ("related_ids", "supersedes"):
+        raw = meta.get(key, [])
+        if not isinstance(raw, list) or any(not isinstance(v, str) or not v or v != v.strip() for v in raw):
+            invalid.add(key)
+    doc._invalid_entity_fields = frozenset(invalid)
     return doc, digest
 
 

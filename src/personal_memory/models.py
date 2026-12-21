@@ -69,6 +69,21 @@ def is_expired(valid_until: str, now: datetime | None = None) -> bool:
     return deadline is not None and deadline < current.date()
 
 
+@dataclass(frozen=True, slots=True)
+class EntityMeta:
+    """静态扩展字段的只读安全视图，空值不代表已经核实。"""
+
+    people: tuple[str, ...] = ()
+    conversation_name: str = ""
+    session_id: str = ""
+    source_projects: tuple[str, ...] = ()
+    wechat_scope: str = ""
+    route_card_id: str = ""
+    event_time: str = ""
+    event_time_estimated: bool = False
+    historical: bool = False
+
+
 @dataclass(slots=True)
 class MemoryDocument:
     """一条落盘的 Markdown 记忆文档（仅静态属性，不含高频统计字段）。"""
@@ -91,6 +106,8 @@ class MemoryDocument:
     extra_meta: dict[str, Any] = field(default_factory=dict)
     valid_until: str = ""
     related_ids: list[str] = field(default_factory=list)
+    # 保留解析时被旧字段兼容逻辑消去的异常，仅供派生校验，不进 YAML。
+    _invalid_entity_fields: frozenset[str] = field(default_factory=frozenset, init=False, repr=False, compare=False)
 
     def to_frontmatter(self) -> dict[str, Any]:
         """导出为有序 YAML Frontmatter 字典（不含高频统计字段）。"""

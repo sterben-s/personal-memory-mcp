@@ -152,7 +152,7 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
         _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 6:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 7:
             with transaction(conn):
                 # 在写锁内二次核对，避免多进程同时迁移旧库。
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -198,7 +198,27 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
                     # 无变化的读取只遍历覆盖索引，不加载含正文的表页。
                     conn.execute("""CREATE INDEX IF NOT EXISTS idx_docs_file_metadata
                                     ON documents(rel_path, file_mtime_ns, file_size, id)""")
-                    conn.execute("PRAGMA user_version = 6")
+                if version < 7:
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS entity_links (
+                            doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                            kind TEXT NOT NULL CHECK(kind IN ('project','source_project','person','conversation')),
+                            entity_key TEXT NOT NULL COLLATE BINARY,
+                            label TEXT NOT NULL,
+                            channel TEXT NOT NULL CHECK(channel IN
+                                ('ordinary','work_routed','work_direct','work_pool','personal','unknown')),
+                            at_s INTEGER NOT NULL DEFAULT 0,
+                            historical INTEGER NOT NULL DEFAULT 0 CHECK(historical IN (0,1)),
+                            PRIMARY KEY(doc_id, kind, entity_key)
+                        ) WITHOUT ROWID
+                    """)
+                    conn.execute("""CREATE INDEX IF NOT EXISTS idx_entity_lookup
+                                    ON entity_links(kind, entity_key, at_s DESC, doc_id)""")
+                    conn.execute("""CREATE INDEX IF NOT EXISTS idx_entity_channel
+                                    ON entity_links(kind, entity_key, channel, historical, at_s DESC, doc_id)""")
+                    # 下次同步重读原件补边，不触发 v5 以前的全量文档链接重算。
+                    conn.execute("UPDATE documents SET file_size = NULL")
+                    conn.execute("PRAGMA user_version = 7")
     except BaseException:
         conn.close()
         raise

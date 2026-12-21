@@ -17,7 +17,9 @@ from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from personal_memory.harvest.base import HarvestBatch, HarvestCursor, HarvestTurn, has_decision_signal
+from personal_memory.entity_meta import safe_label
+from personal_memory.harvest.base import HarvestBatch, HarvestCursor, HarvestTurn, _event_digest, has_decision_signal
+from personal_memory.wechat_privacy import _redact_numbers, _valid_bank_card, clean_wechat_text
 from personal_memory.models import CHINA_TZ
 
 if TYPE_CHECKING:
@@ -52,17 +54,6 @@ _GREETINGS = {
     "嗯", "哦", "好", "好的", "收到", "明白", "谢谢", "感谢", "哈哈", "哈哈哈", "1", "ok", "okay",
     "辛苦了", "晚安", "早安", "在吗", "你好", "您好", "嗯嗯", "哦哦", "行", "可以", "没问题",
 }
-# 只允许横向空格，避免合并不同行上的号码。
-_NUMBER_SPACE = r"[ \t  　]"
-_PHONE_SEPARATOR = rf"(?:{_NUMBER_SPACE}*-{_NUMBER_SPACE}*|{_NUMBER_SPACE}+)?"
-_SENSITIVE_NUMBER = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"(?P<ID_CARD>[0-9]{6}(?:18|19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx])"
-    rf"|(?P<PHONE>1[3-9][0-9]{_PHONE_SEPARATOR}[0-9]{{4}}{_PHONE_SEPARATOR}[0-9]{{4}})"
-    # 先匹配完整分组，避免把超过 19 位的分组编号截成有效卡号。
-    rf"|(?P<BANK_CARD>[0-9]{{4}}(?:{_NUMBER_SPACE}+[0-9]{{4}}){{3,}}(?:{_NUMBER_SPACE}+[0-9]{{1,3}})?|[0-9]{{16,19}})"
-    r")(?![A-Za-z0-9_])"
-)
 
 
 class _Config(Protocol):
@@ -140,6 +131,7 @@ class _Message:
     contact: _Contact | None = _Contact()
     member_names: Mapping[str, str] = field(default_factory=dict)
     chatlab: bool = False
+    path_name: bool = False
 
 
 def _casefold_fields(row: dict) -> dict:
@@ -390,7 +382,7 @@ def _moect_contact_name(directory: Path, root: Path) -> str:
                 return parser.title
         except (OSError, UnicodeError):
             pass
-    return re.sub(r"^[0-9]+\s+", "", directory.name).strip()
+    return ""
 
 
 def _moect_messages(text: str, directory: Path, root: Path) -> Iterator[_Message]:
@@ -401,7 +393,8 @@ def _moect_messages(text: str, directory: Path, root: Path) -> Iterator[_Message
     records = json.loads(text[prefix.end():].rstrip().removesuffix(";"))
     if not isinstance(records, list):
         raise ValueError("微信归档分片必须包含消息数组。")
-    name = _moect_contact_name(directory, root)
+    title = _moect_contact_name(directory, root)
+    name = title or re.sub(r"^[0-9]+\s+", "", directory.name).strip()
     for item in records:
         if not isinstance(item, dict):
             continue
@@ -411,7 +404,8 @@ def _moect_messages(text: str, directory: Path, root: Path) -> Iterator[_Message
         row["timestamp"] = _local_timestamp(row.get("create_time")) or row.get("time_str")
         row["sender_id"] = row.get("sender_wxid")
         session = _text(row.get("session"))
-        yield _Message(row, _Contact(ids=(session,) if session else (), names=(name,) if name else ()))
+        yield _Message(row, _Contact(ids=(session,) if session else (), names=(name,) if name else ()),
+                       path_name=not title)
 
 
 def _read_messages(data: bytes, path: Path, root: Path) -> Iterable[_Message]:
@@ -447,27 +441,6 @@ def _is_noise(raw: str) -> bool:
     return not compact or compact in _GREETINGS
 
 
-def _valid_bank_card(number: str) -> bool:
-    """去掉分组空格，只把通过 Luhn 校验的 16 至 19 位数字视作卡号。"""
-    digits = re.sub(_NUMBER_SPACE, "", number)
-    if not 16 <= len(digits) <= 19:
-        return False
-    total = 0
-    for index, digit in enumerate(reversed(digits)):
-        value = int(digit) * (2 if index % 2 else 1)
-        total += value if value < 10 else value - 9
-    return total % 10 == 0
-
-
-def _redact_numbers(text: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        if match.lastgroup == "BANK_CARD" and not _valid_bank_card(match[0]):
-            return match[0]
-        return f"[REDACTED:{match.lastgroup}]"
-
-    return _SENSITIVE_NUMBER.sub(replace, text)
-
-
 def _to_turn(message: _Message, contact: _Contact, session_id: str, self_names: set[str]) -> HarvestTurn | None:
     row = message.row
     text_types = {"text", "文本", "0" if message.chatlab else "1"}
@@ -497,11 +470,32 @@ def _to_turn(message: _Message, contact: _Contact, session_id: str, self_names: 
     msg_id = _text(_first(row, *_MESSAGE_ID))
     seed = json.dumps([contact.identity(), msg_id], ensure_ascii=True) if msg_id else f"{session_id}|{timestamp}|{role}|{raw}"
     event_id = sha256(seed.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
-    text = _redact_numbers(raw)
+    legacy = _redact_numbers(raw)
+    text = clean_wechat_text(raw)
+    peer_name = ""
     if not mine:
-        name = " ".join((display or contact.display_name()).splitlines())
-        text = f"[对方·{_redact_numbers(name)}] {text}"
-    return HarvestTurn(role, text, event_id, timestamp)
+        old_name = " ".join((display or contact.display_name()).splitlines())
+        legacy = f"[对方·{_redact_numbers(old_name)}] {legacy}"
+        # ChatLab 的 sender 是成员编号。只有成员表或独立显示字段可授予姓名。
+        explicit = _first(row, 'sender_name', 'NickName')
+        if explicit is None and not message.chatlab:
+            explicit = _first(row, 'sender', 'from')
+        candidate = message.member_names.get(sender_id.casefold(), explicit)
+        ids = _keys(contact.ids + _aliases(row, ('sender_id', 'senderId', 'sender_wxid')))
+        if not isinstance(candidate, str) or candidate.strip().casefold() in ids:
+            candidate = ''
+        peer_name = safe_label(candidate, kind='person')
+        if (_keys((peer_name, sender, sender_id)) & self_names or peer_name.casefold() in _keys(contact.names)):
+            peer_name = ''
+        # 角色文本兼容旧导出的安全会话称呼，但不据此生成参与者。
+        label = candidate.strip() or (contact.names[0] if contact.names else '')
+        name = clean_wechat_text(label)
+        if not (safe_label(label, kind='person') or label.casefold() in _SELF_NAMES
+                or ('[REDACTED:' in name and len(name) <= 64 and name.isprintable())):
+            name = '对方'
+        text = f"[对方·{name}] {text}"
+    digest = _event_digest(session_id, event_id, role, legacy) if text != legacy else b''
+    return HarvestTurn(role, text, event_id, timestamp, peer_name, digest)
 
 
 def _hidden(path: Path) -> bool:
@@ -597,6 +591,20 @@ def _project(contact: _Contact, config: _Config, work: set[str], personal: set[s
     return config.work_project if is_work else config.personal_project
 
 
+def _scope(contact: _Contact, config: _Config, work: set[str], personal: set[str], project: str) -> str:
+    """白名单只授予采集资格，来源不唯一或项目容器冲突时不授予工作路由。"""
+    aliases = _keys(contact.aliases)
+    if aliases & personal:
+        return 'unknown' if aliases & work or project == 'wechat-work' else 'personal'
+    if len(aliases & work) != 1 or project == config.personal_project or not safe_label(project, kind='project'):
+        return 'unknown'
+    bindings = {value for key, value in config.contact_projects.items() if key.strip().casefold() in aliases}
+    if bindings:
+        return 'work_direct' if bindings == {project} and project not in (
+            config.work_project, 'wechat-work', 'wechat-personal') else 'unknown'
+    return 'work_aggregate' if config.work_project == project == 'wechat-work' else 'unknown'
+
+
 class WeChatSource:
     """仅解析本地导出，整文件重读时由事件标识交给上游去重。"""
 
@@ -653,6 +661,7 @@ class WeChatSource:
                     break
         self_names = _keys(config.self_names) if config.self_names else _SELF_NAMES
         session_id = project_hint = conversation_name = ""
+        scopes = set()
         turns = []
         for message in messages:
             contact = message.contact
@@ -668,9 +677,18 @@ class WeChatSource:
             if session_id and (session_id, project_hint) != (current, project):
                 return HarvestBatch("", "", (), checkpoint)
             session_id, project_hint = current, project
+            declared = _Contact(contact.ids) if message.path_name else message.contact
+            scopes.add(_scope(declared, config, work, personal, project) if declared.aliases else 'unknown')
             if not conversation_name and contact.names:
-                # 只透传显示名，不用内部会话 ID 充当标题；号码沿用微信专用脱敏。
-                conversation_name = _redact_numbers(contact.names[0])
+                label = contact.names[0]
+                if label.casefold() not in _keys(contact.ids):
+                    conversation_name = safe_label(label, kind='conversation')
+                    if not conversation_name:
+                        # 带占位符的旧式标题仍可全文搜索，绝不以去掉控制符后的新名字建边。
+                        masked = clean_wechat_text(label)
+                        if '[REDACTED:' in masked and masked.isprintable() and len(masked) <= 64:
+                            conversation_name = masked
             if turn := _to_turn(message, contact, session_id, self_names):
                 turns.append(turn)
-        return HarvestBatch(session_id, project_hint, tuple(turns), checkpoint, conversation_name=conversation_name)
+        return HarvestBatch(session_id, project_hint, tuple(turns), checkpoint, conversation_name=conversation_name,
+                            wechat_scope=next(iter(scopes)) if len(scopes) == 1 else 'unknown')
