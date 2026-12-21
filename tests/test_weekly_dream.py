@@ -68,6 +68,7 @@ def _episode(ids: list[str]) -> dict:
                                 "supersedes_ids": ids}]}
 
 
+@pytest.mark.slow
 def test_weekly_merges_projects_and_episodes_and_only_proposes_core(weekly_fixture) -> None:
     cfg, ids, paths, logs = weekly_fixture
     repo = cfg.memory_repo
@@ -118,9 +119,9 @@ def test_weekly_merges_projects_and_episodes_and_only_proposes_core(weekly_fixtu
     assert new.id in {row["id"] for row in panorama["episodic"]}
 
     # 下一次夜梦按别名写入时，应沿主卡指针更新，次卡保持已替代。
-    write_inbox_note(repo, "朝阳别名的后续", "新的交付边界。", project="alpha-alias")
+    source, _ = write_inbox_note(repo, "朝阳别名的后续", "新的交付边界。", project="alpha-alias")
     nightly = MockLLMClient([({"episodic_items": [], "daily_summary": "", "project_updates": [
-        {"project": "alpha-alias", "title": "补充测试", "content": "离线范围扩展到第二个现场。"},
+        {"project": "alpha-alias", "title": "补充测试", "content": "离线范围扩展到第二个现场。", "source_ids": [source.id]},
     ], "discarded_count": 0, "core_proposals": []}, 40)])
     result = run_dream(cfg, now=_NOW, skip_harvest=True, include_backfill=False, llm_client=nightly)
     assert result["status"] == "success" and result["updated"] == ["projects/alpha.md"], result
@@ -224,9 +225,9 @@ def test_daily_updates_main_card_through_weekly_long_alias_chain(memory_cfg):
         assert result["status"] == "success" and len(result["project_merges"]) == 1, result
 
     aliases_before = [path.read_bytes() for path in (first_path, second_path)]
-    _, pending = write_inbox_note(repo, "别名后续工作", "把范围扩展到第二现场。", project=first_name)
+    source, pending = write_inbox_note(repo, "别名后续工作", "把范围扩展到第二现场。", project=first_name)
     nightly = MockLLMClient([({"episodic_items": [], "daily_summary": "", "project_updates": [
-        {"project": first_name, "title": "范围更新", "content": "验收范围含第二现场。"},
+        {"project": first_name, "title": "范围更新", "content": "验收范围含第二现场。", "source_ids": [source.id]},
     ], "discarded_count": 0, "core_proposals": []}, 40)])
     result = run_dream(memory_cfg, now=_NOW, skip_harvest=True, llm_client=nightly)
     assert (result["status"], result["inbox_consumed"], result["updated"]) == ("success", 1, [main.rel_path]), result

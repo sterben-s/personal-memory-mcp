@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from personal_memory.config import AppConfig
-from personal_memory.harvest.claude_code import ClaudeCodeSource
+from personal_memory.harvest.claude_code import ClaudeCodeSource, _subagent_path
 
 
 class ClaudeCoworkSource(ClaudeCodeSource):
@@ -16,7 +16,7 @@ class ClaudeCoworkSource(ClaudeCodeSource):
         """排除遥测 NDJSON、重复审计 JSONL 和子代理。"""
         root = cfg.harvest.claude_cowork_dir
         return (path for path in root.glob("**/projects/session/*.jsonl") if path.is_file()
-                and all(part.casefold() != "subagents" for part in path.relative_to(root).parts[:-1]))
+                and not _subagent_path(path.relative_to(root)))
 
     def project_hint(self, path: Path, cwd: str) -> str:
         """保留完整工作目录，忽略 Cowork 日志目录的不透明 ID。"""

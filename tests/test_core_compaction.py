@@ -188,6 +188,7 @@ def test_rewrite_restores_core_if_status_write_fails(cfg, monkeypatch):
     assert list_core_proposals(cfg.memory_repo)[0]["status"] == "pending"
 
 
+@pytest.mark.slow
 def test_compaction_lock_dirty_path_and_data_only_snapshot(cfg):
     original = _set_body(cfg)
     repo = cfg.memory_repo
@@ -232,6 +233,7 @@ def test_weekly_reuses_its_model_and_remaining_budget(cfg, remaining):
     assert (cfg.memory_repo / _REL).read_bytes() == original
 
 
+@pytest.mark.slow
 def test_http_core_waterline_and_rewrite_approval(cfg):
     _set_body(cfg)
     init_memory_repo(cfg, init_git=True)

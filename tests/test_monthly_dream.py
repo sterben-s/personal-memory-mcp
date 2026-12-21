@@ -61,6 +61,7 @@ def _merged(*docs):
                                 "supersedes_ids": [doc.id for doc in docs]}]}
 
 
+@pytest.mark.slow
 def test_monthly_combines_cross_week_episodes_and_project_aliases_and_proposes_core(cfg, monkeypatch):
     repo = cfg.memory_repo
     first, first_path = _episode(cfg, "窗口第一天", 30)

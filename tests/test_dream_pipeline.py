@@ -34,6 +34,7 @@ from personal_memory.dream import (
 )
 from personal_memory.dream import llm_client, runner
 from personal_memory.dream.prompts import SYSTEM_PROMPT, DreamSchemaError, build_user_prompt
+from personal_memory.harvest.base import HarvestTurn, chunk_turns
 from personal_memory.index import count_pending_proposals, get_access_stats, get_document_row, open_db, search_memories, sync_index
 from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS
 from personal_memory.models import CHINA_TZ, MemoryDocument
@@ -65,6 +66,34 @@ def _response(*, project: str = "alpha", supersedes: list[str] | None = None) ->
         }],
         "project_updates": [], "core_proposals": [], "discarded_count": 0,
     }
+
+
+def _with_batch_sources(response: dict, prompt: dict) -> dict:
+    """补齐不专门测试来源的成功响应。提案证据由用例明确列出。"""
+    source_ids = [fragment["id"] for fragment in prompt["fragments"]]
+    sourced = dict(response)
+    for group in ("episodic_items", "project_updates"):
+        sourced[group] = [dict(item, source_ids=source_ids) for item in response[group]]
+    if response.get("daily_summary"):
+        sourced["summary_source_ids"] = source_ids
+    return sourced
+
+
+class _BatchSourceClient(MockLLMClient):
+    def complete(self, system_prompt, user_prompt):
+        response = super().complete(system_prompt, user_prompt)
+        return _with_batch_sources(response, json.loads(user_prompt))
+
+
+def _write_proposal_fragment(cfg, ref, quote, *, assistant_text=""):
+    turns = [HarvestTurn("user", quote)]
+    if assistant_text:
+        turns.append(HarvestTurn("assistant", assistant_text))
+    body, = chunk_turns(turns)
+    doc = MemoryDocument(ref, f"inbox/pending/{ref}.md", "inbox", f"片段 {ref}", body,
+                         project="alpha", source_agent="codex", created_at=_NOW.isoformat(),
+                         extra_meta={"kind": "harvest_chunk", "session_id": f"fixture-{ref}"})
+    return doc, _write_document(cfg, doc)
 
 
 def _write_doc(cfg: AppConfig, doc_id: str, *, age: int, bucket: str = "episodic", **meta) -> Path:
@@ -321,7 +350,7 @@ def test_daily_dream_validates_and_persists_deadline(memory_cfg: AppConfig, dead
     response = _response()
     response["episodic_items"][0]["valid_until"] = deadline
     assert parse_dream_output(response)["episodic_items"][0]["valid_until"] == expected
-    client = MockLLMClient([(response, 20)])
+    client = _BatchSourceClient([(response, 20)])
     result = run_dream(cfg, skip_harvest=True, now=_NOW, llm_client=client)
     path, = list((cfg.memory_repo / "episodic").glob("*.md"))
     doc, _ = parse_markdown_file(path, path.relative_to(cfg.memory_repo).as_posix(), "episodic")
@@ -329,6 +358,81 @@ def test_daily_dream_validates_and_persists_deadline(memory_cfg: AppConfig, dead
     system, prompt = client.calls[0]
     assert '"valid_until":""' in system and "长期教训" in system
     assert json.loads(prompt)["fragments"][0]["valid_until"] == "2030-06-25"
+
+
+@pytest.mark.parametrize("tail", [
+    "最后一项验收通过。", "- 最后一项验收通过", '结论为 "可复用"',
+    "用户要求保留“旧版参数”", "用户要求保留「旧版『仅限离线』参数」。",
+    "用户确认“先复核”\n再保留‘旧版参数’。", "末段记录了引号字面量 `“`。",
+    "记录解析器测试通过。\n~~~text\n“\n~~~", "参数示例。\n```txt\n\n「\n```\n已确认。",
+])
+def test_daily_dream_keeps_complete_long_episode_body(memory_cfg, tail):
+    repo = memory_cfg.memory_repo
+    _write_doc(memory_cfg, "source", age=0, bucket="inbox/pending", project="alpha")
+    secret = "sk-" + "a" * 24
+    lead = "已经完成两轮虚构验收，并记录故障排查依据。\n" * 32
+    response = _response()
+    response["episodic_items"][0]["source_ids"] = ["source"]
+    response["episodic_items"][0]["content"] = f"{lead}\n演示凭据 {secret} 已撤销。\n\n{tail}"
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 25)]), now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("success", 1)
+    rel, = report["created"]
+    episode, _ = parse_markdown_file(repo / rel, rel, "episodic")
+    assert episode.body == f"{lead}\n演示凭据 [REDACTED:API_KEY] 已撤销。\n\n{tail}"
+    assert episode.extra_meta["source_ids"] == ["source"]
+
+
+@pytest.mark.parametrize("queue", ["pending", "backfill"])
+@pytest.mark.parametrize(("tail", "reason"), [
+    ("x" * 8001, "8000"), ("仍需复核，", "截断"), ("still reviewing,", "截断"),
+    ("用户同时强调", "截断"), ("用户补充：“", "截断"), ('用户补充: "', "截断"),
+    ("用户补充：“仍需复核", "截断"), ("用户要求保留“旧版参数", "截断"),
+    ("用户要求保留「旧版『离线』参数", "截断"),
+], ids=["oversize", "comma", "ascii-comma", "unfinished-attribution", "opening-quote", "ascii-quote",
+        "unclosed-quote", "quote-without-colon", "unclosed-outer-quote"])
+def test_daily_dream_retains_batch_with_invalid_episode_body(memory_cfg, queue, tail, reason):
+    repo = memory_cfg.memory_repo
+    for ref in ("first", "second"):
+        _write_doc(memory_cfg, ref, age=0, bucket=f"inbox/{queue}", project="alpha")
+    before = _snapshot(repo / "inbox")
+    sentinel = "虚构正文中的审计禁入标记"
+    response = _response()
+    good = response["episodic_items"][0]
+    good["source_ids"] = ["first"]
+    response["episodic_items"].append(dict(good, content=f"{sentinel}。\n{tail}", source_ids=["second"]))
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 25)]), now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("failed", 0)
+    assert _snapshot(repo / "inbox") == before and report["created"] == []
+    failure, = report["failed_batches"]
+    assert failure["queue"] == queue
+    assert set(failure["sources"]) == {f"inbox/{queue}/first.md", f"inbox/{queue}/second.md"}
+    morning_report = (repo / report["report_path"]).read_text(encoding="utf-8")
+    with open_db(memory_cfg) as conn:
+        audit = conn.execute("SELECT error_message FROM dream_runs WHERE run_id = ?", (report["run_id"],)).fetchone()[0]
+    for text in (failure["reason"], morning_report, audit):
+        assert "episodic_items[1]" in text and reason in text and sentinel not in text
+
+
+@pytest.mark.parametrize("queue", ["pending", "backfill"])
+def test_daily_dream_persists_sources_per_episode(memory_cfg, queue):
+    repo = memory_cfg.memory_repo
+    event_time = (_NOW - timedelta(days=30)).isoformat()
+    for ref in ("a", "b", "c", "discard"):
+        _write_doc(memory_cfg, ref, age=0, bucket=f"inbox/{queue}", project="alpha",
+                   extra_meta={"event_time": event_time})
+    response = dict(_response(), discarded_ids=["discard"], discarded_count=1)
+    first = response["episodic_items"][0]
+    first["source_ids"] = ["b", "a"]
+    response["episodic_items"].append(dict(first, title="独立结论", source_ids=["c", "b"]))
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 25)]), now=_NOW)
+    assert (report["status"], report["inbox_consumed"]) == ("success", 4)
+    cards = [parse_markdown_file(repo / rel, rel, "episodic")[0] for rel in report["created"]]
+    assert {card.title: card.extra_meta["source_ids"] for card in cards} == {
+        "阶段决策": ["b", "a"], "独立结论": ["c", "b"],
+    }
+    if queue == "backfill":
+        assert all(card.extra_meta["source_kind"] == "backfill" and card.extra_meta["event_time"] == event_time
+                   for card in cards)
 
 
 @pytest.mark.parametrize("case", [
@@ -408,16 +512,19 @@ def test_batch_accounting_requires_sources_for_each_product(memory_cfg, kind, mo
 
 
 def test_batch_accounting_accepts_combined_destinations_and_shared_evidence(memory_cfg):
-    for ref in ("a", "b", "c", "d", "e"):
+    for ref in ("a", "b", "c", "e"):
         _write_doc(memory_cfg, ref, age=0, bucket="inbox/pending", project="alpha")
+    quotes = ["我长期负责现场验收。", "现场验收一直由我负责。"]
+    for ref, quote in zip(("d", "f"), quotes, strict=True):
+        _write_proposal_fragment(memory_cfg, ref, quote)
     response = dict(_response(), daily_summary="今天的变化", summary_source_ids=["a", "b"], discarded_ids=["e"],
                     discarded_count=1)
     response["episodic_items"][0]["source_ids"] = ["b"]
     response["project_updates"] = [{"title": "阶段", "content": "新阶段", "source_ids": ["c"]}]
     response["core_proposals"] = [{"target_file": "profile.md", "title": "角色", "reason": "多次确认",
-                                   "suggested_markdown": "参与验收", "source_ids": ["d"]}]
+                                   "suggested_markdown": "参与验收", "source_ids": ["d", "f"], "user_quotes": quotes}]
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(json.dumps(response), 25)]), now=_NOW)
-    assert (report["status"], report["inbox_consumed"], report["discarded_count"]) == ("success", 5, 1)
+    assert (report["status"], report["inbox_consumed"], report["discarded_count"]) == ("success", 6, 1)
     assert all(len(report[key]) == 1 for key in ("daily", "created", "updated", "proposals"))
 
 
@@ -428,7 +535,7 @@ def test_only_visible_active_episodes_can_be_superseded_and_next_batch_sees_new_
     _write_doc(memory_cfg, "old", age=2, project="alpha")
     for age in (1, 0):
         _write_doc(memory_cfg, f"input{age}", age=age, bucket="inbox/pending", project="alpha")
-    client = MockLLMClient([(_response(supersedes=["old", card.id]), 20) for _ in range(2)])
+    client = _BatchSourceClient([(_response(supersedes=["old", card.id]), 20) for _ in range(2)])
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert report["status"] == "success" and report["superseded"] == ["episodic/old.md"]
     assert path.read_bytes() == before
@@ -450,7 +557,7 @@ def test_next_batch_sees_latest_project_card_once_but_cannot_supersede_it(memory
     first = dict(_response(), episodic_items=[], project_updates=[{"title": "新阶段", "content": "验收完成。"}])
     second = _response(supersedes=["proj_alpha"])
     second["episodic_items"][0]["related_ids"] = ["proj_alpha"]
-    client = MockLLMClient([(first, 20), (second, 20)])
+    client = _BatchSourceClient([(first, 20), (second, 20)])
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert report["status"] == "success" and report["superseded"] == []
     rel, = report["updated"]
@@ -464,6 +571,37 @@ def test_next_batch_sees_latest_project_card_once_but_cannot_supersede_it(memory
     assert note.related_ids == [card.id] and note.supersedes == []
 
 
+def test_legacy_fenced_role_example_preserves_following_user_reason():
+    doc = MemoryDocument(
+        "old", "inbox/pending/old.md", "inbox", "旧对话",
+        "用户：保留离线。\n~~~text\n助手：示例\n~~~\n原因是无网也要工作。",
+    )
+    payload = json.loads(build_user_prompt("alpha", [doc], []))
+    assert [row["content"] for row in payload["user_utterances"]] == ["保留离线。 原因是无网也要工作。"]
+
+
+def test_legacy_fence_crossing_role_ends_trusted_user_text():
+    doc = MemoryDocument(
+        "old", "inbox/pending/old.md", "inbox", "旧对话",
+        "用户：先检查记录。\n~~~text\n\n助手：示例。\n~~~\n最后决定取消离线。",
+    )
+    payload = json.loads(build_user_prompt("alpha", [doc], []))
+    assert [row["content"] for row in payload["user_utterances"]] == ["先检查记录。"]
+    assert "最后决定取消离线。" in payload["fragments"][0]["content"]
+
+
+@pytest.mark.parametrize("fence", ["", "\n```text"])
+def test_legacy_ambiguous_user_header_is_context_only(fence):
+    doc = MemoryDocument(
+        "old", "inbox/pending/old.md", "inbox", "旧对话",
+        f"用户：保留真实开场。\n还有一行原话。{fence}\n\n助手：下面是一段虚构对话。\n\n用户：以后都开灯。",
+        extra_meta={"kind": "harvest_chunk"},
+    )
+    payload = json.loads(build_user_prompt("alpha", [doc], []))
+    assert [item["content"] for item in payload["user_utterances"]] == ["保留真实开场。 还有一行原话。"]
+    assert "以后都开灯。" in payload["fragments"][0]["content"]
+
+
 def test_user_evidence_keeps_first_late_corrections_and_last_turn_under_both_caps():
     fragments = []
     for index in range(12):
@@ -472,8 +610,8 @@ def test_user_evidence_keeps_first_late_corrections_and_last_turn_under_both_cap
             turns[6] = "之前方案作废，改成离线。"
         if index == 11:
             turns[-1] = "说明" * 500 + "最后决定取消同步。"
-        fragments.append(MemoryDocument(str(index), f"inbox/pending/{index}.md", "inbox", "讨论",
-                                        "\n\n".join(f"用户：{text}" for text in turns)))
+        body, = chunk_turns(HarvestTurn("user", text) for text in turns)
+        fragments.append(MemoryDocument(str(index), f"inbox/pending/{index}.md", "inbox", "讨论", body))
     evidence = json.loads(build_user_prompt("alpha", fragments, []))["user_utterances"]
     assert len(evidence) <= 24 and all(len(item["content"]) <= 480 for item in evidence)
     assert evidence[0]["content"] == "第0片第0问"
@@ -490,23 +628,27 @@ def test_t11_extract_conflicts_proposals_and_audit(memory_cfg: AppConfig) -> Non
     core_before = _snapshot(core)
     old = _write_doc(cfg, "old", age=5, project="alpha")
     other = _write_doc(cfg, "other", age=5, project="beta")
-    first, first_path = write_inbox_note(cfg.memory_repo, "片段一", "必须先验证方案。", project="alpha")
+    quotes = ["我一直先做小规模验证。", "小规模验证是我的固定做法。"]
+    first, first_path = _write_proposal_fragment(cfg, "first", quotes[0])
     response = _response(supersedes=["old", "core_decision_style", "other", "missing"])
     response["project_updates"] = [
         {"project": "alpha", "title": "高层背景", "salience": -1, "tags": [], "content": "进入验证阶段。"},
     ]
     response["core_proposals"] = [
         {"target_file": "decision_style.md", "title": "先小规模验证", "reason": "连续两次强调。",
-         "suggested_markdown": "先比较两种方案的长期成本。"},
+         "suggested_markdown": "先比较两种方案的长期成本。",
+         "source_ids": [first.id, "second"], "user_quotes": quotes},
     ]
-    client = MockLLMClient([(response, 100)])
+    client = _BatchSourceClient([(response, 100)])
     harvested = []
 
     def harvest(config: AppConfig, *, dry_run: bool) -> dict:
         assert config is cfg and not dry_run
         # 收割的内层上下文沿用当前做梦锁。
         with DreamLock(config.memory_repo, purpose="harvest"):
-            _, path = write_inbox_note(config.memory_repo, "片段二", "password=fixture-only-value", project="alpha")
+            _, path = _write_proposal_fragment(
+                config, "second", quotes[1], assistant_text="password=fixture-only-value",
+            )
             harvested.append((path, path.read_bytes()))
         return {"status": "success", "harvested_count": 1}
 
@@ -540,7 +682,9 @@ def test_t11_extract_conflicts_proposals_and_audit(memory_cfg: AppConfig) -> Non
     proposal_text = (cfg.memory_repo / proposal).read_text(encoding="utf-8")
     assert proposal.startswith("proposals/") and "- **目标文件**：`decision_style.md`" in proposal_text
     pending_proposal, = list_pending_proposals(cfg.memory_repo)
-    assert (pending_proposal["target_file"], pending_proposal["reason"]) == ("decision_style.md", "连续两次强调。")
+    assert pending_proposal["target_file"] == "decision_style.md"
+    assert pending_proposal["reason"].startswith("连续两次强调。")
+    assert all(quote in pending_proposal["reason"] for quote in quotes)
     assert "先比较两种方案" in proposal_text and "非法目标" not in proposal_text
     assert not (cfg.memory_repo / "projects/beta.md").exists()
     raw = (cfg.memory_repo / report["report_path"]).read_bytes()
@@ -589,6 +733,7 @@ def _init_test_git(repo: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     return git_ops.run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
+@pytest.mark.slow
 def test_t11_budget_partial_saves_completed_batches(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     """预算超限保留后续批次，同时将先前完成的批次写入审计并生成快照。"""
     cfg = memory_cfg
@@ -601,7 +746,7 @@ def test_t11_budget_partial_saves_completed_batches(memory_cfg: AppConfig, monke
     # 首批有完整提示词和回复空间，后两批只剩 100 个令牌。
     first_cost = preview[0]["estimated_prompt_tokens"] + 400
     cfg.dream.max_tokens_per_run = first_cost + 100
-    client = MockLLMClient([(_response(), first_cost)])
+    client = _BatchSourceClient([(_response(), first_cost)])
 
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"], report["tokens_used"]) == ("partial", 1, first_cost)
@@ -683,7 +828,7 @@ def test_t11_batch_write_failure_restores_pending_and_outputs(memory_cfg: AppCon
         return replace_file(source, target)
 
     monkeypatch.setattr(runner.os, "replace", fail_move)
-    report = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 10)]), now=_NOW)
+    report = run_dream(cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 10)]), now=_NOW)
     assert report["status"] == "failed" and report["inbox_consumed"] == 0
     assert pending.read_bytes() == original and daily_path.read_bytes() == original_daily
     assert report["daily"] == []
@@ -724,6 +869,7 @@ def test_t12_decay_math_grace_access_pinned_and_archive(memory_cfg: AppConfig) -
         assert get_document_row(conn, "old")["bucket"] == "archive"
 
 
+@pytest.mark.slow
 def test_t13_two_real_processes_use_same_lock(memory_cfg: AppConfig, tmp_path: Path) -> None:
     """一个真实子进程持有锁，另一个真实子进程退出 locked，源数据保持一致。"""
     cfg = memory_cfg
@@ -803,6 +949,7 @@ def test_t13_reclaims_stale_locks_without_stealing_live_owner(memory_cfg: AppCon
     assert not lock.path.exists()
 
 
+@pytest.mark.slow
 def test_t13_git_revert_restores_tracked_memory(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     """做梦触发真实 Git 快照，真实 revert 恢复全部受跟踪的 Markdown。"""
     cfg = memory_cfg
@@ -810,7 +957,9 @@ def test_t13_git_revert_restores_tracked_memory(memory_cfg: AppConfig, monkeypat
     init_memory_repo(cfg, init_git=False)
     old = _write_doc(cfg, "old", age=5, project="alpha")
     dormant = _write_doc(cfg, "dormant", age=90, project="alpha", salience=0.1)
-    pending, source = write_inbox_note(repo, "待提炼", "保留原始片段。", project="alpha")
+    quotes = ["我每次都检查维护成本。", "维护成本是我的固定检查项。"]
+    pending, source = _write_proposal_fragment(cfg, "first", quotes[0])
+    second, other_source = _write_proposal_fragment(cfg, "second", quotes[1])
     human_tracked = repo / "manual-edits.md"
     atomic_write_text(human_tracked, "人工基线。")
     baseline = _init_test_git(repo, monkeypatch)
@@ -827,15 +976,17 @@ def test_t13_git_revert_restores_tracked_memory(memory_cfg: AppConfig, monkeypat
     human_status = git_ops.git_worktree_status(repo)
     response = _response(supersedes=["old"])
     response["core_proposals"] = [{"target_file": "decision_style.md", "title": "审批建议", "reason": "重复出现。",
-                                  "suggested_markdown": "检查维护成本。"}]
+                                  "suggested_markdown": "检查维护成本。",
+                                  "source_ids": [pending.id, second.id], "user_quotes": quotes}]
 
-    report = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 25)]), now=_NOW)
+    report = run_dream(cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 25)]), now=_NOW)
     assert report["status"] == "success" and report["git_commit_sha"], report
     assert git_ops.run_git(repo, "rev-parse", "HEAD^").stdout.strip() == baseline
     assert git_ops.run_git(repo, "log", "-1", "--format=%s").stdout.strip() == (
         "dream(2030-06-15): +1 episodic, ~0 proj, -1 archived, 1 proposals"
     )
-    assert not source.exists() and not dormant.exists() and old.read_bytes() != original_files["episodic/old.md"]
+    assert report["inbox_consumed"] == 2 and not source.exists() and not other_source.exists()
+    assert not dormant.exists() and old.read_bytes() != original_files["episodic/old.md"]
     changed = git_ops.run_git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", "HEAD").stdout
     assert set(filter(None, changed.split("\0"))) == set(report["changed_paths"])
     assert set(human_files).isdisjoint(report["changed_paths"])
@@ -857,11 +1008,13 @@ def test_t13_git_revert_restores_tracked_memory(memory_cfg: AppConfig, monkeypat
     with open_db(cfg) as conn:
         assert get_document_row(conn, created_rel) is None
         assert get_document_row(conn, pending.id)["bucket"] == "inbox"
+        assert get_document_row(conn, second.id)["bucket"] == "inbox"
         assert get_document_row(conn, "old")["status"] == "active"
         assert get_document_row(conn, "dormant")["bucket"] == "episodic"
 
 
 @pytest.mark.parametrize("bucket", ["projects", "daily"])
+@pytest.mark.slow
 def test_b09_protects_note_edited_while_model_returns(
     memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch, bucket: str,
 ) -> None:
@@ -878,7 +1031,7 @@ def test_b09_protects_note_edited_while_model_returns(
         response["project_updates"] = [{"project": "alpha", "title": "拟更新", "content": "模型文字。"}]
     before = _init_test_git(repo, monkeypatch)
 
-    class EditingClient(MockLLMClient):
+    class EditingClient(_BatchSourceClient):
         def complete(self, system_prompt, user_prompt):
             atomic_write_text(card, card.read_text(encoding="utf-8") + "人工草稿。\n")
             return super().complete(system_prompt, user_prompt)
@@ -892,6 +1045,7 @@ def test_b09_protects_note_edited_while_model_returns(
 
 
 @pytest.mark.parametrize("after_preflight", [False, True], ids=["before-snapshot", "after-preflight"])
+@pytest.mark.slow
 def test_b09_freezes_project_update_against_same_path_manual_edit(
     memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch, after_preflight: bool,
 ) -> None:
@@ -941,7 +1095,7 @@ def test_b09_freezes_project_update_against_same_path_manual_edit(
 
         monkeypatch.setattr(runner, "_write_report", edit_before_snapshot)
 
-    report = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     frozen, = freeze
     assert card.read_text(encoding="utf-8") == frozen + marker
     head_card = git_ops.run_git(repo, "show", f"HEAD:{rel}").stdout
@@ -962,6 +1116,7 @@ def test_b09_freezes_project_update_against_same_path_manual_edit(
 
 
 @pytest.mark.parametrize("bucket", ["proposals", "projects", "episodic", "daily"])
+@pytest.mark.slow
 def test_b09_keeps_writer_bytes_if_edited_before_writer_returns(
     memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch, bucket: str,
 ) -> None:
@@ -969,7 +1124,9 @@ def test_b09_keeps_writer_bytes_if_edited_before_writer_returns(
     cfg = memory_cfg
     repo = cfg.memory_repo
     init_memory_repo(cfg, init_git=False)
-    write_inbox_note(repo, "拟提炼", "待处理正文。", project="alpha")
+    quotes = ["我一直记录决策依据。", "记录决策依据是我的固定做法。"]
+    first, _ = _write_proposal_fragment(cfg, "first", quotes[0])
+    second, _ = _write_proposal_fragment(cfg, "second", quotes[1])
     baseline = _init_test_git(repo, monkeypatch)
     index = repo / ".git/index"
     original_index = index.read_bytes()
@@ -978,7 +1135,8 @@ def test_b09_keeps_writer_bytes_if_edited_before_writer_returns(
     response["project_updates"] = [{"project": "alpha", "title": "拟更新", "content": "项目背景。"}]
     response["daily_summary"] = "本批工作进展。"
     response["core_proposals"] = [{"target_file": "decision_style.md", "title": "待审核建议",
-                                  "reason": "反复强调。", "suggested_markdown": "记录决策依据。"}]
+                                  "reason": "反复强调。", "suggested_markdown": "记录决策依据。",
+                                  "source_ids": [first.id, second.id], "user_quotes": quotes}]
     manual = "人工追加手稿。\n".encode("utf-8")
     frozen: dict[Path, bytes] = {}
 
@@ -992,7 +1150,7 @@ def test_b09_keeps_writer_bytes_if_edited_before_writer_returns(
         return written
 
     monkeypatch.setattr(storage_repo, "atomic_write_text", append_after_atomic_write)
-    report = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     path, = frozen
     rel = path.relative_to(repo).as_posix()
     assert report["status"] == "partial" and report["git_commit_sha"] is None, report
@@ -1009,7 +1167,7 @@ def test_n01_preserves_successful_harvest_results_with_file_errors(memory_cfg: A
     write_inbox_note(cfg.memory_repo, "已入箱", "既有正文。", project="alpha")
     before = _snapshot(cfg.memory_repo)
     private_error = "private-source-file-with-fixture-secret.jsonl"
-    client = MockLLMClient([(_response(), 20)])
+    client = _BatchSourceClient([(_response(), 20)])
 
     def harvest_partial(config: AppConfig, *, dry_run: bool) -> dict:
         assert config is cfg
@@ -1068,13 +1226,13 @@ def test_n01_cli_dry_run_preserves_local_preview_when_harvest_fails(
 def test_second_dream_run_appends_to_same_day_report(memory_cfg: AppConfig) -> None:
     cfg = memory_cfg
     write_inbox_note(cfg.memory_repo, "晨间材料", "虚构晨间材料。", project="alpha")
-    morning = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(_response(), 37)]), now=_NOW)
+    morning = run_dream(cfg, skip_harvest=True, llm_client=_BatchSourceClient([(_response(), 37)]), now=_NOW)
     assert morning["status"] == "success"
     path = cfg.memory_repo / morning["report_path"]
     original = path.read_bytes()
     write_inbox_note(cfg.memory_repo, "午间材料", "虚构午间材料。", project="alpha")
     noon = run_dream(cfg, skip_harvest=True, include_backfill=False,
-                     llm_client=MockLLMClient([(_response(), 53)]), now=_NOW.replace(hour=12, minute=34, second=56))
+                     llm_client=_BatchSourceClient([(_response(), 53)]), now=_NOW.replace(hour=12, minute=34, second=56))
     assert noon["status"] == "success" and noon["report_path"] == morning["report_path"]
     assert path.read_bytes().startswith(original)
     report = path.read_text(encoding="utf-8")
@@ -1206,7 +1364,7 @@ def test_deepseek_request_budget_and_retries(memory_cfg: AppConfig, monkeypatch:
         if len(reservations) in (1, 2):
             raise HTTPError(request.full_url, 429 if len(reservations) == 1 else 503, "模拟错误", None, None)
         if len(reservations) == 3:
-            raise URLError("模拟响应丢失")
+            raise URLError(ConnectionRefusedError("模拟连接拒绝"))
         return b'{"usage":{"total_tokens":45},"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}'
 
     client = DeepSeekClient(cfg, transport=transport)
@@ -1292,11 +1450,17 @@ def test_deepseek_mixed_retryable_statuses_do_not_reduce_backoff(memory_cfg, mon
 
 
 @pytest.mark.parametrize("limit", [100, 25_000])
-@pytest.mark.parametrize("failure", ["oversized", "short-body"])
+@pytest.mark.parametrize("failure", ["oversized", "short-body", "read-error"])
 def test_deepseek_blocks_more_requests_if_error_usage_cannot_be_read(memory_cfg, limit, failure):
     memory_cfg.dream.max_tokens_per_run = limit
     headers = Message()
-    if failure == "oversized":
+    if failure == "read-error":
+        class BrokenBody(BytesIO):
+            def read(self, size=-1):
+                raise ValueError("fixture-private-body")
+
+        body = BrokenBody()
+    elif failure == "oversized":
         body = BytesIO(json.dumps({"error":"x" * 70_000, "usage":{"total_tokens":80}}).encode())
     else:
         headers["Content-Length"] = "500"
@@ -1310,8 +1474,9 @@ def test_deepseek_blocks_more_requests_if_error_usage_cannot_be_read(memory_cfg,
         return b'{"usage":{"total_tokens":40},"choices":[{"message":{"content":"{}"}}]}'
 
     client = DeepSeekClient(memory_cfg, transport=transport, sleep_fn=delays.append)
-    with pytest.raises(LLMClientError, match="HTTP 503.*无法确认.*用量"):
+    with pytest.raises(LLMClientError, match="HTTP 503.*无法确认用量") as raised:
         client.complete("s", "u")
+    assert "fixture-private-body" not in str(raised.value)
     assert client.tokens_used == min(16_418, limit)
     assert body.closed and len(calls) == 1 and delays == []
     with pytest.raises(TokenBudgetExceeded):
@@ -1387,6 +1552,65 @@ def test_http_200_interrupted_body_keeps_reservation_and_stops_run(memory_cfg, m
     assert client.complete("s", "u") == "{}" and client.tokens_used == 40
 
 
+@pytest.mark.parametrize("failure", ["timeout", "wrapped-timeout", "reset", "wrapped-reset", "http", "url", "unknown"])
+def test_deepseek_uncertain_transport_keeps_reservation_and_stops_run(memory_cfg, failure):
+    from http.client import RemoteDisconnected
+
+    memory_cfg.dream.max_tokens_per_run = 25_000
+    calls, delays = [], []
+    secret = "fixture-private-identity"
+    errors = {
+        "timeout": TimeoutError(secret),
+        "wrapped-timeout": URLError(TimeoutError(secret)),
+        "reset": ConnectionResetError(secret),
+        "wrapped-reset": URLError(ConnectionResetError(secret)),
+        "http": RemoteDisconnected(secret),
+        "url": URLError(secret),
+        "unknown": ValueError(secret),
+    }
+
+    def transport(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise errors[failure]
+        return b'{"usage":{"total_tokens":40},"choices":[{"message":{"content":"{}"}}]}'
+
+    client = DeepSeekClient(memory_cfg, transport=transport, sleep_fn=delays.append)
+    with pytest.raises(LLMClientError) as raised:
+        client.complete("s", "u")
+    assert (len(calls), client.tokens_used, delays) == (1, 16_418, [])
+    summary = llm_client.llm_error_summary(raised.value)
+    assert "无法确认用量" in summary and secret not in summary
+    assert raised.value.__suppress_context__
+    with pytest.raises(TokenBudgetExceeded):
+        client.complete("s", "u")
+    assert len(calls) == 1
+    client.reset_budget()
+    assert client.complete("s", "u") == "{}" and client.tokens_used == 40
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("failure", ["refused", "dns"])
+def test_deepseek_unsent_request_retries_and_refunds(memory_cfg, failure, wrapped):
+    from socket import gaierror
+
+    memory_cfg.dream.max_tokens_per_run = 100
+    calls, delays = [], []
+
+    def transport(request, timeout):
+        calls.append(client.tokens_used)
+        error = ConnectionRefusedError if failure == "refused" else gaierror
+        reason = error("fixture-private-host")
+        raise URLError(reason) if wrapped else reason
+
+    client = DeepSeekClient(memory_cfg, transport=transport, sleep_fn=delays.append)
+    with pytest.raises(LLMClientError, match="网络异常") as raised:
+        client.complete("s", "u")
+    assert "fixture-private-host" not in str(raised.value)
+    assert calls == [100] * 4 and len(delays) == 3
+    assert client.tokens_used == 0
+
+
 @pytest.mark.parametrize("limit", [100, 25_000])
 def test_success_without_usage_keeps_reservation_and_blocks_further_requests(memory_cfg, limit):
     memory_cfg.dream.max_tokens_per_run = limit
@@ -1397,7 +1621,7 @@ def test_success_without_usage_keeps_reservation_and_blocks_further_requests(mem
         return b'{"choices":[{"message":{"content":"{}"}}]}'
 
     client = DeepSeekClient(memory_cfg, transport=transport)
-    with pytest.raises(LLMClientError, match="未返回有效的 token 用量"):
+    with pytest.raises(LLMClientError, match="未返回有效的 token 用量.*无法确认用量"):
         client.complete("s", "u")
     with pytest.raises(TokenBudgetExceeded):
         client.complete("s", "u")
@@ -1406,8 +1630,8 @@ def test_success_without_usage_keeps_reservation_and_blocks_further_requests(mem
 
 @pytest.mark.parametrize(("failure", "summary", "attempts"), [
     (429, "HTTP 429 限流", 4), (503, "HTTP 503 服务端错误", 4), (401, "HTTP 401 认证失败", 1),
-    ("connect", "连接超时", 4), ("read", "读取超时", 4), ("network", "网络异常", 4),
-    ("unknown", "传输失败", 1), ("injected", "模型调用失败", 1),
+    ("refused", "网络异常", 4), ("connect", "无法确认用量", 1), ("read", "无法确认用量", 1),
+    ("network", "无法确认用量", 1), ("unknown", "无法确认用量", 1), ("injected", "模型调用失败", 1),
 ])
 def test_dream_reports_sanitized_request_failure(memory_cfg, monkeypatch, failure, summary, attempts):
     cfg = memory_cfg
@@ -1421,6 +1645,8 @@ def test_dream_reports_sanitized_request_failure(memory_cfg, monkeypatch, failur
         if isinstance(failure, int):
             body = BytesIO(json.dumps({"error": sensitive}).encode())
             raise HTTPError("https://example.invalid/?ticket=fixture-query-value", failure, sensitive, Message(), body)
+        if failure == "refused":
+            raise URLError(ConnectionRefusedError(sensitive))
         if failure == "connect":
             raise URLError(TimeoutError(sensitive))
         if failure == "read":
@@ -1436,13 +1662,17 @@ def test_dream_reports_sanitized_request_failure(memory_cfg, monkeypatch, failur
 
     client = InjectedClient([]) if failure == "injected" else DeepSeekClient(cfg, transport=transport)
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
-    assert (report["status"], report["tokens_used"], len(calls)) == ("failed", 0, attempts)
+    assert (report["status"], len(calls)) == ("failed", attempts)
+    if summary == "无法确认用量":
+        assert report["tokens_used"] == client.tokens_used > 0
+    else:
+        assert report["tokens_used"] == 0
     assert pending.is_file()
     text = (cfg.memory_repo / report["report_path"]).read_text(encoding="utf-8")
     with open_db(cfg) as conn:
         row = conn.execute("SELECT error_message, tokens_used FROM dream_runs WHERE run_id = ?",
                            (report["run_id"],)).fetchone()
-    assert row["tokens_used"] == 0 and row["error_message"] == report["error_message"]
+    assert row["tokens_used"] == report["tokens_used"] and row["error_message"] == report["error_message"]
     for output in (text, row["error_message"]):
         assert summary in output
         assert not any(secret in output for secret in ("Authorization", "fixture-auth-value", "fixture-query-value"))
@@ -1537,6 +1767,31 @@ def test_b07_invalid_output_preserves_entire_pending_batch(memory_cfg: AppConfig
     assert not list((cfg.memory_repo / "inbox/processed").rglob("*.md"))
 
 
+@pytest.mark.parametrize('opener', ['"', "'", '`', ''])
+def test_prompt_redaction_preserves_next_decision_through_transport(memory_cfg, monkeypatch, opener):
+    decision = '最后决定保留离线功能。' + opener
+    body, = chunk_turns([
+        HarvestTurn('user', '先讨论两种模式。'),
+        HarvestTurn('assistant', f'示例 password={opener}fixturevalue'),
+        HarvestTurn('user', decision),
+    ])
+    doc = MemoryDocument('item', 'inbox/pending/item.md', 'inbox', '讨论', body)
+    prompt = build_user_prompt('', [doc], [])
+    captured = []
+
+    def transport(request, timeout):
+        captured.append(json.loads(request.data)['messages'][1]['content'])
+        return b'{"usage":{"total_tokens":45},"choices":[{"message":{"content":"{}"}}]}'
+
+    monkeypatch.setenv(memory_cfg.dream.api_key_env, 'fixture-credential')
+    DeepSeekClient(memory_cfg, transport=transport).complete('test', prompt)
+    for text in (prompt, captured[0]):
+        payload = json.loads(text)
+        assert 'fixturevalue' not in text and '[REDACTED:SECRET]' in text
+        assert decision in payload['fragments'][0]['content']
+        assert [row['content'] for row in payload['user_utterances']] == ['先讨论两种模式。', decision]
+
+
 def test_b03_public_client_redacts_both_prompts(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = memory_cfg
     cfg.dream.api_key_env = "PERSONAL_MEMORY_TEST_DREAM_KEY"
@@ -1583,6 +1838,7 @@ def test_b04_m01_preview_includes_redacted_unwritten_harvest_chunks(memory_cfg: 
     assert client.calls == [] and _snapshot(cfg.memory_repo) == before and not cfg.index_dir.exists()
 
 
+@pytest.mark.slow
 def test_b06_large_project_is_split_and_smaller_project_is_not_starved(memory_cfg: AppConfig) -> None:
     cfg = memory_cfg
     oversized, oversized_path = write_inbox_note(cfg.memory_repo, "超长单片", "超" * 42_000, project="alpha")
@@ -1600,7 +1856,7 @@ def test_b06_large_project_is_split_and_smaller_project_is_not_starved(memory_cf
             self.calls.append(prompt)
             assert llm_client.estimate_prompt_tokens(system, user) <= cfg.dream.max_tokens_per_run - self.tokens_used
             self.tokens_used += 500
-            return _response(project=prompt["project"])
+            return _with_batch_sources(_response(project=prompt["project"]), prompt)
 
     client = Client()
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
@@ -1618,7 +1874,7 @@ def test_b06_persists_fair_rotation_under_replenished_backlog(
     """紧预算下第一轮先服务 alpha，重建客户端后 zeta 获得下一轮优先权。"""
     cfg = memory_cfg
     # 留出核心提案准入提示的篇幅，仍只够在每轮处理一个项目的片段。
-    cfg.dream.max_tokens_per_run = 8_300
+    cfg.dream.max_tokens_per_run = len(SYSTEM_PROMPT.encode("utf-8")) + 4_800
     cfg.dream.api_key_env = "PERSONAL_MEMORY_TEST_DREAM_KEY"
     monkeypatch.setenv(cfg.dream.api_key_env, "fixture-credential")
     _, zeta_path = write_inbox_note(cfg.memory_repo, "旧短片", "旧片等候处理。", project="zeta")
@@ -1645,8 +1901,9 @@ def test_b06_persists_fair_rotation_under_replenished_backlog(
             usage = input_tokens + 128
             assert usage <= reserved, (input_tokens, reserved, calls)
             calls.append((prompt["project"], usage))
+            response = _with_batch_sources(_response(project=prompt["project"]), prompt)
             return json.dumps({"usage": {"total_tokens": usage}, "choices": [{
-                "message": {"content": json.dumps(_response(project=prompt["project"]))},
+                "message": {"content": json.dumps(response)},
             }]}).encode()
 
         report = run_dream(cfg, skip_harvest=True, llm_client=DeepSeekClient(cfg, transport=transport), now=_NOW)
@@ -1703,7 +1960,7 @@ def test_m03_project_update_is_excluded_from_same_batch_supersession(memory_cfg:
     write_inbox_note(cfg.memory_repo, "要更新", "新增背景。", project="alpha")
     response = _response(supersedes=["alpha"])
     response["project_updates"] = [{"project": "alpha", "title": "新阶段", "content": "新项目内容仍然可见。"}]
-    report = run_dream(cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     assert report["status"] == "success" and report["superseded"] == []
     card, _ = parse_markdown_file(path, "projects/alpha.md", "projects")
     assert card.status == "active" and "新项目内容仍然可见" in card.body
@@ -1774,12 +2031,18 @@ def test_bad_pending_batch_does_not_starve_history(memory_cfg, case, reason):
         _write_alias(memory_cfg, superseded_by="proj_alpha", superseded_by_path="projects/alpha.md")
         update = dict(_response(project="alias"), daily_summary="不可保留的摘要。",
                       project_updates=[{"title": "新阶段", "content": "暂不确定的更新。"}])
+        update["episodic_items"][0]["source_ids"] = [bad.id]
+        update["project_updates"][0]["source_ids"] = [bad.id]
+        update["summary_source_ids"] = [bad.id]
         replies.append((update, 20))
     elif case == "invalid":
         replies.append(({}, 20))
-    _, good = write_inbox_note(repo, "正常即时", "本轮可处理。", project="zeta")
-    _, past = _historical_input(memory_cfg, "past", _NOW - timedelta(days=60))
-    client = MockLLMClient([*replies, (_response(project="zeta"), 20), (_response(), 20)])
+    good_doc, good = write_inbox_note(repo, "正常即时", "本轮可处理。", project="zeta")
+    past_doc, past = _historical_input(memory_cfg, "past", _NOW - timedelta(days=60))
+    current, historical = _response(project="zeta"), _response()
+    current["episodic_items"][0]["source_ids"] = [good_doc.id]
+    historical["episodic_items"][0]["source_ids"] = [past_doc.id]
+    client = MockLLMClient([*replies, (current, 20), (historical, 20)])
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("partial", 2), report
     assert pending.read_bytes() == original and not past.exists() and not good.exists()
@@ -1807,7 +2070,7 @@ def test_damaged_pending_reported_without_starving_healthy_queues(memory_cfg, mo
         monkeypatch.setattr(Path, "read_text", deny_one_file)
     _, good = write_inbox_note(repo, "正常即时", "本轮可处理。", project="zeta")
     _, past = _historical_input(memory_cfg, "past", _NOW - timedelta(days=60))
-    client = MockLLMClient([(_response(project="zeta"), 20), (_response(), 20)])
+    client = _BatchSourceClient([(_response(project="zeta"), 20), (_response(), 20)])
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"], report["backfill_consumed"]) == ("partial", 2, 1), report
     assert not good.exists() and not past.exists() and path.read_bytes() == raw
@@ -1833,7 +2096,7 @@ def test_damaged_pending_preview_and_retry_are_isolated(memory_cfg):
     first = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([]), now=_NOW)
     assert first["status"] == "partial" and not first["processed"] and path.read_bytes() == b"\xff"
     _write_doc(memory_cfg, "retry", age=1, bucket="inbox/pending", project="alpha")
-    second = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(_response(), 20)]), now=_NOW)
+    second = run_dream(memory_cfg, skip_harvest=True, llm_client=_BatchSourceClient([(_response(), 20)]), now=_NOW)
     assert second["status"] == "success" and second["inbox_consumed"] == 1 and not path.exists()
 
 
@@ -1843,7 +2106,7 @@ def test_pending_edited_during_extraction_remains_while_history_advances(memory_
     doc, pending = write_inbox_note(repo, "待确认", "原稿。", project="zeta")
     _, past = _historical_input(memory_cfg, "past", _NOW - timedelta(days=60))
 
-    class EditingClient(MockLLMClient):
+    class EditingClient(_BatchSourceClient):
         def complete(self, system_prompt, user_prompt):
             if not self.calls:
                 if broken:
@@ -1879,7 +2142,7 @@ def test_cold_project_rollback_keeps_last_copy_if_archive_path_taken(memory_cfg,
 
     monkeypatch.setattr(runner.os, "replace", occupy_archive)
     response = dict(_response(), episodic_items=[], project_updates=[{"title": "续写", "content": "新阶段。"}])
-    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     assert report["status"] == "failed" and pending.exists()
     assert source.read_text(encoding="utf-8") == "其他归档原件。\n"
     assert "保留首次验收" in (repo / "projects/alpha.md").read_text(encoding="utf-8")
@@ -1904,7 +2167,7 @@ def test_cold_project_rollback_preserves_external_card_without_duplicate(memory_
 
     monkeypatch.setattr(runner.os, "replace", edit_before_failure)
     response = dict(_response(), episodic_items=[], project_updates=[{"title": "续写", "content": "新阶段。"}])
-    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     assert pending.is_file() and target.read_bytes() == serialize_document(external).encode("utf-8")
     assert report["status"] != "success" and not report["processed"]
     if same_id:
@@ -1934,7 +2197,7 @@ def test_dream_cold_project_tracks_both_sides_of_move(memory_cfg, monkeypatch, r
             return replace(src, dst)
 
         monkeypatch.setattr(runner.os, "replace", fail_move)
-    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     target = repo / "projects/alpha.md"
     if rollback:
         assert report["status"] == "failed" and not target.exists() and pending.exists()
@@ -1945,6 +2208,7 @@ def test_dream_cold_project_tracks_both_sides_of_move(memory_cfg, monkeypatch, r
         assert "保留首次验收" in target.read_text(encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_v14_dream_core_context_and_historical_timestamps(memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     """即时批次优先，历史事件按原日期落盘且不覆盖较新项目卡。"""
     cfg = memory_cfg
@@ -1972,7 +2236,12 @@ def test_v14_dream_core_context_and_historical_timestamps(memory_cfg: AppConfig,
     history["project_updates"] = [{"project": "alpha", "title": "旧草案", "content": "旧阶段尚未上线。"}]
     history["daily_summary"] = "整理了历史草案。"
     discard_only = {"episodic_items": [], "project_updates": [], "core_proposals": [], "discarded_count": 1}
-    client = MockLLMClient([(_response(project="zeta"), 30), (discard_only, 20), (history, 40)])
+    current = _response(project="zeta")
+    current["episodic_items"][0]["source_ids"] = [pending.id]
+    history["episodic_items"][0]["source_ids"] = [older.id]
+    history["project_updates"][0]["source_ids"] = [older.id]
+    history["summary_source_ids"] = [older.id]
+    client = MockLLMClient([(current, 30), (discard_only, 20), (history, 40)])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert report["status"] == "success" and report["tokens_used"] == 90, report
     assert report["inbox_consumed"] == 3 and report["superseded"] == []
@@ -2029,8 +2298,10 @@ def test_v14_b02_mixed_backfill_cannot_redate_old_decision_or_refresh_project(me
     _write_document(cfg, admin)
 
     response = _response(supersedes=[card.id])
-    response["episodic_items"][0].update(title="旧方向复盘", content=old.body)
-    response["project_updates"] = [{"project": "alpha", "title": "旧方向", "content": old.body}]
+    response["episodic_items"][0].update(title="旧方向复盘", content=old.body, source_ids=[old.id])
+    response["project_updates"] = [{"project": "alpha", "title": "旧方向", "content": old.body,
+                                    "source_ids": [old.id]}]
+    response.update(discarded_ids=[admin.id], discarded_count=1)
     client = MockLLMClient([(response, 40)])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert report["status"] == "success" and report["inbox_consumed"] == 2
@@ -2043,7 +2314,10 @@ def test_v14_b02_mixed_backfill_cannot_redate_old_decision_or_refresh_project(me
     assert episode.created_at == episode.updated_at == episode.extra_meta["event_time"] == earliest.isoformat()
     assert episode.extra_meta["source_kind"] == "backfill" and report["superseded"] == []
     current, _ = parse_markdown_file(path, card.rel_path, "projects")
-    assert current.to_frontmatter() == card.to_frontmatter()
+    assert current.to_frontmatter() == {
+        **card.to_frontmatter(),
+        "source_refs": {storage_repo.sha256_text(old.body): [old.id]},
+    }
     assert current.body.startswith(card.body + "\n\n## 历史补录") and old.body in current.body
     with open_db(cfg) as conn:
         assert get_document_row(conn, episode.id)["updated_at"] == earliest.isoformat()
@@ -2055,7 +2329,7 @@ def test_v14_b02_mixed_backfill_cannot_redate_old_decision_or_refresh_project(me
     appended, _, _ = storage_repo.upsert_project_note_with_bytes(
         root, "alpha", "较晚的回溯", "另一段历史说明。", historical_at=newer_historical.isoformat(),
     )
-    assert appended.to_frontmatter() == card.to_frontmatter()
+    assert appended.to_frontmatter() == current.to_frontmatter()
     assert appended.body.startswith(current.body + "\n\n## 历史补录") and "另一段历史说明。" in appended.body
 
 
@@ -2066,7 +2340,7 @@ def test_backfill_processes_newest_days_first(memory_cfg: AppConfig) -> None:
     newer = _NOW - timedelta(days=20)
     _historical_input(cfg, "older-day", older)
     _historical_input(cfg, "newer-day", newer)
-    client = MockLLMClient([(_response(), 40), (_response(), 40)])
+    client = _BatchSourceClient([(_response(), 40), (_response(), 40)])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert report["status"] == "success" and len(client.calls) == 2
     first_events = [item["event"] for item in json.loads(client.calls[0][1])["fragments"]]
@@ -2081,7 +2355,7 @@ def test_v14_backfill_respects_budget_and_opt_out(memory_cfg: AppConfig, opt_out
     _, old = _historical_input(cfg, "historical", _NOW - timedelta(days=40))
     _, queued = write_inbox_note(cfg.memory_repo, "新消息", "先消化。", project="zeta")
     cfg.dream.max_tokens_per_run = 6_000
-    client = MockLLMClient([(_response(project="zeta"), 5_900)])
+    client = _BatchSourceClient([(_response(project="zeta"), 5_900)])
     result = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW, include_backfill=not opt_out)
     assert result["status"] == ("success" if opt_out else "partial")
     assert len(client.calls) == result["inbox_consumed"] == 1 and not queued.exists() and old.is_file()
@@ -2089,12 +2363,13 @@ def test_v14_backfill_respects_budget_and_opt_out(memory_cfg: AppConfig, opt_out
 
 def test_v151_prompt_extracts_redacted_user_utterances_with_original_context() -> None:
     secret = "fixture-only-utterance-secret"
-    first = MemoryDocument(
-        "first", "inbox/pending/first.md", "inbox", "对话",
-        f"用户：优先方案甲。password={secret}\r\n补充原话。\r\n\r\n助手：报告输出。\r\n"
-        "```text\r\n用户：这是助手给出的示例。\r\n```\r\n\r\n用户：我否决方案乙。",
-        extra_meta={"event_time": "2030-06-11T17:00:00Z"},
-    )
+    body, = chunk_turns([
+        HarvestTurn("user", f"优先方案甲。password={secret}\r\n补充原话。"),
+        HarvestTurn("assistant", "报告输出。\r\n```text\r\n用户：这是助手给出的示例。\r\n```"),
+        HarvestTurn("user", "我否决方案乙。"),
+    ])
+    first = MemoryDocument("first", "inbox/pending/first.md", "inbox", "对话", body,
+                           extra_meta={"event_time": "2030-06-11T17:00:00Z"})
     long = MemoryDocument("long", "inbox/pending/long.md", "inbox", "长消息",
                           "用户：" + "字" * 1000, created_at=_NOW.isoformat())
     prompt = json.loads(build_user_prompt("alpha", [first, long], []))
@@ -2185,7 +2460,7 @@ def test_backfill_prompt_budget_stays_bounded_as_active_memories_grow(memory_cfg
     assert preview["fragment_count"] == 2 and preview["fits_budget"] is True
 
     response = _response(project=project, supersedes=["omitted", "inactive", "other-scope", "near-event"])
-    client = MockLLMClient([(response, 100)])
+    client = _BatchSourceClient([(response, 100)])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("success", 2)
     assert report["superseded"] == []
@@ -2239,7 +2514,7 @@ def test_workspace_root_inbox_labels_use_unscoped_batches(memory_cfg: AppConfig)
     ]
     work = _response(project="alpha")
     work["project_updates"] = [{"project": "alpha", "title": "架构边界", "content": "确认独立索引。"}]
-    client = MockLLMClient([(work, 100), (_response(project="alpha"), 100), (_response(project="alpha"), 100)])
+    client = _BatchSourceClient([(work, 100), (_response(project="alpha"), 100), (_response(project="alpha"), 100)])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("success", 8)
     assert report["updated"] == ["projects/alpha.md"]
@@ -2250,6 +2525,7 @@ def test_workspace_root_inbox_labels_use_unscoped_batches(memory_cfg: AppConfig)
     assert (cfg.memory_repo / processed_history).read_bytes() == original
 
 
+@pytest.mark.slow
 def test_v151_unscoped_batch_records_identified_projects_without_cross_supersession(
     memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2265,7 +2541,7 @@ def test_v151_unscoped_batch_records_identified_projects_without_cross_supersess
         {"project": "alpha", "title": "架构范围", "content": "索引独立。"},
         {"project": "beta", "title": "项目定位", "content": "新设只读控制台。"},
     ]
-    client = MockLLMClient([(response, 50)])
+    client = _BatchSourceClient([(response, 50)])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert report["status"] == "success" and report["inbox_consumed"] == 1
     assert json.loads(client.calls[0][1])["active_memories"][0]["id"] == "general"
@@ -2292,7 +2568,7 @@ def test_dream_uses_unscoped_batch_for_legacy_claude_directory_id(memory_cfg, bu
     original = source.read_bytes()
     response = _response(project="alpha")
     response["project_updates"] = [{"project": "alpha", "title": "架构范围", "content": "索引独立。"}]
-    client = MockLLMClient([(response, 20)])
+    client = _BatchSourceClient([(response, 20)])
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert json.loads(client.calls[0][1])["project"] == ""
     assert (report["status"], report["inbox_consumed"]) == ("success", 1)
@@ -2316,7 +2592,7 @@ def test_dream_named_project_uses_authoritative_batch_scope(memory_cfg, target):
     _, pending = write_inbox_note(memory_cfg.memory_repo, "待整理", "确认项目架构。", project="Alpha  Lab")
     response = _response(project=target)
     response["project_updates"] = [{"project": target, "title": "架构范围", "content": "索引独立。"}]
-    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("success", 1)
     assert not pending.exists()
     episode, = report["created"]
@@ -2358,10 +2634,11 @@ def test_dream_updates_long_project_cards_without_sharing_the_legacy_prefix(memo
 
     class UpdatingClient(MockLLMClient):
         def complete(self, system_prompt, user_prompt):
-            project = json.loads(user_prompt)["project"]
+            prompt = json.loads(user_prompt)
+            project = prompt["project"]
             response = _response(project="")
             response["project_updates"] = [{"project": "", "title": "已确认", "content": f"范围：{project[-6:]}。"}]
-            return response
+            return _with_batch_sources(response, prompt)
 
     report = run_dream(memory_cfg, skip_harvest=True, llm_client=UpdatingClient([]), now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("success", 2)
@@ -2392,7 +2669,7 @@ def test_unscoped_dream_keeps_distinct_long_projects_that_clean_to_the_same_shor
         for number, name in enumerate(names)
     ]
     response["episodic_items"] = response["project_updates"]
-    report = run_dream(memory_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 20)]), now=_NOW)
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=_BatchSourceClient([(response, 20)]), now=_NOW)
     assert (report["status"], report["inbox_consumed"]) == ("success", 1)
     assert short.read_bytes() == original
     assert len(set(report["updated"])) == 2
@@ -2467,6 +2744,7 @@ def test_v151_rejects_wrong_named_scope_or_blank_project_update(
     assert ("条目归属" if project else "project 字段无效") in report["error_message"]
 
 
+@pytest.mark.slow
 def test_v151_unscoped_batch_rolls_back_when_a_recognized_project_is_dirty(
     memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2482,7 +2760,7 @@ def test_v151_unscoped_batch_rolls_back_when_a_recognized_project_is_dirty(
     response["project_updates"] = [{"project": name, "title": "高层变化", "content": "模型更新。"}
                                    for name in ("alpha", "beta")]
 
-    class EditingClient(MockLLMClient):
+    class EditingClient(_BatchSourceClient):
         def complete(self, system_prompt, user_prompt):
             two.write_bytes(originals[1] + "人工草稿。\n".encode("utf-8"))
             return super().complete(system_prompt, user_prompt)
@@ -2578,7 +2856,7 @@ def test_v15_batches_use_large_same_day_context_and_cap_fragment_count(memory_cf
     _write_document(cfg, MemoryDocument("next", "inbox/pending/next.md", "inbox", "次日工作", "新进展。",
                                         project="alpha", created_at=next_day.isoformat()))
     responses = [dict(_response(), episodic_items=[], daily_summary=f"整合第 {n} 批工作。") for n in range(3)]
-    client = MockLLMClient([(response, 100) for response in responses])
+    client = _BatchSourceClient([(response, 100) for response in responses])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"], report["created"]) == ("success", 18, [])
     lengths = [len(json.loads(user)["fragments"]) for _, user in client.calls]
@@ -2595,6 +2873,7 @@ def test_v15_batches_use_large_same_day_context_and_cap_fragment_count(memory_cf
 
 @pytest.mark.parametrize("error", ["network", "schema"])
 @pytest.mark.parametrize("completed", [False, True], ids=["first-batch", "tail-batch"])
+@pytest.mark.slow
 def test_v15_model_failure_snapshots_only_completed_batches(
     memory_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch, error: str, completed: bool,
 ) -> None:
@@ -2607,7 +2886,8 @@ def test_v15_model_failure_snapshots_only_completed_batches(
     baseline = _init_test_git(repo, monkeypatch)
     responses = []
     if completed:
-        responses.append((dict(_response(), episodic_items=[], daily_summary="第一批交付验收。"), 50))
+        responses.append((dict(_response(), episodic_items=[], daily_summary="第一批交付验收。",
+                               summary_source_ids=[finished[0].id]), 50))
     if error == "schema":
         responses.append((dict(_response(project="beta"), daily_summary=[]), 30))
     client = MockLLMClient(responses)
@@ -2803,7 +3083,7 @@ def test_backfill_days_per_run_processes_one_calendar_day_at_a_time(memory_cfg: 
             payload = json.loads(user)
             first_seen.extend(item["event"] for item in payload["fragments"])
             self.tokens_used += 100
-            return json.dumps(_response(), ensure_ascii=False)
+            return json.dumps(_with_batch_sources(_response(), payload), ensure_ascii=False)
 
     r1 = run_dream(cfg, skip_harvest=True, llm_client=_Recorder())
     assert r1["status"] == "success" and r1["inbox_consumed"] == 1
@@ -2819,7 +3099,7 @@ def test_backfill_days_per_run_processes_one_calendar_day_at_a_time(memory_cfg: 
             payload = json.loads(user)
             second_seen.extend(item["event"] for item in payload["fragments"])
             self.tokens_used += 100
-            return json.dumps(_response(), ensure_ascii=False)
+            return json.dumps(_with_batch_sources(_response(), payload), ensure_ascii=False)
 
     r2 = run_dream(cfg, skip_harvest=True, llm_client=_Recorder2())
     assert r2["status"] == "success" and r2["inbox_consumed"] == 1
@@ -2829,19 +3109,15 @@ def test_backfill_days_per_run_processes_one_calendar_day_at_a_time(memory_cfg: 
 
 def test_user_utterances_strips_codex_system_context_noise() -> None:
     """Codex 历史日志中的 <environment_context> 等系统块不得占用用户原话名额。"""
-    from personal_memory.dream.prompts import build_user_prompt
-    from personal_memory.models import MemoryDocument
-
+    body, = chunk_turns([
+        HarvestTurn("user", "<environment_context>\n<current_date>2026-09-04</current_date>\n</environment_context>"),
+        HarvestTurn("user", "<permissions instructions>auto</permissions instructions>风格别太油腻"),
+        HarvestTurn("assistant", "收到。"),
+        HarvestTurn("user", "<environment_context>未闭合的被截断尾块"),
+    ])
     doc = MemoryDocument(
         id="inb_codex_noise", rel_path="inbox/backfill/demo.md", bucket="inbox",
-        title="Codex 历史",
-        body=(
-            "用户：<environment_context>\n<current_date>2026-09-04</current_date>\n</environment_context>\n"
-            "用户：<permissions instructions>auto</permissions instructions>风格别太油腻\n"
-            "助手：收到。\n"
-            "用户：<environment_context>未闭合的被截断尾块"
-        ),
-        created_at="2026-09-04T10:00:00+08:00",
+        title="Codex 历史", body=body, created_at="2026-09-04T10:00:00+08:00",
     )
     payload = json.loads(build_user_prompt("demo", [doc], []))
     assert [item["content"] for item in payload["user_utterances"]] == ["风格别太油腻"]

@@ -9,15 +9,15 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from socket import gaierror
 from threading import Lock
-from typing import Any, Protocol
+from typing import Any, NoReturn, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from personal_memory.config import AppConfig
-from personal_memory.dream.prompts import _unwrap_json_fence
+from personal_memory.dream.prompts import _unwrap_json_fence, redact_user_prompt
 
 __all__ = [
     "MAX_OUTPUT_TOKENS", "DeepSeekClient", "LLMClient", "LLMClientError", "MockLLMClient", "TokenBudgetExceeded",
@@ -142,7 +142,8 @@ def _http_error_usage(error: HTTPError) -> int | None:
     try:
         with error:
             raw = error.read(_MAX_ERROR_BODY_BYTES + 1)
-    except (OSError, HTTPException):
+    except Exception:
+        # 错误正文读取或关闭失败也无法确认用量，不能向外透传异常内容。
         return None
     if len(raw) > _MAX_ERROR_BODY_BYTES:
         return None
@@ -192,12 +193,17 @@ class DeepSeekClient:
             self._budget_blocked = True
             raise TokenBudgetExceeded("累计 token 用量超出本次运行总预算，已停止发送后续请求。") from None
 
+    def _stop_unknown_usage(self, detail: str) -> NoReturn:
+        """只接收内置诊断摘要，保留发送前预留，直到下一轮重置预算。"""
+        self._budget_blocked = True
+        raise _ServiceError(f"{detail}，无法确认用量；已保留预留并停止本轮请求。") from None
+
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         """在公开发送入口强制脱敏，再按逐次发送预算处理重试。"""
         from personal_memory.harvest.redactor import redact_text
 
         system_prompt, _ = redact_text(system_prompt)
-        user_prompt, _ = redact_text(user_prompt)
+        user_prompt = redact_user_prompt(user_prompt)
         with self._budget_lock:
             return self._complete(system_prompt, user_prompt)
 
@@ -255,8 +261,7 @@ class DeepSeekClient:
                 raise ValueError
         except (TypeError, ValueError, RecursionError):
             # 无 Content-Length 的截断可能只在 JSON 解析时暴露；无法确认用量就不能继续发送。
-            self._budget_blocked = True
-            raise _ServiceError("做梦服务未返回有效的 token 用量，已保留本次预算占用并停止本轮请求。") from None
+            self._stop_unknown_usage("做梦服务未返回有效的 token 用量")
         self._settle_usage(reserved, used)
         try:
             choice = result["choices"][0]
@@ -271,7 +276,7 @@ class DeepSeekClient:
         return content
 
     def _request(self, url: str, payload: dict[str, Any], key: str, estimated: int) -> tuple[bytes, int]:
-        """每次发送前预留预算；收到响应头后读不完整时保留预留并停止本轮请求。"""
+        """每次发送前预留预算。只有确认未发送或收到可结算响应时才允许重试。"""
         for attempt in range(_MAX_ATTEMPTS):
             max_output = self._max_output(estimated)
             reserved = estimated + max_output
@@ -287,39 +292,31 @@ class DeepSeekClient:
                 return self._transport(request, self._cfg.dream.timeout_seconds), reserved
             except _ResponseBodyError as exc:
                 # 已看到成功响应头，不可把正文中断当成发送失败退还预留。
-                self._budget_blocked = True
                 status_label = f"HTTP {exc.status} " if exc.status is not None else "做梦服务"
                 detail = "正文读取超时" if exc.timed_out else "正文读取中断"
-                raise _ServiceError(f"{status_label}{detail}，无法确认用量；已保留预留并停止本轮请求。") from None
+                self._stop_unknown_usage(f"{status_label}{detail}")
             except HTTPError as exc:
                 if type(exc.code) is int and 100 <= exc.code < 600:
                     status = exc.code
                 used = _http_error_usage(exc)
                 if used is None:
                     # 未知用量可能超过单次预留，不能把余下预算用于重试或其他批次。
-                    self._budget_blocked = True
-                    raise _ServiceError(
-                        f"{_http_summary(status)}错误响应不完整，无法确认用量；已保留预留并停止本轮请求。"
-                    ) from None
+                    self._stop_unknown_usage(f"{_http_summary(status)}错误响应不完整")
                 self._settle_usage(reserved, used)
                 retryable = status in (408, 429) or (status is not None and 500 <= status < 600)
                 if last_attempt or not retryable:
                     raise _ServiceError(_http_summary(status)) from None
                 if exc.headers is not None:
                     retry_after = exc.headers.get("Retry-After")
-            except (OSError, HTTPException) as exc:
+            except Exception as exc:
+                # 未收到响应头也可能已提交请求。只按异常类型确认未建连，不解析异常文本。
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if not isinstance(reason, (ConnectionRefusedError, gaierror)):
+                    detail = "请求超时" if isinstance(reason, TimeoutError) else "传输失败"
+                    self._stop_unknown_usage(f"做梦服务{detail}")
                 self._settle_usage(reserved, 0)
                 if last_attempt:
-                    if isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError):
-                        summary = "做梦服务连接超时。"
-                    elif isinstance(exc, TimeoutError):
-                        summary = "做梦服务连接或读取超时。"
-                    else:
-                        summary = "做梦服务网络异常。"
-                    raise _ServiceError(summary) from None
-            except Exception:
-                self._settle_usage(reserved, 0)
-                raise _ServiceError("做梦服务传输失败。") from None
+                    raise _ServiceError("做梦服务网络异常。") from None
             self._max_output(estimated)
             self._sleep(_retry_delay(retry_after, attempt))
         raise AssertionError("重试循环未返回结果。")

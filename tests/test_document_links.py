@@ -194,7 +194,7 @@ def test_daily_dream_admits_only_related_ids_in_prompt_and_still_in_repo(memory_
     kept = _note(cfg, "现场记录", "现场记录", project="展馆")
     removed = _note(cfg, "临时卡", "临时卡", project="展馆")
     _note(cfg, "外部项目卡", "外部项目卡", project="演练")
-    write_inbox_note(cfg.memory_repo, "整理展馆", "已核对展馆的现场记录。", project="展馆")
+    source, _ = write_inbox_note(cfg.memory_repo, "整理展馆", "已核对展馆的现场记录。", project="展馆")
 
     class RemovingClient(MockLLMClient):
         def complete(self, system_prompt, user_prompt):
@@ -204,6 +204,7 @@ def test_daily_dream_admits_only_related_ids_in_prompt_and_still_in_repo(memory_
 
     response = {"project_updates": [], "core_proposals": [], "discarded_count": 0,
                 "episodic_items": [{"title": "现场检查结论", "content": "虚构结论。", "project": "展馆",
+                                   "source_ids": [source.id],
                                    "related_ids": [kept.id, kept.id, removed.id, "外部项目卡", "模型编造"]}]}
     report = run_dream(cfg, skip_harvest=True, llm_client=RemovingClient([(response, 20)]))
     assert report["status"] == "success", report

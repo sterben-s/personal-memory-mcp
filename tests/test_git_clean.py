@@ -50,6 +50,7 @@ def test_git_uses_no_window_flag_only_on_windows(
     assert result.stdout == "ok\n"
 
 
+@pytest.mark.slow
 def test_repeated_reads_keep_git_and_frontmatter_clean(memory_cfg: AppConfig) -> None:
     """真实 Git 工作树连续读十次，只有 SQLite 访问统计发生变化。"""
     cfg = memory_cfg
@@ -86,6 +87,7 @@ def test_repeated_reads_keep_git_and_frontmatter_clean(memory_cfg: AppConfig) ->
     assert git_status_porcelain(repo) == ""
 
 
+@pytest.mark.slow
 def test_cold_read_keeps_markdown_and_head_untouched_until_restore(memory_cfg: AppConfig) -> None:
     cfg = memory_cfg
     repo = cfg.memory_repo
@@ -106,6 +108,7 @@ def test_cold_read_keeps_markdown_and_head_untouched_until_restore(memory_cfg: A
 
 @pytest.mark.parametrize("mode", ["append", "rewrite"])
 @pytest.mark.parametrize("action", ["approve", "reject"])
+@pytest.mark.slow
 def test_proposal_snapshots_only_written_paths_and_publishes_approval(
     memory_cfg: AppConfig, tmp_path: Path, mode: str, action: str,
 ) -> None:
@@ -130,6 +133,7 @@ def test_proposal_snapshots_only_written_paths_and_publishes_approval(
         assert result["publish_status"] == "skipped" and not output.exists()
 
 
+@pytest.mark.slow
 def test_approval_reports_snapshot_conflict_and_publish_error(memory_cfg: AppConfig, tmp_path: Path, monkeypatch) -> None:
     cfg = memory_cfg
     repo = cfg.memory_repo
@@ -164,6 +168,7 @@ def snapshot_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+@pytest.mark.slow
 def test_batch_snapshot_rejects_file_changed_since_write(snapshot_repo: Path) -> None:
     before = run_git(snapshot_repo, "rev-parse", "HEAD").stdout
     frozen = {"a.md": b"first edit\n", "b.md": b"second edit\n"}
@@ -179,6 +184,7 @@ def test_batch_snapshot_rejects_file_changed_since_write(snapshot_repo: Path) ->
     assert (snapshot_repo / "b.md").read_bytes() == b"external overwrite\n"
 
 
+@pytest.mark.slow
 def test_batch_snapshot_uses_frozen_bytes_even_if_a_file_changes_after_validation(
     snapshot_repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -200,6 +206,7 @@ def test_batch_snapshot_uses_frozen_bytes_even_if_a_file_changes_after_validatio
     assert git_worktree_status(snapshot_repo) == {"a.md": " M"}
 
 
+@pytest.mark.slow
 def test_batch_snapshot_preserves_manual_staging_on_both_index_reads(
     snapshot_repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -226,6 +233,7 @@ def test_batch_snapshot_preserves_manual_staging_on_both_index_reads(
     assert git_worktree_status(snapshot_repo) == {"a.md": "MM", "b.md": "MM"}
 
 
+@pytest.mark.slow
 def test_batch_snapshot_creates_first_commit_preserving_unrelated_staging(tmp_path: Path) -> None:
     ensure_git_repo(tmp_path)
     assert run_git(tmp_path, "rev-parse", "--verify", "HEAD", check=False).returncode != 0
@@ -242,6 +250,7 @@ def test_batch_snapshot_creates_first_commit_preserving_unrelated_staging(tmp_pa
     assert git_worktree_status(tmp_path) == {"manual.md": "A "}
 
 
+@pytest.mark.slow
 def test_batch_snapshot_supports_pure_deletions(snapshot_repo: Path) -> None:
     removed = {"a.md": None, "b.md": None}
     for path in removed:

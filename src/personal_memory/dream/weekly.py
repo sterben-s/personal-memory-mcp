@@ -155,6 +155,9 @@ def _stage_a(sources: list[_Source], limit: int, workspace: str, issues: list[st
     monthly = period.command == "monthly-dream"
     groups: dict[str, list[_Source]] = defaultdict(list)
     for source in sources:
+        # 不让合并产物代替逐字证据，也不让阶段性事项、推断丢失性质。
+        if source.doc.extra_meta.get("evidence_kind") in ("user_quote", "temporary", "inference"):
+            continue
         project = source.doc.project
         if monthly:
             groups[""].append(source)
@@ -246,7 +249,7 @@ def _overview_prompt(
         if estimate_prompt_tokens(period.overview_prompt, trial) <= limit:
             summaries.append(row)
             prompt = trial
-            if source.day is not None:
+            if source.day is not None and source.doc.extra_meta.get("evidence_kind") not in ("temporary", "inference"):
                 evidence[source.doc.id] = source.day
     return prompt, evidence, len(summaries), clipped
 
@@ -274,6 +277,16 @@ def _text_fields(item: Mapping[str, Any], limit: int) -> tuple[str, str]:
     if not 0 < len(title) <= 80 or not 0 < len(body) <= limit:
         raise DreamSchemaError("标题或正文超出规定长度。")
     return title, body
+
+
+def _origin_ids(doc: MemoryDocument) -> set[str]:
+    """保留来源的集合。多个文档引用同一片原话不能当成独立印证。"""
+    refs = doc.extra_meta.get("source_refs", {})
+    groups = [doc.extra_meta.get("source_ids", [])]
+    if isinstance(refs, dict):
+        groups.extend(refs.values())
+    return {ref for group in groups if isinstance(group, list) for ref in group
+            if isinstance(ref, str) and ref and _redact(ref) == ref}
 
 
 def _episode_plan(
@@ -305,6 +318,9 @@ def _episode_plan(
         projects = {s.doc.project for s in sources}
         project = next(iter(projects)) if len(projects) == 1 else ""
         meta = {}
+        origins = set().union(*(_origin_ids(s.doc) for s in sources))
+        if origins:
+            meta.update(source_ids=sorted(origins), evidence_kind="summary")
         if monthly and not project:
             # 已经跨项目整合过的来源也要保留其原始归属。
             for source in sources:
@@ -373,6 +389,7 @@ def _normalized_claim(text: str) -> str:
 
 def _core_plan(
     result: Mapping[str, Any], evidence: dict[str, date], core: list[_Source], pending: list[dict], issues: list[str],
+    *, origins: dict[str, set[str]],
 ) -> list[dict]:
     established = [_normalized_claim(s.doc.body) for s in core]
     established.extend(_normalized_claim(p["suggested_markdown"]) for p in pending)
@@ -383,6 +400,12 @@ def _core_plan(
             ids = _strings(item, "evidence_ids")
             if not 2 <= len(ids) <= 4 or any(ref not in evidence for ref in ids) or len({evidence[ref] for ref in ids}) < 2:
                 raise DreamSchemaError("核心提案需要输入中至少两个不同日期的证据 ID。")
+            seen: set[str] = set()
+            for ref in ids:
+                lineage = origins.get(ref, set())
+                if seen.intersection(lineage):
+                    raise DreamSchemaError("跨日依据引用同一原片，不能重复计为独立印证。")
+                seen.update(lineage)
             body = proposal["suggested_markdown"]
             claim = _normalized_claim(body)
             if not claim or any(claim in previous for previous in established):
@@ -396,6 +419,8 @@ def _core_plan(
             continue
         refs = "、".join(f"{evidence[ref].isoformat()} [{_redact(ref)}]" for ref in ids)
         proposal["reason"] += f"（证据：{refs}）"
+        if any(not origins.get(ref) for ref in ids):
+            proposal["reason"] += "（部分旧卡缺原片编号，请先人工核对来源和独立性。）"
         proposals.append(proposal)
         established.append(claim)
     return proposals
@@ -620,6 +645,7 @@ def _run_periodic_dream(
                                                       current.isoformat(timespec="seconds"), dirty, period))
                     except (DreamSchemaError, LLMClientError, _DirtyDreamPath) as exc:
                         issues.append(f"情景批次 {_redact(batch.project) or period.label} 已跳过：{_redact(str(exc))}")
+                summaries = []
                 if episodes:
                     replaced_ids = {ref for row in episodes for ref in row.doc.supersedes}
                     summaries = [_Source(row.doc, b"", max(s.day for s in row.sources)) for row in episodes]
@@ -642,7 +668,9 @@ def _run_periodic_dream(
                     proposals = []
                 else:
                     merges, updates = _project_plan(result, projects, dirty, issues)
-                    proposals = _core_plan(result, evidence, core, pending, issues)
+                    origins = {s.doc.id: _origin_ids(s.doc) for s in [*daily, *episodic, *summaries]
+                               if s.doc.id in evidence}
+                    proposals = _core_plan(result, evidence, core, pending, issues, origins=origins)
                 if proposals and proposal_rel in dirty:
                     issues.append("当天提案文件有未提交改动，保留原文件并跳过新增提案。")
                     proposals = []

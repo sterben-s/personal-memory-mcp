@@ -50,10 +50,15 @@ def _parser() -> argparse.ArgumentParser:
     dream.add_argument("--dry-run", action="store_true", help="只预览，无模型调用或文件写入")
     dream.add_argument("--skip-harvest", action="store_true", help="跳过日志收割")
     dream.add_argument("--skip-llm", action="store_true", help="跳过模型提炼")
+    dream.add_argument("--retry-held", action="store_true", help="本轮重新尝试因连续失败暂停的即时原片")
     dream.add_argument("--no-backfill", action="store_true", help="本轮不消化历史回溯队列")
     dream.add_argument("--backfill-days", type=int, default=None, help="本轮最多按完整自然日倒序回溯的天数（0 表示不限，默认读配置）")
     dream.add_argument("--wait-lock", type=float, default=0.0, help="遇锁时最多等待秒数，默认 0 不等待")
     dream.add_argument("--json", action="store_true", help="输出 JSON")
+    repair = commands.add_parser("repair-preview", help="只读核对日梦历史断句候选")
+    repair.add_argument("--compare", action="store_true", help="在 inbox/processed 中比对候选来源")
+    repair.add_argument("--show", metavar="CARD_ID", help="比对指定候选，并显示该卡的短脱敏片段")
+    repair.add_argument("--json", action="store_true", help="输出 JSON")
     for command, default_days, description in (
         ("weekly-dream", 7, "收拢跨天情景与项目分身，生成周梦复盘"),
         ("monthly-dream", 30, "整合跨周情景，盘点项目与核心档案，生成月报"),
@@ -218,6 +223,8 @@ def _run_phase2(cfg: AppConfig, args: argparse.Namespace) -> int:
         from personal_memory.dream import run_dream
 
         options: dict[str, object] = {}
+        if args.retry_held:
+            options["retry_held"] = True
         if args.no_backfill:
             options["include_backfill"] = False
         if args.backfill_days is not None:
@@ -279,6 +286,42 @@ def _run_periodic(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0 if result["status"] in ("success", "partial", "dry_run") else 1
 
 
+def _repair_preview(args: argparse.Namespace) -> int:
+    """Run the Markdown-only command before the configuration and service paths."""
+    try:
+        from personal_memory.dream.repair_preview import build_repair_preview
+
+        specified = args.repo or os.environ.get("PERSONAL_MEMORY_REPO")
+        repo = Path(os.path.expandvars(specified)).expanduser() if specified else DEFAULT_MEMORY_REPO
+        result = build_repair_preview(repo, compare=args.compare, show=args.show)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        print("断句核对未完成。请检查本地数据仓路径、读取权限和候选卡 ID。", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    print(f"断句候选 {result['candidate_count']} 张 · 优先 {result['priority_count']} 张")
+    if result["unreadable_cards"] or result["unreadable_sources"]:
+        print(f"无法读取或解析 · 情景卡 {result['unreadable_cards']} 张 · 原片 {result['unreadable_sources']} 份")
+    for row in result["candidates"]:
+        priority = f" · 优先词 {'、'.join(row['priority_terms'])}" if row["priority_terms"] else ""
+        print(f"- {row['card_id']} · {row['body_chars']} 字、无句末标点{priority} · {row['detail']}")
+        if source := row.get("source"):
+            provenance = "来源 ID" if row["method"] == "source_ids" else "具体文字重合"
+            print(f"  {provenance} · {source['id']} 第 {source['line']} 行 · 重合 {source['overlap_chars']} 字")
+            print(f"  {row['suggestion']}")
+        if snippet := row.get("snippet"):
+            print(f"  脱敏片段 · {snippet}")
+        if manual := row.get("manual_review"):
+            ambiguity = " · 多义，有多处候选位置" if manual["ambiguous"] else ""
+            print(f"  人工核对线索{ambiguity} · {manual['notice']}")
+            for clue in manual["clues"]:
+                print(f"    {clue['id']} 第 {clue['line']} 行")
+                if excerpt := clue.get("snippet"):
+                    print(f"    脱敏摘录 · {excerpt}")
+    return 0
+
+
 def _ensure_stdio() -> None:
     """在 pythonw.exe 等无控制台句柄环境中将空标准流安全指向空设备，避免 print 报错。"""
     if sys.stdout is None:
@@ -295,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code)
 
+    if args.command == "repair-preview":
+        return _repair_preview(args)
     if args.command == "doctor":
         try:
             return _doctor(args)

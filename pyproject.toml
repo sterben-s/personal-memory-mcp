@@ -48,3 +48,4 @@ personal_memory = ["ui/static/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["slow: 慢速多进程、跨端或大规模集成测试"]

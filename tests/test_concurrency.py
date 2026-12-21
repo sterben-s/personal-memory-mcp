@@ -19,6 +19,8 @@ from personal_memory.mcp_server.tools import memory_correct, memory_proposals, m
 from personal_memory.storage.markdown_io import parse_markdown_file, serialize_document
 from personal_memory.storage.repo import init_memory_repo
 
+pytestmark = pytest.mark.slow
+
 _AGENTS = ("antigravity", "claude-code", "codex", "claude-desktop")
 _WRITES_PER_AGENT = 50
 _SEED_PATH = "core/preferences.md"

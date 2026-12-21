@@ -15,7 +15,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
-from itertools import groupby, islice
+from itertools import chain, groupby, islice
 from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO, Literal, Protocol
 from uuid import uuid4
@@ -29,11 +29,20 @@ from personal_memory.storage.markdown_io import (
 )
 
 _FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
+_TURN_FORMAT = "<!-- harvest-turns:v2 -->"
+_LEGACY_TURN_FORMAT = "<!-- harvest-turns:v1 -->"
+_PARTIAL_USER = "用户（分片）"
+_LEGACY_TURN_ROLES = "用户|助手"
+_TURN_ROLES = f"{_LEGACY_TURN_ROLES}|{_PARTIAL_USER}"
+_LEGACY_TURN_LINE = re.compile(rf"^({_LEGACY_TURN_ROLES})[：:](.*)$")
+_TURN_LINE = re.compile(rf"^({_TURN_ROLES})[：:](.*)$")
+_TURN_ESCAPE = re.compile(rf"^\\*(?:{_TURN_ROLES})[：:]", re.MULTILINE)
 _PROTECTED_FILE_PATTERNS = (
     ".env", ".env.*", "*.env", "secrets.json", "credentials.json", "*accounts.json",
     "*credentials.json", "*secrets.json", "*.pem", "*.key", "id_rsa", "id_ed25519",
 )
 _REDACTION_MARKER = re.compile(r"\[REDACTED:[A-Z_]+\]")
+_CHUNK_MARKER = re.compile(_REDACTION_MARKER.pattern + rf"|^\\+(?:{_TURN_ROLES})[：:]", re.MULTILINE)
 _OPAQUE_SESSION_LABEL = re.compile(r"[0-9a-fA-F]{32}")
 _TEMP_SESSION_PARENTS = frozenset({"temp", "tmp", "local-agent-mode-sessions", "session-directories"})
 
@@ -333,8 +342,8 @@ def _split_spans(text: str, max_chars: int) -> Iterator[tuple[int, int]]:
             boundary = text.rfind("\n", start + max_chars // 2, end)
             if boundary >= start:
                 end = boundary + 1
-            # 换行或硬边界都应保留完整的脱敏占位符。
-            for marker in _REDACTION_MARKER.finditer(text, max(start, end - 32), end + 32):
+            # 换行或硬边界都应保留完整的脱敏占位符和转义角色头。
+            for marker in _CHUNK_MARKER.finditer(text, max(start, end - 32), end + 32):
                 if start < marker.start() < end < marker.end():
                     end = marker.start()
                     break
@@ -343,12 +352,77 @@ def _split_spans(text: str, max_chars: int) -> Iterator[tuple[int, int]]:
         start = end
 
 
+def redact_fragment(body: str) -> tuple[str, dict[str, int]]:
+    """新片的真实角色头已与正文区分，跨行脱敏只在同一轮内进行。"""
+    header = body.lstrip().partition("\n")[0]
+    if header not in (_TURN_FORMAT, _LEGACY_TURN_FORMAT):
+        return redact_text(body)
+    roles = _TURN_ROLES if header == _TURN_FORMAT else _LEGACY_TURN_ROLES
+    counts: Counter[str] = Counter()
+    parts = []
+    for turn in re.split(rf"(?m)(?=^(?:{roles})[：:])", body):
+        text, hits = redact_text(turn)
+        counts.update(hits)
+        parts.append(text)
+    return "".join(parts), dict(counts)
+
+
+def iter_harvest_user_turns(body: str, first_line: int = 1) -> Iterator[tuple[int, str, bool]]:
+    """返回行号、用户段落和可信标记。分片与无格式头的后续轮次均不可信。"""
+    lines: Iterator[tuple[int, str]] = enumerate(normalize_lf(body).split("\n"), first_line)
+    first = next(((number, line) for number, line in lines if line.strip()), None)
+    if first is None:
+        return
+    split_format = first[1] == _TURN_FORMAT
+    trusted_format = split_format or first[1] == _LEGACY_TURN_FORMAT
+    role_line = _TURN_LINE if split_format else _LEGACY_TURN_LINE
+    if not trusted_format:
+        lines = chain((first,), lines)
+
+    origin: tuple[int, bool] | None = None
+    text: list[str] = []
+    fence = ""
+    paragraph_start = True
+    for number, line in lines:
+        blank = not line.strip()
+        role = role_line.fullmatch(line)
+        if fence and paragraph_start and role and origin is not None:
+            # 旧收割用空行分隔轮次。围栏内仅段首角色行可能换人，闭合后不再采信。
+            yield origin[0], "\n".join(text).rstrip(), origin[1]
+            origin = None
+            text = []
+        if not fence and role:
+            if origin is not None:
+                yield origin[0], "\n".join(text).rstrip(), origin[1]
+            label, line = role.groups()
+            origin = ((number, label == "用户" and (trusted_format or number == first[0]))
+                      if label in ("用户", _PARTIAL_USER) and (trusted_format or paragraph_start) else None)
+            text = []
+        was_fenced = bool(fence)
+        if trusted_format:
+            if line.startswith("\\") and role_line.match(line.lstrip("\\")):
+                line = line[1:]
+        elif marker := _FENCE.fullmatch(line):
+            if not fence and (marker[1][0] == "~" or "`" not in marker[2]):
+                fence = marker[1]
+            elif fence and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        # 旧片的围栏可能没有闭合，后面的文字有可能已跨到助手轮次。
+        if origin is not None:
+            text.append("" if was_fenced or fence else line)
+        paragraph_start = blank
+    if origin is not None:
+        yield origin[0], "\n".join(text).rstrip(), origin[1]
+
+
 def _turn_chunks(
     turns: Iterable[tuple[HarvestTurn, datetime | None]], max_chars: int,
 ) -> Iterator[tuple[str, str]]:
     """每个日组只输出含真实用户轮次的块，助手回复仅保留能随用户入箱的上下文。"""
+    header = _TURN_FORMAT + "\n"
+    max_chars -= len(header)
     if max_chars <= 3:
-        raise ValueError("收割分块须能容纳角色头和正文。")
+        raise ValueError("收割分块须能容纳格式标识、角色头和正文。")
     parts: list[str] = []
     size = 0
     has_user = False
@@ -356,21 +430,27 @@ def _turn_chunks(
     for turn, instant in turns:
         is_user = turn.role == "user"
         prefix = "用户：" if is_user else "助手："
+        # 先转义再按实际落盘字数分块，正文里原有的反斜杠也可还原。
+        text = _TURN_ESCAPE.sub(lambda match: "\\" + match[0], turn.text)
         limit = max_chars - len(prefix)
+        if is_user and len(text) > limit:
+            # 同一长轮次的首片和续片都不能作为完整原话。
+            prefix = f"{_PARTIAL_USER}："
+            limit = max_chars - len(prefix)
         suffix = ""
         if not is_user and has_user:
             limit -= size + 2
-            if len(turn.text) > limit:
+            if len(text) > limit:
                 limit -= 1  # 给截断提示留位。首个脱敏标记也放不下时略过这条回复。
-                marker = _REDACTION_MARKER.match(turn.text)
+                marker = _REDACTION_MARKER.match(text)
                 if limit <= 0 or (marker and marker.end() > limit):
                     continue
                 suffix = "…"
-        for start, end in _split_spans(turn.text, limit):
-            part = prefix + turn.text[start:end].strip() + suffix
+        for start, end in _split_spans(text, limit):
+            part = prefix + text[start:end].strip() + suffix
             if parts and size + 2 + len(part) > max_chars:
                 if has_user:
-                    yield "\n\n".join(parts), latest[1] if latest else ""
+                    yield header + "\n\n".join(parts), latest[1] if latest else ""
                 parts, size, latest, has_user = [], 0, None, False
             size += len(part) + (2 if parts else 0)
             parts.append(part)
@@ -380,7 +460,7 @@ def _turn_chunks(
             if not is_user and has_user:
                 break
     if has_user:
-        yield "\n\n".join(parts), latest[1] if latest else ""
+        yield header + "\n\n".join(parts), latest[1] if latest else ""
 
 
 def chunk_turns(turns: Iterable[HarvestTurn], max_chars: int = 4000) -> list[str]:
@@ -473,13 +553,13 @@ def _prepare_chunks(chunks: Iterable[HarvestChunk]) -> tuple[list[HarvestChunk],
     """在持久化前统一脱敏正文及会话元数据。"""
     counts: Counter[str] = Counter()
 
-    def redact(value: str) -> str:
-        replaced, matches = redact_text(value)
+    def redact(value: str, *, fragment: bool = False) -> str:
+        replaced, matches = redact_fragment(value) if fragment else redact_text(value)
         counts.update(matches)
         return replaced
 
     prepared = [
-        replace(chunk, text=redact(chunk.text), project=redact(chunk.project),
+        replace(chunk, text=redact(chunk.text, fragment=True), project=redact(chunk.project),
                 session_id=redact(chunk.session_id), source_agent=redact(chunk.source_agent),
                 event_time=chunk.event_time if _event_datetime(chunk.event_time) is not None else "")
         for chunk in chunks if chunk.text.strip()

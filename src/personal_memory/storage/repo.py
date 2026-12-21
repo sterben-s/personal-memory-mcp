@@ -33,11 +33,11 @@ from personal_memory.storage.markdown_io import (
 
 AGENT_PROTOCOL_CONTENT = """# Personal Memory Protocol
 本地跨端记忆 MCP `personal-memory`。
-1. 若上下文已自动注入 `PERSONAL_MEMORY_SNAPSHOT`，开场无需重复调 `memory_bootstrap`；未注入（如 Claude Desktop）或跨多天长会话需拉取最新变化时再调 `memory_bootstrap(cwd=当前目录)`；需细节、昨日每日日志或历史踩坑按需调 `memory_search`。
-2. `memory_search` 仅返摘要。确认相关后须调 `memory_read` 读全文并更新本地访问统计。旧记忆搜不到时调 `memory_deep_recall`。
-3. 用户敲定重要决策、总结可复用踩坑经验或要求记住时，主动用 `memory_write` 写入 `inbox` 或 `episodic`。`core` 变更只进 `proposals/` 待人工审批，严禁直接改写。
-4. 通过项目自身的文档和工作树确认实时状态。记忆仅供背景、经验和偏好参考，操作权限以当前会话为准。
-5. 闲聊、一次性语法查询和无复用价值的排错不入库。
+1. 简单任务、已有充分依据时不查。无快照且缺背景时用 `memory_bootstrap(cwd=当前目录)`。已有快照不重复加载核心。
+2. 缺历史依据用 `memory_search`。涉及选择时把下一步要判断的事写入 `next_step`，不预设答案。摘要不全、依据冲突或需要原话时再用 `memory_read` 核对。旧事没找到可用 `memory_deep_recall`。
+3. 经当次授权用 `memory_write` 保存重要决定或经验。要替换旧决定先核对再用 `memory_correct`。临时改口限当次。待整理记录仅作线索。
+4. 以当次要求为准。进度和验收看项目 `CURRENT.md` 与工作树。历史记忆不授予操作权限。
+5. 核心变更只进 `proposals/`，由本人在本机工作台审批。闲聊和一次性查询不入库。
 """
 
 GITATTRIBUTES_CONTENT = """* text=auto eol=lf
@@ -304,7 +304,8 @@ def write_inbox_note(
     ts_slug = now.strftime("%Y%m%d-%H%M%S")
     agent_slug = slugify_filename(source_agent or "agent", max_len=16)
     uid = uuid.uuid4().hex[:8]
-    category = "harvest-" if kind == "harvest_chunk" else ""
+    # 固定类型前缀，来源名即使是 harvest 或 harvest-client 也不会被识别为自动原片。
+    category = {"harvest_chunk": "harvest-", "explicit_note": "note-"}.get(kind, "")
     filename = f"{ts_slug}-{category}{agent_slug}-{uid}.md"
     target = repo_root / "inbox" / "pending" / filename
     rel_path = f"inbox/pending/{filename}"
@@ -409,8 +410,20 @@ def write_episodic_note_with_bytes(
     return doc, target, atomic_write_text(target, serialize_document(doc))
 
 
+def _record_sources(doc: MemoryDocument, content: str, ids: list[str] | None) -> None:
+    """同一文档可多次追加。按写入片段的摘要指纹保留各批来源，不把旧来源归给新段。"""
+    if not ids:
+        return
+    evidence = doc.extra_meta.setdefault("source_refs", {})
+    key = sha256_text(content)
+    if not isinstance(evidence, dict) or not isinstance(evidence.get(key, []), list):
+        raise ValueError("现有文档的来源索引需要人工核对。")
+    evidence[key] = list(dict.fromkeys([*evidence.get(key, []), *ids]))
+
+
 def upsert_daily_digest_with_bytes(
     repo_root: Path, day_str: str, project: str, summary: str, source_agent: str = "dream",
+    *, source_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path, bytes]:
     """按发生日及项目合并日志，调用方负责串行化同日写入。"""
     from personal_memory.harvest.redactor import redact_text
@@ -443,6 +456,7 @@ def upsert_daily_digest_with_bytes(
             extra_meta={"kind": "daily_digest"},
         )
 
+    _record_sources(doc, label + "\n" + content, source_ids)
     preamble, *sections = re.split(r"(?m)^## ([^\n]+)(?:\n|$)", doc.body)
     for index in range(0, len(sections), 2):
         if sections[index] == label:
@@ -648,6 +662,7 @@ def _write_project_update(
     repo_root: Path, resolved: _ProjectTarget, project: str, title: str, content: str,
     salience: float, tags: list[str] | None, source_agent: str, *, timestamp: str | None,
     historical_at: str | None, valid_until: str | None = None, related_ids: list[str] | None = None,
+    source_ids: list[str] | None = None,
 ) -> tuple[MemoryDocument, Path, bytes]:
     """对已核验的位置写一次最终正文，避免先唤醒再追加留下中间版本。"""
     rel_path = resolved.rel_path
@@ -658,6 +673,7 @@ def _write_project_update(
     status = _project_status(content, title)
 
     def save(card: MemoryDocument) -> tuple[MemoryDocument, Path, bytes]:
+        _record_sources(card, content, source_ids)
         if resolved.archive_path:
             written = _move_from_archive(repo_root.resolve(), resolved.archive_path, resolved.digest, card)
         else:
