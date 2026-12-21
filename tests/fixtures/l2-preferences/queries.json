@@ -1,0 +1,489 @@
+[
+  {
+    "name": "s",
+    "queries": [
+      {
+        "id": "v54",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": true,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "棕"
+        }
+      },
+      {
+        "id": "v29",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "棕"
+        }
+      },
+      {
+        "id": "v86",
+        "topic": "",
+        "owner": "other",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "v31",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": true,
+          "想标记后来补的扣子": true,
+          "相邻的两颗扣子中只掉了一颗": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "黑"
+        }
+      },
+      {
+        "id": "v95",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "用墨绿线",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": null
+        }
+      },
+      {
+        "id": "v68",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "黑"
+        }
+      },
+      {
+        "id": "v12",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": true,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "黑"
+        }
+      },
+      {
+        "id": "v76",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "深蓝"
+        }
+      },
+      {
+        "id": "v40",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": true,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "黑"
+        }
+      },
+      {
+        "id": "z01",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "深棕色"
+        }
+      },
+      {
+        "id": "z02",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": true,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": false,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "",
+        "exclude": [
+          "等搬回家再补就来不及了"
+        ],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "墨绿色"
+        }
+      },
+      {
+        "id": "z03",
+        "topic": "自己的衣服补扣子时的线色",
+        "owner": "self",
+        "facts": {
+          "从搬到姐姐家起至搬回自己家前": false,
+          "同一袖口的两颗扣子相邻": false,
+          "想标记后来补的扣子": true,
+          "相邻的两颗扣子中只掉了一颗": false
+        },
+        "current": "就这颗用浅蓝线",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "待缝扣子的颜色": "黑"
+        }
+      }
+    ]
+  },
+  {
+    "name": "s1",
+    "queries": [
+      {
+        "id": "q1",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q2",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q3",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": false
+        },
+        "current": "速玩模式",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q4",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q5",
+        "topic": "在我家一起玩这盒桌游的教学模式",
+        "owner": "self",
+        "facts": {
+          "从开始教学起至参与者宣布教完并转入正式局前": true,
+          "参与者明确提出先教学": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q6",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q7",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": null
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q8",
+        "topic": "",
+        "owner": "other",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "z04",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "z05",
+        "topic": "在我家一起玩这盒桌游的教学模式",
+        "owner": "self",
+        "facts": {
+          "从开始教学起至参与者宣布教完并转入正式局前": true,
+          "参与者明确提出先教学": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "z06",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": true
+        },
+        "current": "这一局我还是想用合作模式",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      }
+    ]
+  },
+  {
+    "name": "s2",
+    "queries": [
+      {
+        "id": "q9",
+        "topic": "工位鲜花花瓶的高度",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "工位旧花瓶的高度": "十六厘米"
+        }
+      },
+      {
+        "id": "q10",
+        "topic": "工位干枝花瓶的高度",
+        "owner": "self",
+        "facts": {
+          "工位花瓶预定专门用于插干枝": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "店内花瓶的标示款型": "中款，也有个标着高款"
+        }
+      },
+      {
+        "id": "q11",
+        "topic": "工位鲜花花瓶的高度",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "工位旧花瓶的高度": null
+        }
+      },
+      {
+        "id": "q12",
+        "topic": "工位鲜花花瓶的高度",
+        "owner": "self",
+        "facts": {},
+        "current": "用二十二厘米那个",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "工位旧花瓶的高度": "十六厘米"
+        }
+      },
+      {
+        "id": "q13",
+        "topic": "工位鲜花花瓶的高度",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "工位旧花瓶的高度": "十六厘米"
+        }
+      },
+      {
+        "id": "q14",
+        "topic": "妈妈家餐桌花瓶的高度",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q15",
+        "topic": "作为乔迁礼的花瓶高度",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "q16",
+        "topic": "",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [
+          {
+            "topic": "妈妈家餐桌花瓶的高度",
+            "facts": {}
+          },
+          {
+            "topic": "作为乔迁礼的花瓶高度",
+            "facts": {}
+          }
+        ],
+        "observed": {}
+      },
+      {
+        "id": "z07",
+        "topic": "工位鲜花花瓶的高度",
+        "owner": "self",
+        "facts": {},
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "工位旧花瓶的高度": null
+        }
+      },
+      {
+        "id": "z08",
+        "topic": "工位干枝花瓶的高度",
+        "owner": "self",
+        "facts": {
+          "工位花瓶预定专门用于插干枝": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "店内花瓶的标示款型": "矮款、中款和高款"
+        }
+      },
+      {
+        "id": "z09",
+        "topic": "工位干枝花瓶的高度",
+        "owner": "self",
+        "facts": {
+          "工位花瓶预定专门用于插干枝": true
+        },
+        "current": "这单就拿店里的中款",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {
+          "店内花瓶的标示款型": "中款"
+        }
+      }
+    ]
+  }
+]

@@ -1,0 +1,55 @@
+[
+  {
+    "name": "s1",
+    "queries": [
+      {
+        "id": "c1",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": false
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "c2",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "c3",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": true
+        },
+        "current": "直接开对抗吧",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      },
+      {
+        "id": "c4",
+        "topic": "在我家一起玩这盒桌游的正式局模式",
+        "owner": "self",
+        "facts": {
+          "正式局的可用时间最多二十分钟": true
+        },
+        "current": "",
+        "exclude": [],
+        "alternatives": [],
+        "observed": {}
+      }
+    ]
+  }
+]
