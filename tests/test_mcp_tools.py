@@ -1028,6 +1028,7 @@ def test_doctor_does_not_write_and_hides_secret(
     assert "不一致" in capsys.readouterr().out
 
 
+@pytest.mark.slow
 def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_path: Path) -> None:
     """从仓外启动 Stdio 进程，逐行验证真实 JSON-RPC 握手与字典结果。"""
     config = tmp_path / "stdio.toml"
@@ -1082,7 +1083,7 @@ def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_pa
                 "memory_bootstrap", "memory_deep_recall", "memory_read", "memory_search", "memory_write",
                 "memory_correct", "memory_proposals",
             }
-            assert "当次对话" in next(tool["description"] for tool in listed if tool["name"] == "memory_proposals")
+            assert "本地工作台" in next(tool["description"] for tool in listed if tool["name"] == "memory_proposals")
             search_description = next(tool["description"] for tool in listed if tool["name"] == "memory_search")
             assert "完整项目" in search_description and "旧 slug" in search_description and "加权" not in search_description
             assert all(tool["outputSchema"]["type"] == "object" for tool in listed)
@@ -1103,6 +1104,13 @@ def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_pa
                 return result["structuredContent"]
 
             assert call("memory_bootstrap", {})["pending_proposals_count"] == 0
+            # 一次真实协议调用包含原任务和下一步线索。无参数的普通查找仍走既有路径。
+            seed = call("memory_write", {"target": "episodic", "title": "货运", "content": "包装防潮要求用密封罐。"})
+            focused = call("memory_search", {"query": "春茶装车", "next_step": "包装防潮要求"})
+            assert [item["id"] for item in focused["hits"]] == [seed["id"]]
+            assert "密封罐" in focused["hits"][0]["snippet"]
+            assert call("memory_search", {"query": "春茶装车", "next_step": "包装防潮要求",
+                                          "subject": "咖啡"})["hits"] == []
             note = call("memory_write", {"target": "inbox", "title": "真实协议测试", "content": "端到端探活",
                                          "valid_until": "2099-08-20T09:00:00+08:00"})
             hit, = call("memory_search", {"query": "端到端探活"})["hits"]

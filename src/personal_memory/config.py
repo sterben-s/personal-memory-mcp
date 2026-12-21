@@ -118,6 +118,7 @@ class PublishConfig:
     codex_rule_file: Path | None = field(
         default_factory=lambda: Path.home() / ".codex" / "AGENTS.md"
     )
+    snapshot_mode: str = "full"
 
 
 @dataclass(slots=True)
@@ -290,6 +291,7 @@ def load_config(
         ),
         publish=PublishConfig(
             enabled=bool(publish_tbl.get("enabled", publish_defaults.enabled)),
+            snapshot_mode=str(publish_tbl.get("snapshot_mode", publish_defaults.snapshot_mode)),
             antigravity_rule_file=_opt_path(
                 publish_tbl.get("antigravity_rule_file"),
                 publish_defaults.antigravity_rule_file,

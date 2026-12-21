@@ -521,6 +521,7 @@ def test_connection_transactions_and_query_helpers(memory_cfg: AppConfig) -> Non
     assert count_pending_proposals(memory_cfg.memory_repo) == 1
 
 
+@pytest.mark.slow
 def test_index_writes_from_four_processes(memory_cfg: AppConfig) -> None:
     """独立子进程并发初始化并写入真实 Markdown 与 SQLite，访问计数无丢失。"""
     _write_doc(memory_cfg, "shared", "共享记录", "每个子进程都会访问。")

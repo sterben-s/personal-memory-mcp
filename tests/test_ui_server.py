@@ -713,6 +713,7 @@ def test_save_core_writes_utf8_no_bom_lf_and_keeps_frontmatter(repo_cfg: AppConf
 
 
 @pytest.mark.parametrize("unrelated_changes", [False, True])
+@pytest.mark.slow
 def test_save_core_commits_only_the_edited_file(git_repo_cfg: AppConfig, unrelated_changes: bool) -> None:
     repo = git_repo_cfg.memory_repo
     if unrelated_changes:
@@ -1374,9 +1375,10 @@ def test_archive_moves_to_cold_tier_then_reactivate_restores(repo_cfg: AppConfig
     assert same_id == [source]
 
 
+@pytest.mark.slow
 def test_correct_episode_updates_index_links_and_only_snapshots_changed_cards(git_repo_cfg: AppConfig) -> None:
     repo = git_repo_cfg.memory_repo
-    old, path = write_episodic_note(repo, "旧决定", "旧方案 [[端口排坑]]", project="demo", tags=["试验"],
+    old, path = write_episodic_note(repo, "旧决定", "旧方案 [[端口排坑]]", project="demo", tags=["试验", "铁路"],
                                     salience=0.83, valid_until="2099-08-01", related_ids=["proj_demo"])
     run_git(repo, "add", "--", old.rel_path)
     run_git(repo, "commit", "-m", "旧决定基线")
@@ -1398,10 +1400,12 @@ def test_correct_episode_updates_index_links_and_only_snapshots_changed_cards(gi
             assert conn.execute("SELECT body FROM documents WHERE id = ?", (new_id,)).fetchone()[0] == "改为铁路"
         replacement, _ = parse_markdown_file(repo / rel, rel, "episodic")
         assert (replacement.project, replacement.tags, replacement.salience, replacement.valid_until) == (
-            "demo", ["试验"], 0.83, "2099-08-01",
+            "demo", ["铁路"], 0.83, "2099-08-01",
         )
         assert replacement.supersedes == [old.id] and "proj_demo" in replacement.related_ids
-        assert parse_markdown_file(path, old.rel_path, "episodic")[0].extra_meta["correction_reason"] == "场地变化"
+        previous, _ = parse_markdown_file(path, old.rel_path, "episodic")
+        assert previous.extra_meta["correction_reason"] == "场地变化"
+        assert previous.tags == ["试验", "铁路"] and "试验" not in replacement.tags
         assert server.get(f"/api/doc?id={old.id}")["doc"]["links"]["superseded_by"][0]["id"] == new_id
         assert "端口排坑" in {link["title"] for link in server.get(f"/api/doc?id={new_id}")["doc"]["links"]["outgoing"]}
         assert server.server.flush_background()
@@ -1411,6 +1415,7 @@ def test_correct_episode_updates_index_links_and_only_snapshots_changed_cards(gi
     assert "未暂存草稿" not in run_git(repo, "show", ":projects/demo.md").stdout
 
 
+@pytest.mark.slow
 def test_correct_project_keeps_history_identity_and_snapshot_clean(git_repo_cfg: AppConfig) -> None:
     repo = git_repo_cfg.memory_repo
     with LiveServer(git_repo_cfg) as server:
@@ -1473,6 +1478,7 @@ def test_correct_rejects_invalid_targets_and_input_without_writes(repo_cfg: AppC
     assert {p: p.read_bytes() for p in repo.rglob("*.md")} == original
 
 
+@pytest.mark.slow
 def test_doc_actions_commit_only_edited_or_moved_paths(git_repo_cfg: AppConfig) -> None:
     repo = git_repo_cfg.memory_repo
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
@@ -1754,11 +1760,21 @@ def test_reject_proposal_leaves_core_untouched(repo_cfg: AppConfig) -> None:
 
 
 @pytest.mark.parametrize(("action", "status"), [("approve", "approved"), ("reject", "rejected")])
+@pytest.mark.slow
 def test_proposal_decision_commits_and_allows_same_day_dream(git_repo_cfg: AppConfig, action: str, status: str) -> None:
     repo = git_repo_cfg.memory_repo
+    # 仅本用例使用两次独立会话的完整表态，连同提案建立干净基线。
+    fragment, = (repo / "inbox/pending").glob("*.md")
+    source, _ = parse_markdown_file(fragment, fragment.relative_to(repo).as_posix(), "inbox")
+    quotes = ["我习惯先核对测试范围。", "我喜欢先核对测试范围。"]
+    source.body = "用户：" + quotes[0]
+    source.extra_meta.update(kind="harvest_chunk", session_id="fiction-a")
+    atomic_write_text(fragment, serialize_document(source))
+    other, _ = write_inbox_note(repo, "另一次讨论", "用户：" + quotes[1],
+                                kind="harvest_chunk", session_id="fiction-b")
     proposal = append_core_proposal(repo, "待审批建议", "调整本地验证习惯。", target_file="preferences.md")
     proposal_rel = proposal.relative_to(repo).as_posix()
-    run_git(repo, "add", "--", proposal_rel)
+    run_git(repo, "add", "--", proposal_rel, source.rel_path, other.rel_path)
     run_git(repo, "commit", "-m", "待审批提案")
 
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
@@ -1771,16 +1787,19 @@ def test_proposal_decision_commits_and_allows_same_day_dream(git_repo_cfg: AppCo
     assert git_worktree_status(repo) == {}
     response = {
         "episodic_items": [], "project_updates": [], "discarded_count": 0,
-        "core_proposals": [{"target_file": "preferences.md", "title": "做梦生成的新建议",
+        "core_proposals": [{"source_ids": [source.id, other.id], "user_quotes": quotes,
+                            "target_file": "preferences.md", "title": "做梦生成的新建议",
                             "reason": "碎片中的重复经验。", "suggested_markdown": "先核对测试范围。"}],
     }
     report = run_dream(git_repo_cfg, skip_harvest=True, llm_client=MockLLMClient([(response, 10)]))
     assert report["status"] == "success", report
-    assert report["proposals"] == [proposal_rel] and report["inbox_consumed"] == 1
+    assert report["proposals"] == [proposal_rel] and report["inbox_consumed"] == 2
+    assert all(quote in proposal.read_text(encoding="utf-8") for quote in quotes)
     assert report["git_commit_sha"] and git_worktree_status(repo) == {}
     assert "做梦生成的新建议" in proposal.read_text(encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_approval_returns_with_markdown_and_index_ready_while_git_is_blocked(
     git_repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1818,6 +1837,7 @@ def test_approval_returns_with_markdown_and_index_ready_while_git_is_blocked(
     assert git_worktree_status(repo) == {}
 
 
+@pytest.mark.slow
 def test_two_approvals_merge_into_one_commit_and_one_publish(
     git_repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1857,6 +1877,7 @@ def test_two_approvals_merge_into_one_commit_and_one_publish(
     assert git_worktree_status(repo) == {}
 
 
+@pytest.mark.slow
 def test_snapshot_worker_retries_when_dream_holds_lock(git_repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     from personal_memory.ui import server as ui
 
@@ -1887,12 +1908,22 @@ def test_snapshot_worker_retries_when_dream_holds_lock(git_repo_cfg: AppConfig, 
     assert git_worktree_status(repo) == {}
 
 
+@pytest.mark.slow
 def test_server_close_waits_for_inflight_write_to_queue_and_commit(
     git_repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from personal_memory.ui import server as ui
 
     index_started, release_index = threading.Event(), threading.Event()
+    commit_started, release_commit = threading.Event(), threading.Event()
+    real_commit = ui.git_commit_paths
+
+    def observed_commit(*args, **kwargs):
+        commit_started.set()
+        assert release_commit.wait(5)
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(ui, "git_commit_paths", observed_commit)
 
     def blocked_sync(cfg: AppConfig):
         index_started.set()
@@ -1911,12 +1942,20 @@ def test_server_close_waits_for_inflight_write_to_queue_and_commit(
             assert not closing.done()
         finally:
             release_index.set()
-        assert response.result(timeout=5)["changed"]
+        try:
+            assert response.result(timeout=5)["changed"]
+            assert commit_started.wait(5), "在途写入未交给快照线程"
+            assert not closing.done(), "Git 快照尚未完成就已关闭"
+        finally:
+            release_commit.set()
+        # Git 子进程与索引刷新走现有后台排空预算，另行检查线程退出。
+        assert server.server.flush_background(), "Git 快照未在后台排空期限内完成"
         closing.result(timeout=5)
     assert _head_paths(git_repo_cfg.memory_repo) == {"core/profile.md"}
     assert git_worktree_status(git_repo_cfg.memory_repo) == {}
 
 
+@pytest.mark.slow
 def test_approve_duplicate_content_leaves_unrelated_core_edit_uncommitted(git_repo_cfg: AppConfig) -> None:
     repo = git_repo_cfg.memory_repo
     proposal = append_core_proposal(repo, "重复建议", "已经存在的核心条目。", target_file="preferences.md")

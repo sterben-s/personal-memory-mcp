@@ -31,9 +31,13 @@ from personal_memory.index import (
     transaction,
     upsert_document,
 )
+from personal_memory.index import search
+from personal_memory.index.embeddings import refresh_after_write
 from personal_memory.index.indexer import record_project_search_hits
 from personal_memory.index.links import get_document_links
-from personal_memory.index.search import project_sources, resolve_project_alias, resolve_project_filter
+from personal_memory.index.search import (
+    is_explicit_change, is_explicit_note, project_sources, resolve_project_alias, resolve_project_filter,
+)
 from personal_memory.models import (
     CHINA_TZ, PROJECT_SLUG_PREFIX_LEN, MemoryDocument, is_expired, normalize_project_name, now_iso, validate_valid_until,
 )
@@ -75,12 +79,15 @@ _REDACTION_MARKER = re.compile(r"\[REDACTED:([A-Z_]+)\]")
 _PROPOSAL_TEXT_FIELDS = ("title", "reason", "suggested_markdown")
 
 
-def _estimate_tokens(payload: dict[str, Any]) -> int:
-    """按紧凑 JSON 估算：汉字等非 ASCII 字符按 1，ASCII 每 3 个按 1。"""
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+def estimate_text_units(text: str) -> int:
+    """估算纯文本长度，非 BMP 字符额外预留余量。计费口径以对应模型为准。"""
     ascii_count = len(_ASCII.findall(text))
-    # 非 BMP 字符（如表情）和消息封装留出额外余量；这是估算，不绑定特定分词器。
-    return len(text) - ascii_count + (ascii_count + 2) // 3 + 2 * len(_ASTRAL.findall(text)) + 8
+    return len(text) - ascii_count + (ascii_count + 2) // 3 + 2 * len(_ASTRAL.findall(text))
+
+
+def _estimate_tokens(payload: dict[str, Any]) -> int:
+    """按紧凑 JSON 估算并为消息封装留出余量。"""
+    return estimate_text_units(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) + 8
 
 
 def _require_budget(payload: dict[str, Any], limit: int) -> None:
@@ -186,10 +193,30 @@ def _safe_agent(value: str) -> str:
     return _safe_text(value.strip() or os.environ.get("PERSONAL_MEMORY_AGENT", "").strip() or "unknown")
 
 
+_HISTORY_START = "\n## 更正前记录\n"
+_HISTORY_END = "\n\n---"
+
+
+def project_correction_excerpt(body: str, snippet: str, offset: int = 0) -> str:
+    """列表只展示现况。直接命中旧段落时保留原文定位，并标明已更正。"""
+    start = body.find(_HISTORY_START)
+    if start < 0 or not body.startswith("> 当前现况："):
+        return snippet
+    if not offset:
+        return _safe_text(body.partition("\n")[0])
+    end = body.rfind(_HISTORY_END)
+    if offset >= start and (end < start or offset < end):
+        return "【更正前记录】" + snippet
+    return snippet
+
+
 def _safe_summary(row: sqlite3.Row) -> str:
     """先脱敏完整正文再生成摘要，并在摘要出口复检。"""
     body, hits = redact_text(row["body"])
-    return _safe_text(make_summary(body) if hits else row["summary"])
+    summary = _safe_text(make_summary(body) if hits else row["summary"])
+    if "bucket" in row.keys() and row["bucket"] == "projects":
+        return project_correction_excerpt(body, summary)
+    return summary
 
 
 def _summary(row: sqlite3.Row, *, core: bool = False) -> dict[str, Any]:
@@ -307,6 +334,66 @@ def _fit_bootstrap(payload: dict, limit: int) -> None:
         _clip_text(payload, item, "summary", used + share)
 
 
+def _opening_matches(conn: sqlite3.Connection, root: Path, pending: sqlite3.Row,
+                     cards: list[sqlite3.Row]) -> Iterator[sqlite3.Row]:
+    """从改口之前的正文取事项。短主题须在项目内明确点名，长主题须同段完整覆盖。"""
+    subject = search._CHANGE.split(pending["body"], maxsplit=1)[0].strip().casefold()
+    terms = search._specific_terms(search.tokenize_text(subject)) - {"以后", "今后", "统一", "一律"}
+    minimum = search._decision_minimum(terms, subject, pending["project"])
+    if search._lexical(terms, subject) < minimum:
+        return
+
+    def matches(text: str) -> bool:
+        if minimum < 4:
+            return text.casefold().startswith(subject)
+        return any(all(t in line for t in terms) for line in text.casefold().splitlines())
+
+    for card in cards:
+        if matches(card["body"]):
+            yield card
+        elif card["supersedes_json"] != "[]":
+            # 简短纠错可能省略事项名。旧正文只参与核对，不展示旧结论。
+            rel = card["rel_path"]
+            try:
+                verified = search._decision_origin(root / rel, rel, card["content_sha256"], "episodic")
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if verified and matches(search._correction_topic_anchor(conn, card)):
+                yield card
+
+
+def _opening_decisions(cfg: AppConfig, rows: sqlite3.Cursor, now: datetime) -> list[sqlite3.Row]:
+    """先核对全部近期正式卡，再截取三条。过时的主动记录不占待核名额。"""
+    root = cfg.memory_repo.resolve()
+    selected: list[sqlite3.Row] = []
+    has_pending = False
+    for row in rows:
+        if not row["recent"] and len(selected) >= 3:
+            break
+        if is_expired(row["valid_until"], now):
+            continue
+        if row["bucket"] == "episodic":
+            selected.append(row)
+            continue
+        if has_pending or not is_explicit_change(row["body"]) or not is_explicit_note(
+            root, row["rel_path"], row["content_sha256"],
+        ):
+            continue
+        matches = list(_opening_matches(rows.connection, root, row, selected))
+        latest = max([row, *matches], key=lambda r: (r["stamp"], r["file_mtime_ns"], r["supersedes_json"] != "[]"))
+        # 同事项按版本选新值。无关的近期纠错仍在普通决定之前。
+        position = next((i for i, card in enumerate(selected)
+                         if card["supersedes_json"] == "[]" or card in matches), len(selected))
+        if latest is row:
+            has_pending = True
+        else:
+            selected.remove(latest)
+        selected.insert(position, latest)
+        if has_pending and len(selected) >= 3:
+            break
+    return selected[:3]
+
+
 def memory_bootstrap(
     cfg: AppConfig, cwd: str = "", project: str = "", include_projects: bool = True, project_only: bool = False,
 ) -> dict:
@@ -364,28 +451,28 @@ def memory_bootstrap(
             payload["current_project"] = {"project": _safe_text(current["project"]), **_summary(current)}
 
         if project_name:
-            # 无卡项目也可有决定。近两周的纠正优先，其次为近期经验，旧卡按原重要度补位。
+            # 先取近期正式决定用于核对，待核候选按版本倒序，较早的正式卡按重要度补位。
             decision_project = resolve_project_filter(conn, project_name)
             payload["resolved_project"] = _safe_text(decision_project)
             sources = project_sources(cfg, conn, project_name, resolved=decision_project)
             decisions = conn.execute(
                 """WITH scoped AS (
                        SELECT id, title, salience, updated_at, summary, body, valid_until, supersedes_json,
+                              project, bucket, rel_path, content_sha256, file_mtime_ns, julianday(updated_at) AS stamp,
                               julianday(updated_at) >= julianday(?) AS recent FROM documents
                        WHERE (project = ? OR id IN (SELECT value FROM json_each(?)))
-                         AND bucket = 'episodic' AND status = 'active'
-                   ) SELECT * FROM scoped
-                   ORDER BY recent DESC, (recent AND supersedes_json != '[]') DESC,
-                            CASE WHEN recent AND supersedes_json != '[]' THEN updated_at END DESC,
+                         AND bucket IN ('episodic','inbox') AND status = 'active'
+                   ) SELECT * FROM scoped WHERE bucket = 'episodic' OR recent
+                   ORDER BY recent DESC, (bucket = 'inbox'), (recent AND supersedes_json != '[]') DESC,
+                            CASE WHEN recent AND (supersedes_json != '[]' OR bucket = 'inbox') THEN stamp END DESC,
+                            CASE WHEN recent AND (supersedes_json != '[]' OR bucket = 'inbox') THEN file_mtime_ns END DESC,
                             salience DESC, updated_at DESC, id""",
                 ((now - timedelta(days=14)).isoformat(), decision_project, json.dumps(list(sources))),
             )
-            for row in decisions:
-                if len(payload["recent_project_decisions"]) == 3:
-                    break
-                if is_expired(row["valid_until"], now):
-                    continue
+            for row in _opening_decisions(cfg, decisions, now):
                 entry = {field: row[field] for field in _DECISION_FIELDS}
+                if row["bucket"] == "inbox":
+                    entry["source_kind"] = "explicit_note"
                 if row["id"] in sources:
                     entry["source_projects"] = [_safe_text(name) for name in sources[row["id"]]]
                 summary = _safe_summary(row)
@@ -437,11 +524,25 @@ def search_response(
         project=normalize_project_name(project), tier_filter=tier_filter,
         only_archive=only_archive, exact_project=exact_project,
     )
+    # 普通检索也能命中项目历史。一次只为命中的项目取边界，保留原始 match_offset。
+    projects = [hit.id for hit in hits if hit.bucket == "projects"]
+    histories = {}
+    if projects:
+        with open_db(cfg) as conn:
+            histories = dict(conn.execute(
+                "SELECT id, body FROM documents WHERE id IN (SELECT value FROM json_each(?)) AND instr(body, ?)",
+                (json.dumps(projects), _HISTORY_START),
+            ))
     for hit in hits:
         entry = hit.to_dict()
         if "source_projects" in entry:
             entry["source_projects"] = [_safe_text(name) for name in entry["source_projects"]]
-        entry["snippet"] = hit.snippet[:max(0, cfg.search.snippet_max_chars)]
+        snippet = hit.snippet
+        if hit.id in histories:
+            snippet = project_correction_excerpt(histories[hit.id], snippet, entry.get("match_offset", 0))
+            if snippet.startswith("【更正前记录】"):
+                entry["match_reason"] = "更正前记录"
+        entry["snippet"] = snippet[:max(0, cfg.search.snippet_max_chars)]
         if not _append_with_budget(payload, "hits", entry, "snippet", limit):
             break
     record_project_search_hits(cfg, (row["id"] for row in payload["hits"] if row["bucket"] == "projects"))
@@ -496,6 +597,38 @@ def _read_content(body: str, rel_path: str, offset: int) -> dict[str, Any]:
             "truncated": end < len(body), "next_offset": end if end < len(body) else None}
 
 
+def _episode_evidence(doc: MemoryDocument) -> dict[str, Any]:
+    """只返回卡片声明的定位号和标签。既不扫描原片，也不从正文推断谁说过什么。"""
+    meta = doc.extra_meta
+    kind = meta.get("evidence_kind")
+    if kind not in ("user_quote", "summary", "temporary", "inference", "manual_correction"):
+        kind = "unknown"
+    sources = meta.get("source_ids")
+    if sources is None:
+        sources = [meta["source_id"]] if "source_id" in meta else []
+    if not isinstance(sources, list) or kind == "manual_correction":
+        sources = []
+
+    # 不裁剪或改写身份字段，以免误指另一张卡。旧卡号与原片号分开。
+    def safe_ids(values: list) -> list[str]:
+        result = []
+        for value in values:
+            if (isinstance(value, str) and re.fullmatch(r"[\w-]{1,96}", value)
+                    and value == _safe_text(value) and value not in result):
+                result.append(value)
+                if len(result) == 8:
+                    break
+        return result
+
+    ids = safe_ids(sources)
+    status = "declared_unverified" if ids else "unverifiable"
+    return {
+        "source_ids": ids, "source_ids_truncated": len(ids) < len(sources),
+        "source_status": "manual_correction" if kind == "manual_correction" else status,
+        "evidence_kind": kind, "supersedes": safe_ids(doc.supersedes),
+    }
+
+
 def _attach_read_links(payload: dict, conn: sqlite3.Connection) -> None:
     """只用剩余预算附加链接，不改动原有正文或元数据。"""
     if _estimate_tokens(payload) >= _READ_MAX_TOKENS:
@@ -508,7 +641,7 @@ def _attach_read_links(payload: dict, conn: sqlite3.Connection) -> None:
     for group, rows in links.items():
         selected = payload["links"][group]
         for row in rows:
-            selected.append({key: row[key] for key in ("id", "rel_path", "title", "link_type")})
+            selected.append({key: _safe_text(row[key]) for key in ("id", "rel_path", "title", "link_type")})
             if _estimate_tokens(payload) > _READ_MAX_TOKENS:
                 selected.pop()
                 break
@@ -656,6 +789,16 @@ def _read_page(cfg: AppConfig, id_or_path: str, offset: int, written: dict[str, 
                 "body_hash": hashlib.sha256(row["body"].encode("utf-8")).hexdigest()[:16],
                 **_read_content(row["body"], row["rel_path"], offset),
             }
+            if doc.bucket == "episodic" or (
+                doc.bucket == "archive" and doc.extra_meta.get("archived_from_bucket") == "episodic"
+            ):
+                payload.update(_episode_evidence(doc))
+                # 优先保留正文和前序号，按预算整项缩减原片号。
+                while payload["source_ids"] and _estimate_tokens(payload) > _READ_MAX_TOKENS:
+                    payload["source_ids"].pop()
+                    payload["source_ids_truncated"] = True
+                while payload["supersedes"] and _estimate_tokens(payload) > _READ_MAX_TOKENS:
+                    payload["supersedes"].pop()
             _attach_read_links(payload, conn)
             return payload
     raise FileNotFoundError(f"找不到记忆：{id_or_path}")
@@ -702,7 +845,8 @@ def memory_write(
                                                 valid_until=deadline, related_ids=related)
             _index_file(conn, path, doc.rel_path, doc.bucket)
 
-    return {"status": "ok", "id": doc.id, "rel_path": doc.rel_path, "message": "记忆已写入并建立索引。"}
+    return {"status": "ok", "id": doc.id, "rel_path": doc.rel_path, "message": "记忆已写入并建立索引。",
+            **refresh_after_write(cfg, doc.id)}
 
 
 def memory_correct(
@@ -719,11 +863,24 @@ def memory_correct(
         validate_valid_until(valid_until)
     content = _safe_text(new_content if new_content is not None else replacement_content).strip()
     with _write_lock(cfg.memory_repo):
-        return correct_locked(cfg, id_or_path, action, replacement_title, content, reason, source_agent, valid_until)
+        result = correct_locked(cfg, id_or_path, action, replacement_title, content, reason, source_agent, valid_until)
+        result.update(refresh_correction_snapshot(cfg))
+    if "replacement_id" in result:
+        result.update(refresh_after_write(cfg, result["replacement_id"]))
+    return result
 
 
 class CorrectionError(ValueError):
     """可安全展示给调用方的更正冲突。"""
+
+
+def _correction_title(explicit: str, content: str) -> str:
+    """不复用旧结论。先脱敏，再取新正文首句，避免截断后漏出部分凭据。"""
+    if title := " ".join(_safe_text(explicit).split()):
+        return title
+    summary = make_summary(_safe_text(content), max_chars=160)
+    first = _SENTENCE_BREAK.split(summary, maxsplit=1)[0].strip()
+    return _clip_at_boundary(_safe_text(first), 80) or "更正记录"
 
 
 def correct_locked(
@@ -764,13 +921,18 @@ def correct_locked(
                 doc.extra_meta["correction_reason"] = reason
 
             deadline = doc.valid_until if valid_until is None else valid_until
+            if action == "supersede" and content:
+                title = _correction_title(replacement_title, content)
+                # 只保留新结论中仍然出现的标签，项目身份和关联另存。
+                tags = [tag for tag in doc.tags if tag in title or tag in content]
             if action == "supersede" and content and doc.bucket == "projects" and doc.status == "active":
                 # 原地更新也适用于手工命名的卡，保留旧 ID、来源、合并指针和访问统计。
-                title = _safe_text(replacement_title or doc.title)
-                heading = f"## 更正（{doc.updated_at[:16].replace('T', ' ')} · {_safe_agent(source_agent)}）— {title}"
-                history = _project_body_without_status(doc.body).strip()
+                history = f"### {doc.title}（{doc.source_agent}）\n\n{_project_body_without_status(doc.body).strip()}"
+                doc.title, doc.source_agent = title, _safe_agent(source_agent)
+                doc.tags = sorted(set(tags) | {"project"})
+                heading = f"## 更正（{doc.updated_at[:16].replace('T', ' ')} · {doc.source_agent}）— {title}"
                 doc.body = "\n\n".join(filter(None, (_project_status(content, title), heading, content,
-                                                     "## 更正前记录" if history else "", history)))
+                                                     "## 更正前记录", history))) + _HISTORY_END
                 doc.valid_until = deadline
                 if old_path.read_bytes() != before:
                     raise CorrectionError("记忆原件已变化，请刷新后再更正。")
@@ -823,12 +985,12 @@ def correct_locked(
                 if to_rel_posix(repo, repo / "episodic") != "episodic":
                     raise ValueError("更正目标不在 episodic/ 内。")
                 sources = doc.extra_meta.get("source_projects")
-                metadata = {}
+                metadata: dict[str, Any] = {"evidence_kind": "manual_correction"}
                 if not doc.project and isinstance(sources, list) and all(isinstance(s, str) for s in sources):
                     metadata["source_projects"] = sorted({_safe_project(s) for s in sources if s.strip()})
                 replacement, path, blob = write_episodic_note_with_bytes(
-                    repo, _safe_text(replacement_title or doc.title), content, salience=doc.salience,
-                    tags=doc.tags, project=doc.project, source_agent=_safe_agent(source_agent), supersedes=[doc.id],
+                    repo, title, content, salience=doc.salience,
+                    tags=tags, project=doc.project, source_agent=_safe_agent(source_agent), supersedes=[doc.id],
                     valid_until=deadline, related_ids=related, extra_meta=metadata,
                 )
                 written[replacement.rel_path] = blob
@@ -875,15 +1037,31 @@ def memory_proposals(cfg: AppConfig, action: str, proposal_id: str = "", edited_
         _snapshot_written(cfg.memory_repo, written, f"MCP：{result['message']}", result)
         result.update(publish_status="skipped" if action == "reject" else "disabled", publish_errors=[])
         if action == "approve" and cfg.publish.enabled:
-            _publish_approval(cfg, result)
+            _publish_snapshot(cfg, result)
+            if result["publish_status"] == "failed":
+                result["message"] += "审批已保存，开场快照未能全部同步。"
     return result
 
 
-def _publish_approval(cfg: AppConfig, result: dict) -> None:
-    """区分目标缺失、内容已一致、部分失败和整体失败。"""
-    from personal_memory.storage.publish import publish_memory_snapshot
+def refresh_correction_snapshot(cfg: AppConfig) -> dict[str, Any]:
+    """更正已提交索引，仍持有写锁。只刷新已启用的目标，不把本机路径带入回执。"""
+    if not cfg.publish.enabled:
+        return {}
+    result: dict[str, Any] = {"publish_errors": []}
+    _publish_snapshot(cfg, result)
+    if result["publish_status"] == "failed":
+        result["publish_errors"] = ["开场快照同步失败。"] * len(result["publish_errors"])
+        result["message"] = "更正已保存，开场快照未能全部同步，部分客户端可能仍显示旧内容。"
+    elif result["publish_status"] == "skipped":
+        result["message"] = "更正已保存，没有可同步的目标，开场快照未更新。"
+    return result
 
+
+def _publish_snapshot(cfg: AppConfig, result: dict) -> None:
+    """区分目标缺失、内容已一致、部分失败和整体失败。"""
     try:
+        from personal_memory.storage.publish import publish_memory_snapshot
+
         report = publish_memory_snapshot(cfg)
         errors = [_safe_text(str(error)) for error in report.get("errors", [])]
         if report.get("status") in ("failed", "error") and not errors:
@@ -896,4 +1074,3 @@ def _publish_approval(cfg: AppConfig, result: dict) -> None:
         errors = [f"{type(exc).__name__}: {_safe_text(str(exc))}"]
     if errors:
         result.update(publish_status="failed", publish_errors=errors)
-        result["message"] += "审批已保存，开场快照未能全部同步。"

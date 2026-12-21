@@ -66,6 +66,8 @@ exclude_path_patterns = []
 # 开启后，做梦和核心审批可把当前开场摘要写入客户端规则文件。
 # 空路径表示跳过该客户端。手动管理规则时保留 false。
 enabled = false
+# 推荐只常驻核心，项目和事件按需读取。省略此项沿用旧版 full。
+snapshot_mode = "core"
 # antigravity_rule_file = "~/.gemini/config/plugins/personal-memory/rules/memory-snapshot.md"
 # claude_rule_file = "~/.claude/CLAUDE.md"
 # codex_rule_file = "~/.codex/AGENTS.md"

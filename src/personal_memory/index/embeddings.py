@@ -10,7 +10,9 @@ import sqlite3
 import sys
 from array import array
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from itertools import batched
 from pathlib import Path
 from threading import Lock
@@ -23,11 +25,14 @@ from personal_memory.harvest.redactor import redact_text
 from personal_memory.index.db import open_db, transaction
 from personal_memory.index.indexer import sync_index
 from personal_memory.models import now_iso
+from personal_memory.storage.markdown_io import sha256_text
 
 _LOG = logging.getLogger(__name__)
 _CUSTOM_E5_MODEL = "intfloat/multilingual-e5-small"
 _LOCAL_MODELS: dict[tuple[str, str], Any] = {}
 _LOCAL_LOCK = Lock()
+_WARMUP_LOCK = Lock()
+_REFRESH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory-embedding")
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -42,13 +47,19 @@ class EmbeddingBackend(Protocol):
 class LocalFastEmbedBackend:
     """仅在首次推理时加载 FastEmbed 与模型，同配置的实例共用模型。"""
 
-    def __init__(self, model_name: str, cache_dir: Path | None = None) -> None:
+    def __init__(self, model_name: str, cache_dir: Path | None = None, *, local_files_only: bool = False) -> None:
         self.model_name = model_name
+        self.local_files_only = local_files_only
         self.cache_dir = str((cache_dir or Path.home() / ".cache" / "personal-memory" / "fastembed").resolve())
 
-    def _model(self) -> Any:
+    def _model(self, *, wait: bool = False) -> Any:
         key = (self.model_name, self.cache_dir)
-        with _LOCAL_LOCK:
+        if key in _LOCAL_MODELS:
+            return _LOCAL_MODELS[key]
+        # 首次加载期间普通检索可直接回退到词法，避免在只读快照里等待模型。
+        if not _LOCAL_LOCK.acquire(blocking=wait):
+            raise RuntimeError("本地向量模型正在加载。")
+        try:
             if key not in _LOCAL_MODELS:
                 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
                 try:
@@ -65,9 +76,13 @@ class LocalFastEmbedBackend:
                         model=_CUSTOM_E5_MODEL, pooling=PoolingType.MEAN, normalization=True,
                         sources=ModelSource(hf=_CUSTOM_E5_MODEL), dim=384, model_file="onnx/model.onnx",
                     )
-                Path(self.cache_dir).mkdir(parents=True, exist_ok=True)
-                _LOCAL_MODELS[key] = TextEmbedding(model_name=self.model_name, cache_dir=self.cache_dir)
+                if not self.local_files_only:
+                    Path(self.cache_dir).mkdir(parents=True, exist_ok=True)
+                options = {"local_files_only": True} if self.local_files_only else {}
+                _LOCAL_MODELS[key] = TextEmbedding(model_name=self.model_name, cache_dir=self.cache_dir, **options)
             return _LOCAL_MODELS[key]
+        finally:
+            _LOCAL_LOCK.release()
 
     def _embed(self, texts: list[str], prefix: str) -> list[list[float]]:
         if not texts:
@@ -153,6 +168,45 @@ def create_embedding_backend(cfg: AppConfig) -> EmbeddingBackend:
     raise ValueError("向量服务类型无效，请使用 local 或 openai-compatible。")
 
 
+def cached_local_backend(cfg: AppConfig) -> EmbeddingBackend | None:
+    """只复用本地模型。目录仅作快筛，具体模型是否完整由 FastEmbed 离线加载时确认。"""
+    settings = cfg.embedding
+    if not settings.enabled or settings.provider != "local":
+        return None
+    try:
+        backend = LocalFastEmbedBackend(settings.model, settings.cache_dir, local_files_only=True)
+        if (backend.model_name, backend.cache_dir) in _LOCAL_MODELS or any(Path(backend.cache_dir).iterdir()):
+            return backend
+    except OSError:
+        pass
+    return None
+
+
+def activation_backend(cfg: AppConfig) -> EmbeddingBackend | None:
+    """冷加载复用单卡工作线程，首轮超时可先用文字，后续请求复用缓存。"""
+    backend = cached_local_backend(cfg)
+    if not isinstance(backend, LocalFastEmbedBackend):
+        return backend
+    if (backend.model_name, backend.cache_dir) in _LOCAL_MODELS:
+        return backend
+    if not _WARMUP_LOCK.acquire(blocking=False):
+        return None
+    try:
+        try:
+            warmup = _REFRESH_POOL.submit(backend._model, wait=True)
+        except BaseException:
+            _WARMUP_LOCK.release()
+            raise
+        warmup.add_done_callback(lambda _: _WARMUP_LOCK.release())
+        warmup.result(timeout=0.6)
+    except TimeoutError:
+        return None
+    except Exception as exc:
+        _LOG.warning("本地语义模型暂不可用（%s），先用文字检索。", type(exc).__name__)
+        return None
+    return backend
+
+
 def _normalize(values: Sequence[float]) -> array:
     if not values or any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         raise ValueError("向量必须是非空有限数值数组。")
@@ -206,6 +260,96 @@ USABLE_VECTOR = """e.dim > 0 AND typeof(e.vector_blob) = 'blob' AND length(e.vec
                 AND p.model_key = e.model_name AND p.dim = e.dim)"""
 
 
+def _document_text(row: sqlite3.Row, limit: int) -> str:
+    title, tags, summary, body = row[:4]
+    return f"{title}\n标签: {' '.join(json.loads(tags))}\n{summary}\n{body}"[:limit]
+
+
+def _store_vector(conn: sqlite3.Connection, doc_id: str, digest: str, model_key: str,
+                  dim: int, blob: bytes, timestamp: str) -> int:
+    return conn.execute("""
+        INSERT INTO document_embeddings(doc_id, model_name, dim, vector_blob, content_sha256, updated_at)
+        SELECT id, ?, ?, ?, content_sha256, ? FROM documents WHERE id = ? AND content_sha256 = ?
+        AND EXISTS (SELECT 1 FROM embedding_cache_profile WHERE singleton = 1 AND model_key = ? AND dim = ?)
+        ON CONFLICT(doc_id) DO UPDATE SET model_name = excluded.model_name, dim = excluded.dim,
+            vector_blob = excluded.vector_blob, content_sha256 = excluded.content_sha256,
+            updated_at = excluded.updated_at
+    """, (model_key, dim, blob, timestamp, doc_id, digest, model_key, dim)).rowcount
+
+
+def _refresh_one(cfg: AppConfig, doc_id: str, backend: EmbeddingBackend) -> str:
+    """只处理已提交的活跃卡。模型切换和全库清理由显式同步负责。"""
+    key = embedding_model_key(cfg, backend)
+    limit = cfg.embedding.max_chars
+    with open_db(cfg) as conn:
+        row = conn.execute("""
+            SELECT title, tags_json, summary, substr(body, 1, ?), content_sha256, rel_path
+            FROM documents WHERE id = ? AND status = 'active' AND bucket IN ('inbox', 'episodic', 'projects')
+        """, (limit, doc_id)).fetchone()
+        if row is None or limit < 1:
+            return "skipped"
+        digest, rel = row[4:]
+        profile = conn.execute("SELECT model_key, dim FROM embedding_cache_profile WHERE singleton = 1").fetchone()
+        if profile and profile[0] != key:
+            return "deferred"
+        # 同一项目连续更正时，先出队的任务可能已经补齐最新版本。
+        if conn.execute(f"""SELECT 1 FROM document_embeddings e
+                             WHERE e.doc_id = ? AND e.content_sha256 = ? AND e.model_name = ?
+                             AND {USABLE_VECTOR}""", (doc_id, digest, key)).fetchone():
+            return "ready"
+        if isinstance(backend, LocalFastEmbedBackend):
+            backend._model(wait=True)
+        expected = profile[1] if profile else len(_normalize(backend.embed_query("向量维度检查")))
+        vector, = backend.embed_documents([_document_text(row, limit)])
+        dim, blob = _vector_blob(vector)
+        if dim != expected:
+            return "deferred"
+
+        # 手工编辑可能还未进入 SQLite。仅核验这一份原件，事务中再检查索引和缓存身份。
+        root = cfg.memory_repo.resolve()
+        path = root / rel
+        if path.resolve() != path or not path.is_relative_to(root) or sha256_text(path.read_text(encoding="utf-8-sig")) != digest:
+            return "skipped"
+        with transaction(conn):
+            if not conn.execute("""SELECT 1 FROM documents WHERE id = ? AND content_sha256 = ?
+                                   AND rel_path = ? AND status = 'active'""", (doc_id, digest, rel)).fetchone():
+                return "skipped"
+            if profile is None:
+                conn.execute("INSERT OR IGNORE INTO embedding_cache_profile(singleton, model_key, dim) VALUES (1, ?, ?)",
+                             (key, dim))
+            return "ready" if _store_vector(conn, doc_id, digest, key, dim, blob, now_iso()) else "deferred"
+
+
+def _try_refresh(cfg: AppConfig, doc_id: str, backend: EmbeddingBackend) -> str:
+    try:
+        return _refresh_one(cfg, doc_id, backend)
+    except Exception as exc:
+        _LOG.warning("单卡向量更新失败（%s），保留文字索引，等待常规同步。", type(exc).__name__)
+        return "deferred"
+
+
+def refresh_after_write(cfg: AppConfig, doc_id: str) -> dict[str, str]:
+    """在写锁和事务结束后调用。只短等热模型，慢任务继续在后台完成。"""
+    if not cfg.embedding.enabled:
+        return {}
+    if cfg.embedding.provider != "local":
+        return {"embedding_status": "skipped"}
+    try:
+        backend = cached_local_backend(cfg)
+        if backend is None:
+            return {"embedding_status": "deferred"}
+        snapshot = replace(cfg, embedding=replace(cfg.embedding))
+        task = _REFRESH_POOL.submit(_try_refresh, snapshot, doc_id, backend)
+        try:
+            status = task.result(timeout=0.03)
+        except TimeoutError:
+            status = "queued"
+    except Exception as exc:
+        _LOG.warning("单卡向量更新未启动（%s），等待常规同步。", type(exc).__name__)
+        status = "deferred"
+    return {"embedding_status": status}
+
+
 def sync_embeddings(
     cfg: AppConfig, conn: sqlite3.Connection | None = None, *, force: bool = False,
     backend: EmbeddingBackend | None = None,
@@ -228,6 +372,8 @@ def sync_embeddings(
 
         # 使用固定的非私有查询探测维度，即便 Markdown 未变也能识别服务升级。
         backend = backend if backend is not None else create_embedding_backend(cfg)
+        if isinstance(backend, LocalFastEmbedBackend):
+            backend._model(wait=True)
         expected_dim = len(_normalize(backend.embed_query("向量维度检查")))
         with transaction(conn):
             conn.execute("""
@@ -255,9 +401,7 @@ def sync_embeddings(
                     WHERE id = ? AND content_sha256 = ?
                 """, (settings.max_chars, doc_id, digest)).fetchone()
                 if row is not None:
-                    title, tags, summary, body = row
-                    text = f"{title}\n标签: {' '.join(json.loads(tags))}\n{summary}\n{body}"
-                    captured.append((doc_id, digest, text[:settings.max_chars]))
+                    captured.append((doc_id, digest, _document_text(row, settings.max_chars)))
             if not captured:
                 continue
             vectors = backend.embed_documents([text for _, _, text in captured])
@@ -269,14 +413,7 @@ def sync_embeddings(
             with transaction(conn):
                 timestamp = now_iso()
                 for (doc_id, digest, _), (dim, blob) in zip(captured, packed, strict=True):
-                    embedded += conn.execute("""
-                        INSERT INTO document_embeddings(doc_id, model_name, dim, vector_blob, content_sha256, updated_at)
-                        SELECT id, ?, ?, ?, content_sha256, ? FROM documents WHERE id = ? AND content_sha256 = ?
-                        AND EXISTS (SELECT 1 FROM embedding_cache_profile WHERE singleton = 1 AND model_key = ? AND dim = ?)
-                        ON CONFLICT(doc_id) DO UPDATE SET model_name = excluded.model_name, dim = excluded.dim,
-                            vector_blob = excluded.vector_blob, content_sha256 = excluded.content_sha256,
-                            updated_at = excluded.updated_at
-                    """, (model_key, dim, blob, timestamp, doc_id, digest, model_key, dim)).rowcount
+                    embedded += _store_vector(conn, doc_id, digest, model_key, dim, blob, timestamp)
         return {"model": model, "total_docs": total, "embedded": embedded, "skipped": total - len(pending),
                 "removed": removed}
 

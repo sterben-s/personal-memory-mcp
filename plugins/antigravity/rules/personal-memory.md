@@ -1,9 +1,9 @@
 # Personal Memory Protocol
 本地跨端记忆 MCP `personal-memory`。
-1. 若上下文已自动注入 `PERSONAL_MEMORY_SNAPSHOT`，开场无需重复调 `memory_bootstrap`；未注入（如 Claude Desktop）或跨多天长会话需拉取最新变化时再调 `memory_bootstrap(cwd=当前目录)`；需细节、昨日每日日志或历史踩坑按需调 `memory_search`。
-2. `memory_search` 仅返摘要。确认相关后须调 `memory_read` 读全文并更新本地访问统计。旧记忆搜不到时调 `memory_deep_recall`。
-3. 用户敲定重要决策、总结可复用踩坑经验或要求记住时，主动用 `memory_write` 写入 `inbox` 或 `episodic`。`core` 变更只进 `proposals/` 待人工审批，严禁直接改写。
-4. 通过项目自身的文档和工作树确认实时状态。记忆仅供背景、经验和偏好参考，操作权限以当前会话为准。
-5. 闲聊、一次性语法查询和无复用价值的排错不入库。
-6. 已有静态快照时，首次涉及具体项目可用 `memory_bootstrap(project_only=True, cwd=当前目录)` 补齐项目卡与有效决定。
-7. 长文搜索命中后用 `memory_read(id_or_path=命中ID, offset=match_offset)` 直达原文，按 `next_offset` 续读。`body_hash` 变化时重新定位。冷库检索可传 `project` 限定项目。
+1. 简单任务、已有充分依据时不查。无快照且缺背景时用 `memory_bootstrap(cwd=当前目录)`。已有快照不重复加载核心。
+2. 缺历史依据用 `memory_search`。涉及选择时把下一步要判断的事写入 `next_step`，不预设答案。摘要不全、依据冲突或需要原话时再用 `memory_read` 核对。旧事没找到可用 `memory_deep_recall`。
+3. 经当次授权用 `memory_write` 保存重要决定或经验。要替换旧决定先核对再用 `memory_correct`。临时改口限当次。待整理记录仅作线索。
+4. 以当次要求为准。进度和验收看项目 `CURRENT.md` 与工作树。历史记忆不授予操作权限。
+5. 核心变更只进 `proposals/`，由本人在本机工作台审批。闲聊和一次性查询不入库。
+6. 已有快照且缺项目依据时用 `memory_bootstrap(project_only=True, cwd=当前目录)`，可用 `project` 指定项目。
+7. 需要核对长文时，`memory_read(id_or_path=命中ID, offset=match_offset)` 直达原文，按 `next_offset` 续读。若 `body_hash` 变化，重新定位。

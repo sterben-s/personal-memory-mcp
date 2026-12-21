@@ -29,13 +29,15 @@ from personal_memory.config import AppConfig
 from personal_memory.dream import DreamLock, DreamLockError
 from personal_memory.harvest.redactor import redact_text
 from personal_memory.index.db import open_db, transaction
-from personal_memory.index.embeddings import get_embedding_stats
+from personal_memory.index.embeddings import get_embedding_stats, refresh_after_write
 from personal_memory.index.indexer import (
     _read_stable_document, _still_current, get_document_row, record_project_search_hits, sync_index, upsert_document,
 )
 from personal_memory.index.links import get_document_links
 from personal_memory.index.search import resolve_project_filter, search_memories
-from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS, CorrectionError, correct_locked
+from personal_memory.mcp_server.tools import (
+    CORE_SUMMARY_MAX_CHARS, CorrectionError, correct_locked, project_correction_excerpt, refresh_correction_snapshot,
+)
 from personal_memory.models import CHINA_TZ, MemoryDocument, is_expired, normalize_project_name, now_iso, validate_valid_until
 from personal_memory.storage.git_ops import git_commit_paths, git_worktree_status
 from personal_memory.storage.markdown_io import (
@@ -201,10 +203,11 @@ def _safe_output(value: Any) -> Any:
     return value
 
 
-def _public_summary(body: str, summary: str, limit: int) -> str:
+def _public_summary(body: str, summary: str, limit: int, offset: int = 0) -> str:
     """先处理完整正文再截断，避免输出被截断的凭据。"""
     clean, hits = redact_text(body)
-    return (make_summary(clean) if hits else redact_text(summary)[0])[:limit]
+    snippet = make_summary(clean) if hits else redact_text(summary)[0]
+    return project_correction_excerpt(body, snippet, 0 if hits else offset)[:limit]
 
 
 @contextmanager
@@ -847,7 +850,7 @@ def search_docs(cfg: AppConfig, query: str, category: str = "all", project: str 
                 {"id": hit.id, "rel_path": hit.rel_path, "bucket": hit.bucket, "title": hit.title,
                  "tier": hit.tier, "status": hit.status, "project": hit.project, "valid_until": hit.valid_until},
                 tags=list(hit.tags), pinned=pinned, updated_at=updated_at,
-                snippet=_public_summary(row["body"], hit.snippet, 200),
+                snippet=_public_summary(row["body"], hit.snippet, 200, getattr(hit, "match_offset", 0)),
                 score=round(hit.score, 5), hit_count=hit.hit_count,
             ))
         record_project_search_hits(cfg, (row["id"] for row in items if row["bucket"] == "projects"))
@@ -903,6 +906,10 @@ def _validate_mutable(doc: MemoryDocument, capability: str) -> None:
 def correct_doc(cfg: AppConfig, doc_id: str, data: dict[str, Any], *, background: UiServer) -> dict[str, Any]:
     """更正活跃项目卡或情景卡。索引随更正事务更新，后台只接收已冻结的版本。"""
     content, reason, deadline = data.get("content"), data.get("reason", ""), data.get("valid_until")
+    title = data.get("title", data.get("replacement_title", ""))
+    if not isinstance(title, str):
+        raise RequestError(400, "新标题必须是字符串。")
+    _reject_secrets(title, "新标题")
     if not isinstance(content, str) or not content.strip():
         raise RequestError(400, "新正文必须是非空字符串。")
     if not isinstance(reason, str):
@@ -936,15 +943,22 @@ def correct_doc(cfg: AppConfig, doc_id: str, data: dict[str, Any], *, background
     written: dict[str, bytes | None] = {}
     with _write_guard(cfg):
         try:
-            result = correct_locked(cfg, doc_id, "supersede", "", content.strip(), reason, "web", deadline,
+            result = correct_locked(cfg, doc_id, "supersede", title, content.strip(), reason, "web", deadline,
                                     check_source=check_source, written_blobs=written)
         except CorrectionError as exc:
             raise RequestError(409, str(exc)) from None
         if use_git:
             background.queue_snapshot(message, written, publish=False)
+        # Git 仍在后台合并，开场同步独立于 Git，以便当次就能报告失败。
+        snapshot = refresh_correction_snapshot(cfg)
+        message = snapshot.pop("message", message)
     rel = result["replacement_rel_path"]
+    refresh = refresh_after_write(cfg, result["replacement_id"])
+    message += {"queued": "语义索引正在后台更新。", "ready": "语义索引已更新。",
+                "deferred": "语义索引待常规同步。", "skipped": "未自动更新语义索引。"}.get(
+                    refresh.get("embedding_status"), "")
     return {"doc_id": result["replacement_id"], "old_id": result["id"], "bucket": infer_bucket(rel),
-            "rel_path": rel, "message": message}
+            "rel_path": rel, "message": message, **snapshot, **refresh}
 
 
 def _save_and_sync(

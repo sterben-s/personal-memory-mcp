@@ -2226,19 +2226,23 @@
 
   function correctionPanel(doc, actions) {
     const content = el("textarea", { class: "editor", rows: 7, spellcheck: "false" });
-    content.value = doc.body ?? "";
+    // 项目正文含自动生成的现况与旧版本，不能预填成新事实。
+    const initial = doc.bucket === "projects" ? "" : (doc.body ?? "");
+    content.value = initial;
+    const title = el("input", { class: "editor", type: "text", placeholder: "留空时从新正文生成" });
     const reason = el("input", { class: "editor", type: "text" });
     const feedback = el("p", { class: "action-error", role: "alert" });
     const submit = el("button", { type: "submit", class: "btn-line", text: "保存更正" });
     const cancel = el("button", { type: "button", class: "btn-text", text: "取消", on: { click: () => {
       panel.hidden = true;
       trigger.setAttribute("aria-expanded", "false");
-      content.value = doc.body ?? "";
-      reason.value = "";
+      content.value = initial;
+      title.value = reason.value = "";
       feedback.textContent = "";
       trigger.focus();
     } } });
     const panel = el("form", { class: "vault-correction", id: "vault-correction", hidden: true },
+      el("label", null, "新标题（可选）", title),
       el("label", null, "新结论/正确正文", content),
       el("label", null, "更正原因（可选）", reason),
       el("div", { class: "actions" }, submit, cancel), feedback);
@@ -2263,18 +2267,18 @@
       const buttons = [...actions.querySelectorAll("button"), submit, cancel];
       Vault.writing.add(doc.id);
       setBusy(buttons, true);
-      content.readOnly = reason.readOnly = true;
+      content.readOnly = title.readOnly = reason.readOnly = true;
       feedback.textContent = "";
       let result;
       try {
-        result = await postJSON(`/api/doc/${enc(doc.id)}/correct`, { content: content.value, reason: reason.value.trim() });
+        result = await postJSON(`/api/doc/${enc(doc.id)}/correct`, { title: title.value.trim(), content: content.value, reason: reason.value.trim() });
       } catch (err) {
         feedback.textContent = err.message;
         if (!feedback.isConnected || currentRoom !== "vault" || Vault.mode !== "list") toast("更正未完成", err.message, true);
       } finally {
         Vault.writing.delete(doc.id);
         setBusy(buttons, false);
-        content.readOnly = reason.readOnly = false;
+        content.readOnly = title.readOnly = reason.readOnly = false;
       }
       if (!result) return;
 
