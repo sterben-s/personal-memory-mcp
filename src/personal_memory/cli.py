@@ -42,7 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     ui.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     harvest = commands.add_parser("harvest", help="增量收割并脱敏本地会话")
     harvest.add_argument("--dry-run", action="store_true", help="只预览收割统计")
-    harvest.add_argument("--sources", help="逗号分隔的来源：antigravity,claude-code,claude-cowork,codex")
+    harvest.add_argument("--sources", help="逗号分隔的来源：antigravity,claude-code,claude-cowork,codex,wechat")
     harvest.add_argument("--since-days", type=int, help="仅收割近 N 天的日志，旧日志保留待回溯")
     harvest.add_argument("--backfill-days", type=int, default=14, help="超过 N 天的碎片进入独立回溯队列")
     harvest.add_argument("--json", action="store_true", help="输出 JSON")
@@ -238,7 +238,10 @@ def _run_phase2(cfg: AppConfig, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
     else:
-        print(f"{args.command} · {status} · 收割碎片 {report['harvested_count']}")
+        summary = f"{args.command} · {status} · 收割碎片 {report['harvested_count']}"
+        if args.command == "harvest" and report.get("indexed"):
+            summary += " · 已建立全文索引，可搜索"
+        print(summary)
         if args.command == "dream" and args.dry_run:
             for preview in report.get("preview", []):
                 print(f"脱敏 Prompt 预览 · {json.dumps(preview, ensure_ascii=False)}")

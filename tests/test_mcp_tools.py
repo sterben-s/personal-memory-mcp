@@ -45,6 +45,8 @@ def test_antigravity_protocol_matches_repo_template() -> None:
     base = AGENT_PROTOCOL_CONTENT.encode("utf-8")
     raw = rule.read_bytes()
     assert raw.startswith(base) and b"\r" not in raw
+    for hint in ("微信工作交接", 'project="wechat-work"', 'project="wechat-personal"', "主动先用 `memory_search`"):
+        assert hint in AGENT_PROTOCOL_CONTENT
     extra = raw[len(base):].decode("utf-8")
     assert "memory_bootstrap(project_only=True, cwd=" in extra
     assert "memory_read(id_or_path=" in extra and "offset=match_offset" in extra
@@ -1086,6 +1088,9 @@ def test_stdio_mcp_registers_and_calls_seven_tools(memory_cfg: AppConfig, tmp_pa
             assert "本地工作台" in next(tool["description"] for tool in listed if tool["name"] == "memory_proposals")
             search_description = next(tool["description"] for tool in listed if tool["name"] == "memory_search")
             assert "完整项目" in search_description and "旧 slug" in search_description and "加权" not in search_description
+            for hint in ("微信工作交接", 'project="wechat-work"', 'project="wechat-personal"', "主动先查"):
+                assert hint in search_description
+                assert hint in initialized["instructions"]
             assert all(tool["outputSchema"]["type"] == "object" for tool in listed)
             schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in listed}
             assert schemas["memory_bootstrap"]["project_only"]["default"] is False

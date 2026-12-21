@@ -144,6 +144,10 @@ Windows 上用 `scripts/register_dream_task.ps1 -Action Register -DryRun` 预览
 
 三类做梦任务允许错过触发后补跑和失败重试。工作台的「晨报」可阅读晨报、周报和月报，首页节点标出最新报告类型。月报的低活跃项目只供人工评估。可选的 `[publish]` 设置控制是否更新客户端开场快照。
 
+### 接入微信聊天记录（可选）
+
+电脑里导出的微信聊天记录也能接入：Windows 微信 4.x 首选开源便携的 Moect 2.0.0（`mofan6/Moect`）批量快速导出，系统会自动识别其 `c*.js` 消息分片并跳过 `resource-report.jsonl` 等辅助文件，也兼容 WeFlow、MemoTrace 和手动 TXT。把导出目录放在本地私有路径，在 `config.toml` 的 `[harvest.wechat]` 里配置白名单，只收指定工作对接人和高频熟人，其他人自动跳过，入箱前脱敏。之后执行 `personal-memory harvest --sources wechat` 即可导入并立即可搜，覆盖重导按消息指纹自动去重，夜间做梦再自动沉淀工作进展与个人表达习惯。详见[微信聊天记录接入指南](docs/微信聊天记录接入指南.md)。
+
 开场快照由 `[publish]` 下的 `snapshot_mode` 控制。省略时沿用 `"full"`，包含核心摘要、活跃项目印象和近期要事。示例配置选用 `"core"`，只保留核心摘要与待审数量，项目和近期事件按需查。`"light"` 进一步移出个人背景和决策方式，适合隔离对照，在虚构题里出现过漏用条件的情况。三档均保留待审数量。切换只影响后续同步的静态内容，不会修改记忆正文。
 
 先在隔离配置中用 `personal-memory --config demo.toml publish-snapshot --dry-run --force --json` 核对模式与篇幅。`--force` 允许在同步关闭时预览，`--dry-run` 阻止写入客户端文件。`full` 预览会同步索引，精简版直接读核心档案及提案数。[检索、开场对照、复现步骤和效果边界](docs/L1-检索与开场实验验收.md)

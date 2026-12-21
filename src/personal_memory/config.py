@@ -78,6 +78,20 @@ def _default_claude_cowork_dir() -> Path:
 
 
 @dataclass(slots=True)
+class WeChatHarvestConfig:
+    """微信离线导出文件白名单收割配置（默认关闭）。"""
+
+    enabled: bool = False
+    export_dir: Path | None = None
+    self_names: list[str] = field(default_factory=list)
+    work_contacts: list[str] = field(default_factory=list)
+    personal_contacts: list[str] = field(default_factory=list)
+    work_project: str = "wechat-work"
+    personal_project: str = "wechat-personal"
+    contact_projects: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class HarvestConfig:
     """被动会话日志收割配置（Phase 2 使用）。"""
 
@@ -96,6 +110,7 @@ class HarvestConfig:
         default_factory=lambda: Path.home() / ".codex" / "sessions"
     )
     claude_cowork_dir: Path = field(default_factory=_default_claude_cowork_dir)
+    wechat: WeChatHarvestConfig = field(default_factory=WeChatHarvestConfig)
 
 
 @dataclass(slots=True)
@@ -203,6 +218,7 @@ def load_config(
     decay_tbl = raw.get("decay", {})
     harvest_tbl = raw.get("harvest", {})
     sources_tbl = harvest_tbl.get("sources", {})
+    wechat_tbl = harvest_tbl.get("wechat", {})
     publish_tbl = raw.get("publish", {})
 
     env_repo = os.environ.get("PERSONAL_MEMORY_REPO")
@@ -217,7 +233,16 @@ def load_config(
     search_defaults = SearchConfig()
     embedding_defaults = EmbeddingConfig()
     dream_defaults = DreamConfig()
+    wechat_defaults = WeChatHarvestConfig()
     publish_defaults = PublishConfig()
+
+    def _wechat_names(key: str) -> list[str]:
+        values = wechat_tbl.get(key, [])
+        if not isinstance(values, list):
+            return []
+        return [name.strip() for name in values if isinstance(name, str) and name.strip()]
+
+    contact_projects = wechat_tbl.get("contact_projects", {})
 
     def _opt_path(value: object, fallback: Path | None) -> Path | None:
         if value is None:
@@ -287,6 +312,17 @@ def load_config(
             codex_dir=_as_path(
                 sources_tbl.get("codex_dir"),
                 Path.home() / ".codex" / "sessions",
+            ),
+            wechat=WeChatHarvestConfig(
+                enabled=wechat_tbl.get("enabled") is True,
+                export_dir=_opt_path(wechat_tbl.get("export_dir"), None),
+                self_names=_wechat_names("self_names"),
+                work_contacts=_wechat_names("work_contacts"),
+                personal_contacts=_wechat_names("personal_contacts"),
+                work_project=str(wechat_tbl.get("work_project", wechat_defaults.work_project)),
+                personal_project=str(wechat_tbl.get("personal_project", wechat_defaults.personal_project)),
+                contact_projects={name: project for name, project in contact_projects.items()
+                                  if isinstance(project, str)} if isinstance(contact_projects, dict) else {},
             ),
         ),
         publish=PublishConfig(

@@ -12,6 +12,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatchcase
@@ -88,6 +89,7 @@ class HarvestBatch:
     turns: Sequence[HarvestTurn]
     cursor: HarvestCursor
     cwd: str = ""  # 仅供当前采集判定，不得落盘。
+    conversation_name: str = ""  # 微信适配器提供已匹配白名单的会话显示名。
 
 
 class HarvestSource(Protocol):
@@ -253,6 +255,8 @@ def infer_project_slug(
 ) -> str:
     """工作区内取第一级子目录，根目录和特定来源的临时目录归为跨项目。"""
     raw = str(cwd_or_hint).strip()
+    if source_agent == "wechat":
+        return normalize_project_name(raw) or "wechat-work"
     if not raw:
         return ""
     workspace = PureWindowsPath(ntpath.normpath(str(workspace_root)))
@@ -517,8 +521,10 @@ def _undo_created() -> Iterator[list[Path]]:
 
 def _persist_chunks(
     cfg: AppConfig, conn: sqlite3.Connection, chunks: Sequence[HarvestChunk], created: list[Path],
-) -> None:
-    """原子写入收割队列，仅即时队列进入白天索引。"""
+    *, conversation_name: str = "",
+) -> list[str]:
+    """原子写入收割队列并返回已建立全文索引的即时文档 ID。"""
+    doc_ids = []
     now = datetime.now(CHINA_TZ)
     for chunk in chunks:
         historical = chunk.kind == "backfill_chunk"
@@ -532,8 +538,9 @@ def _persist_chunks(
             meta["project_from_path"] = True  # 只保存已判定的标记，不保存本地 cwd。
         if chunk.session_id:
             meta["session_id"] = chunk.session_id
+        title = f"微信会话：{conversation_name}" if chunk.source_agent == "wechat" and conversation_name else "会话收割片段"
         doc = MemoryDocument(
-            id=f"inb_{now:%Y%m%d}_{uid}", rel_path=rel_path, bucket="inbox", title="会话收割片段",
+            id=f"inb_{now:%Y%m%d}_{uid}", rel_path=rel_path, bucket="inbox", title=title,
             body=chunk.text, project=chunk.project, source_agent=chunk.source_agent, extra_meta=meta,
         )
         atomic_write_text(path, serialize_document(doc))
@@ -541,6 +548,8 @@ def _persist_chunks(
         if not historical:
             indexed, digest = parse_markdown_file(path, rel_path, doc.bucket)
             upsert_document(conn, indexed, digest, path.stat().st_mtime_ns)
+            doc_ids.append(indexed.id)
+    return doc_ids
 
 
 def _warn_legacy_redaction(cfg: AppConfig) -> None:
@@ -644,7 +653,12 @@ def run_harvest(
     if dry_run:
         report["preview_chunks"] = []
     if not cfg.harvest.enabled:
-        return report
+        if sources is None or not cfg.harvest.wechat.enabled:
+            return report
+        sources = tuple(sources)
+        if tuple(source.source_agent for source in sources) != ("wechat",):
+            return report
+        report["enabled"] = True
     _warn_legacy_redaction(cfg)
     with ExitStack() as stack:
         if acquire_lock:
@@ -660,15 +674,24 @@ def run_harvest(
             except DreamLockError:
                 report["status"] = "locked"
                 return report
-        _harvest_sources(cfg, DEFAULT_SOURCES if sources is None else sources, report,
-                         dry_run=dry_run, since=since, cutoff=cutoff)
+        wechat_doc_ids = _harvest_sources(cfg, DEFAULT_SOURCES if sources is None else sources, report,
+                                          dry_run=dry_run, since=since, cutoff=cutoff)
+    if wechat_doc_ids and cfg.embedding.enabled:
+        from personal_memory.index.embeddings import refresh_after_write
+
+        # 仅刷新微信文档，向量后端故障不影响已提交的入箱和全文索引。
+        for doc_id in wechat_doc_ids:
+            try:
+                refresh_after_write(cfg, doc_id)
+            except Exception:
+                continue
     report["harvested_count"] = report["chunks"] if dry_run else report["written"]
     return report
 
 
 def _log_read_error(report: dict[str, Any], source_agent: str, exc: Exception) -> None:
     """仅报告固定来源与异常类别，不输出路径、异常消息或日志内容。"""
-    source = source_agent if source_agent in ("antigravity", "claude-code", "claude-cowork", "codex") else "custom"
+    source = source_agent if source_agent in ("antigravity", "claude-code", "claude-cowork", "codex", "wechat") else "custom"
     category = ("PermissionError" if isinstance(exc, PermissionError) else
                 "OSError" if isinstance(exc, OSError) else "ParseError")
     report["errors"].append(f"{source}: {category}")
@@ -677,10 +700,17 @@ def _log_read_error(report: dict[str, Any], source_agent: str, exc: Exception) -
 def _harvest_sources(
     cfg: AppConfig, sources: Iterable[HarvestSource], report: dict[str, Any], *, dry_run: bool,
     since: datetime | None, cutoff: datetime,
-) -> None:
-    """按日志文件事务提交索引、事件指纹和增量游标。"""
+) -> list[str]:
+    """按文件提交索引和游标，仅返回待刷新向量的微信入箱文档 ID。"""
+    from personal_memory.harvest.wechat import WeChatSource
+
     paths = {}
     for source in sources:
+        if source.source_agent == "wechat" and not cfg.harvest.wechat.enabled:
+            continue
+        if isinstance(source, WeChatSource):
+            # 适配器在发现阶段保存本轮白名单，独立实例避免并发收割串用配置。
+            source = copy(source)
         try:
             for path in source.iter_paths(cfg):
                 try:
@@ -693,8 +723,9 @@ def _harvest_sources(
         except (OSError, ValueError, RuntimeError) as exc:
             _log_read_error(report, source.source_agent, exc)
     if not paths:
-        return
+        return []
 
+    wechat_doc_ids: list[str] = []
     counts: Counter[str] = Counter()
     connection = _preview_db(cfg) if dry_run else open_db(cfg)
     with connection as conn:
@@ -761,10 +792,20 @@ def _harvest_sources(
                     if dry_run:
                         report["preview_chunks"].extend(asdict(chunk) for chunk in chunks)
                     else:
-                        _persist_chunks(cfg, conn, chunks, created)
+                        conversation_name = ""
+                        if agent == "wechat" and chunks and batch.conversation_name:
+                            label, matches = redact_text(batch.conversation_name)
+                            counts.update(matches)
+                            conversation_name = " ".join(label.split())
+                        doc_ids = _persist_chunks(cfg, conn, chunks, created, conversation_name=conversation_name)
+                        if doc_ids:
+                            report["indexed"] = True
+                            if agent == "wechat":
+                                wechat_doc_ids.extend(doc_ids)
                         report["written"] += len(chunks)
                 else:
                     report["skipped"] += 1
                 if not deferred and (batch.cursor != cursor or stat.st_size == 0):
                     report["files_advanced"] += 1
     report["redactions"] = dict(counts)
+    return wechat_doc_ids

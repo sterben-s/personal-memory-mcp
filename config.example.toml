@@ -62,6 +62,23 @@ exclude_path_patterns = []
 # claude_cowork_dir = "~/path/to/cowork-sessions"
 # codex_dir = "~/.codex/sessions"
 
+[harvest.wechat]
+# 只读取本地离线导出文件。设置导出目录和本人名称，核对白名单后再开启。
+# 总开关开启时随收割和日梦运行。总开关关闭时可用 harvest --sources wechat 单独导入。
+enabled = false
+# 支持环境变量和 ~，留空表示未配置导出目录。
+export_dir = ""
+self_names = ["示例本人"]
+# 仅纳入名单中的联系人或群聊，以下均为虚构示例。
+work_contacts = ["张经理", "产品核心群", "文件传输助手"]
+personal_contacts = ["老王"]
+work_project = "wechat-work"
+personal_project = "wechat-personal"
+
+[harvest.wechat.contact_projects]
+# 已列入白名单的联系人或群聊可覆盖所属项目，键也可填写导出文件中的 wxid。
+"产品核心群" = "example-product"
+
 [publish]
 # 开启后，做梦和核心审批可把当前开场摘要写入客户端规则文件。
 # 空路径表示跳过该客户端。手动管理规则时保留 false。

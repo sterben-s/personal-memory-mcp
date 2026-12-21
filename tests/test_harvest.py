@@ -6,22 +6,27 @@ import json
 import os
 import re
 import socket
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any
 from uuid import UUID
 
 import pytest
 
 from personal_memory import cli
-from personal_memory.config import AppConfig
+from personal_memory.config import AppConfig, load_config
 from personal_memory.dream import DeepSeekClient, DreamLock, run_dream
 from personal_memory.harvest import run_harvest
 from personal_memory.harvest.antigravity import AntigravitySource
-from personal_memory.harvest.base import HarvestCursor, infer_project_slug, iter_harvest_user_turns, read_cursor, should_exclude_path
+from personal_memory.harvest.base import (
+    HarvestBatch, HarvestCursor, HarvestTurn, infer_project_slug, iter_harvest_user_turns, read_cursor, should_exclude_path,
+)
 from personal_memory.harvest.claude_code import ClaudeCodeSource
 from personal_memory.harvest.claude_cowork import ClaudeCoworkSource
-from personal_memory.index import open_db
+from personal_memory.index import embeddings, open_db
 from personal_memory.mcp_server.tools import memory_search
 from personal_memory.models import MemoryDocument
 from personal_memory.storage.markdown_io import parse_markdown_file
@@ -103,6 +108,214 @@ def local_config(memory_cfg: AppConfig, tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr(DeepSeekClient, "__init__", no_network)
     return cfg
+
+
+def test_wechat_config_defaults_to_disabled(local_config: AppConfig) -> None:
+    settings = load_config(memory_repo_override=local_config.memory_repo).harvest.wechat
+    assert settings.enabled is False and settings.export_dir is None
+    assert settings.self_names == settings.work_contacts == settings.personal_contacts == []
+    assert (settings.work_project, settings.personal_project) == ("wechat-work", "wechat-personal")
+    assert settings.contact_projects == {}
+
+
+@pytest.mark.parametrize("export_dir", ["", "   ", "$WECHAT_TEST_HOME/exports", "~/exports"])
+def test_wechat_config_parses_allowlists_and_projects(local_config, tmp_path, monkeypatch, export_dir):
+    monkeypatch.setenv("WECHAT_TEST_HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = local_config.memory_repo / "config.toml"
+    with path.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(f'''
+[harvest.wechat]
+enabled = true
+export_dir = "{export_dir}"
+self_names = [" 本人 ", "", " "]
+work_contacts = [" 张经理 ", "产品核心群"]
+personal_contacts = [" 老王 "]
+work_project = "handover"
+personal_project = "contacts"
+
+[harvest.wechat.contact_projects]
+"产品核心群" = "product"
+wxid_fixture = "pilot"
+''')
+    settings = load_config(memory_repo_override=local_config.memory_repo).harvest.wechat
+    assert settings.enabled is True
+    assert settings.export_dir == (tmp_path / "exports" if export_dir.strip() else None)
+    assert settings.self_names == ["本人"]
+    assert settings.work_contacts == ["张经理", "产品核心群"]
+    assert settings.personal_contacts == ["老王"]
+    assert (settings.work_project, settings.personal_project) == ("handover", "contacts")
+    assert settings.contact_projects == {"产品核心群": "product", "wxid_fixture": "pilot"}
+
+
+@pytest.mark.parametrize(("hint", "expected"), [(" WeChat-Work ", "WeChat-Work"), (" ", "wechat-work")])
+def test_wechat_project_is_independent_of_workspace(hint, expected):
+    assert infer_project_slug(hint, r"C:\fixture\WeChat-Work", source_agent="wechat",
+                              cwd=r"C:\fixture\WeChat-Work\Other") == expected
+
+
+@pytest.fixture
+def wechat_fixture_source(tmp_path):
+    """提供按真实收割契约交接的虚构微信消息。"""
+    path = tmp_path / "handover.txt"
+    path.write_text("验收交接定于周四。\n蓝鲸项目由值班同事接手。\n", encoding="utf-8", newline="\n")
+
+    class Source:
+        source_agent = "wechat"
+
+        def iter_paths(self, cfg):
+            yield path
+
+        def read_increment(self, path, cursor):
+            stat = path.stat()
+            turns = [HarvestTurn("user", text, str(index)) for index, text in
+                     enumerate(path.read_text(encoding="utf-8").splitlines())]
+            return HarvestBatch("fixture-chat", "WeChat-Work", turns,
+                                HarvestCursor(stat.st_size, len(turns), stat.st_mtime_ns),
+                                conversation_name="示例交接群")
+
+    return Source()
+
+
+def test_wechat_manual_import_works_with_global_harvest_disabled(local_config, wechat_fixture_source):
+    cfg = local_config
+    assert run_harvest(cfg, sources=[wechat_fixture_source])["written"] == 0
+    cfg.harvest.enabled = False
+    assert run_harvest(cfg, sources=[wechat_fixture_source])["written"] == 0
+    cfg.harvest.wechat.enabled = True
+    assert run_harvest(cfg)["written"] == 0
+    assert run_harvest(cfg, sources=[AntigravitySource()])["written"] == 0
+    assert run_harvest(cfg, sources=[wechat_fixture_source, AntigravitySource()])["written"] == 0
+    preview = run_harvest(cfg, dry_run=True, sources=[wechat_fixture_source])
+    assert preview["harvested_count"] == 1 and not _notes(cfg)
+    assert run_harvest(cfg, sources=iter([wechat_fixture_source]))["written"] == 1
+
+
+def test_wechat_conversation_name_is_searchable_without_project(local_config, wechat_fixture_source):
+    cfg = local_config
+    cfg.harvest.wechat.enabled = True
+    report = run_harvest(cfg, sources=[wechat_fixture_source])
+    assert report["written"] == 1 and not report["errors"]
+    note, = _notes(cfg).values()
+    assert "示例交接群" in note.title
+    for query in ("示例交接群", "验收交接"):
+        assert [hit["id"] for hit in memory_search(cfg, query)["hits"]] == [note.id]
+    assert [text for _, text, _ in iter_harvest_user_turns(note.body)] == [
+        "验收交接定于周四。", "蓝鲸项目由值班同事接手。",
+    ]
+
+
+@pytest.mark.parametrize("backend_available", [True, False])
+def test_wechat_import_is_searchable_immediately(local_config, wechat_fixture_source, monkeypatch, backend_available):
+    cfg = local_config
+    cfg.harvest.wechat.enabled = True
+    cfg.embedding.enabled = True
+
+    class Backend:
+        model_name = cfg.embedding.model
+
+        def embed_query(self, text):
+            return [1.0, 0.0]
+
+        def embed_documents(self, texts):
+            return [[1.0, 0.0] if "验收交接" in text else [0.0, 1.0] for text in texts]
+
+    backend = Backend()
+    monkeypatch.setattr(embeddings, "cached_local_backend", lambda cfg: backend)
+    monkeypatch.setattr(embeddings, "create_embedding_backend", lambda cfg: backend)
+
+    def submit(task, *args):
+        # 保留真实向量写入，内联执行以稳定验证模型已加载时的即时召回。
+        future = Future()
+        future.set_result(task(*args))
+        return future
+
+    if backend_available:
+        monkeypatch.setattr(embeddings._REFRESH_POOL, "submit", submit)
+    else:
+        def unavailable(*args):
+            raise RuntimeError("模拟向量刷新不可用")
+
+        monkeypatch.setattr(embeddings, "refresh_after_write", unavailable)
+
+    preview = run_harvest(cfg, dry_run=True, sources=[wechat_fixture_source])
+    assert preview["harvested_count"] == 1 and not cfg.db_path.exists()
+    report = run_harvest(cfg, sources=[wechat_fixture_source])
+    assert report["written"] == 1 and report["indexed"] is True
+    note, = _notes(cfg).values()
+    assert note.project == "WeChat-Work" and note.source_agent == "wechat"
+    with open_db(cfg) as conn:
+        indexed = conn.execute("SELECT doc_id FROM documents_trigram WHERE documents_trigram MATCH ?", ("验收交接",))
+        assert [row[0] for row in indexed] == [note.id]
+    assert [hit["id"] for hit in memory_search(cfg, "验收交接", project="WeChat-Work")["hits"]] == [note.id]
+    semantic = memory_search(cfg, "移交手续", project="WeChat-Work")["hits"]
+    assert [hit["id"] for hit in semantic] == ([note.id] if backend_available else [])
+    assert run_harvest(cfg, sources=[wechat_fixture_source])["written"] == 0
+
+
+def test_wechat_default_harvest_and_dream_share_gate(local_config, wechat_fixture_source, monkeypatch):
+    import personal_memory.harvest as harvest
+
+    assert "wechat" in {source.source_agent for source in harvest.DEFAULT_SOURCES}
+    monkeypatch.setattr(harvest, "DEFAULT_SOURCES", (wechat_fixture_source,))
+    cfg = local_config
+    cfg.harvest.wechat.enabled = True
+    assert run_harvest(cfg, dry_run=True)["harvested_count"] == 1
+    assert run_dream(cfg, dry_run=True, skip_llm=True)["harvested_count"] == 1
+    cfg.harvest.enabled = False
+    assert run_dream(cfg, dry_run=True, skip_llm=True)["harvested_count"] == 0
+
+
+def test_wechat_default_source_keeps_concurrent_allowlists_separate(local_config, tmp_path, monkeypatch):
+    from personal_memory.harvest.wechat import WeChatSource
+
+    exports = tmp_path / "wechat-exports"
+    _append(exports / "示例甲.jsonl", [{"sender": "我", "text": "决定采用值班交接方案。"}])
+    _append(exports / "示例乙.jsonl", [{"sender": "我", "text": "决定采用会议验收方案。"}])
+    cfg_a = local_config
+    settings = cfg_a.harvest.wechat
+    settings.enabled = True
+    settings.export_dir = exports
+    settings.work_contacts = ["示例甲"]
+    settings.work_project = "fixture-a"
+    cfg_b = replace(cfg_a, memory_repo=tmp_path / "other-memory", harvest=replace(
+        cfg_a.harvest, wechat=replace(settings, work_contacts=["示例乙"], work_project="fixture-b"),
+    ))
+    original = WeChatSource.read_increment
+    started, resume = Event(), Event()
+
+    def read(self, path, cursor):
+        if not started.is_set():
+            started.set()
+            assert resume.wait(5)
+        return original(self, path, cursor)
+
+    monkeypatch.setattr(WeChatSource, "read_increment", read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(run_harvest, cfg_a, dry_run=True)
+        try:
+            assert started.wait(5)
+            second = run_harvest(cfg_b, dry_run=True)
+        finally:
+            resume.set()
+        assert [chunk["project"] for chunk in first.result(timeout=5)["preview_chunks"]] == ["fixture-a"]
+    assert [chunk["project"] for chunk in second["preview_chunks"]] == ["fixture-b"]
+
+
+def test_wechat_cli_reports_immediate_search(local_config, wechat_fixture_source, monkeypatch, capsys):
+    import personal_memory.harvest as harvest
+
+    monkeypatch.setattr(harvest, "DEFAULT_SOURCES", (wechat_fixture_source,))
+    (local_config.memory_repo / "config.toml").write_text(
+        "[harvest.wechat]\nenabled = true\n", encoding="utf-8", newline="\n",
+    )
+    args = ["--repo", str(local_config.memory_repo), "harvest", "--sources", "wechat"]
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert "可搜索" not in capsys.readouterr().out
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert "收割碎片 1" in output and "可搜索" in output
 
 
 @pytest.fixture
@@ -284,6 +497,29 @@ def test_v151_cowork_does_not_use_claude_code_entrypoint_filter(local_config: Ap
     _append(path, [_claude("user", "Cowork 用户输入。", "one", entrypoint="sdk-cli")])
     batch = ClaudeCoworkSource().read_increment(path, HarvestCursor())
     assert [turn.text for turn in batch.turns] == ["Cowork 用户输入。"]
+
+
+@pytest.mark.parametrize("include_wechat", [False, True])
+def test_harvest_refreshes_only_new_wechat_documents(
+    local_config, four_logs, wechat_fixture_source, monkeypatch, include_wechat,
+):
+    from personal_memory.harvest import DEFAULT_SOURCES
+
+    cfg = local_config
+    cfg.embedding.enabled = True
+    cfg.harvest.wechat.enabled = include_wechat
+    sources = [source for source in DEFAULT_SOURCES if source.source_agent in four_logs]
+    if include_wechat:
+        sources.append(wechat_fixture_source)
+    refreshed = []
+    monkeypatch.setattr(embeddings, "refresh_after_write", lambda cfg, doc_id: refreshed.append(doc_id))
+
+    report = run_harvest(cfg, sources=sources)
+    notes = _notes(cfg).values()
+    expected_sources = set(four_logs) | ({"wechat"} if include_wechat else set())
+    assert {note.source_agent for note in notes} == expected_sources
+    assert report["indexed"] is True
+    assert refreshed == [note.id for note in notes if note.source_agent == "wechat"]
 
 
 def test_t10_four_sources_filter_redact_and_resume(local_config: AppConfig, four_logs: dict) -> None:

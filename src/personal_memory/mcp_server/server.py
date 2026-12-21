@@ -45,7 +45,11 @@ def create_server(cfg: AppConfig) -> MCPServer:
         name="personal-memory",
         instructions=(
             "跨客户端本地记忆服务。简单任务或已有足够背景时，直接处理，零次记忆查询。"
-            "任务涉及个人偏好、取舍、可复用的做法（含流程、清单、交接）或过往项目，且缺少相关背景时，"
+            '除编程和助手对话外，记忆库还可能包含已同步的微信工作交接（project="wechat-work"）'
+            '和个人沟通（project="wechat-personal"）。'
+            "问到近期工作进展或安排、同事或客户约定、个人偏好或习惯时，主动先查记忆（memory_search），"
+            '查近期微信工作交接可直接传 project="wechat-work"。'
+            "任务涉及取舍、可复用的做法（含流程、清单、交接）或过往项目，且缺少相关背景时，"
             "按需用 memory_search。缺开场背景时可用 memory_bootstrap，仅缺项目背景时传 project_only=True。"
             "query 保留原任务，next_step 写下一步要查的做法或约束，避免预设答案。涉及特定人时传 subject。"
             "候选先核对适用对象、时间和原意，当前要求优先。只有片段不足以核实重要条件时，"
@@ -75,7 +79,9 @@ def create_server(cfg: AppConfig) -> MCPServer:
     ) -> ToolResponse:
         """检索活跃记忆，可按完整项目名和层级筛选，短项目名无精确匹配时兼容旧 slug。
 
-        涉及个人偏好、取舍或可复用的做法且缺少背景时按需查找。
+        除编程和助手对话外，记忆库还可能包含已同步的微信工作交接（project="wechat-work"）和个人沟通（project="wechat-personal"）。
+        问到近期工作进展或安排、同事或客户约定、个人偏好或习惯时，主动先查记忆，查近期微信工作交接可直接传 project="wechat-work"。
+        涉及取舍或可复用的做法且缺少背景时按需查找。
         旧项目名可命中已合并的活跃主卡，跨项目归纳用 source_projects 标明来源。
         matched_excerpt 为正文命中片段，match_reason 说明来源。仅在片段不足以核实重要条件时，
         用 memory_read 的 offset=match_offset 定位原文。
