@@ -210,8 +210,8 @@ def test_register_tasks_dry_run_and_launcher_support_four_cadences():
     assert "Daily (local time) 09:00, 12:00, 15:00, 18:00, 21:00, 00:00" in default
     assert "Daily (local time) 01:00" in default
     assert "Weekly (local time) Saturday 13:00" in default
-    assert "Monthly (local time) day 20 15:00, native calendar trigger" in default
-    assert default.count("StartWhenAvailable=True") == 4 and default.count("RestartCount=3 / 5m") == 3
+    assert "Monthly (local time) day 20 16:30, native calendar trigger" in default
+    assert default.count("2h execution limit") == 4 and default.count("RestartCount=3 / 5m") == 1
     custom = preview("Register", "-TaskPrefix", "Sandbox", "-WeeklyDay", "Tuesday", "-WeeklyTime", "07:45",
                      "-MonthlyDay", "31", "-MonthlyTime", "18:10")
     assert "Weekly (local time) Tuesday 07:45" in custom and "Monthly (local time) day 31 18:10" in custom
@@ -219,4 +219,4 @@ def test_register_tasks_dry_run_and_launcher_support_four_cadences():
         plan = preview(action, "-TaskPrefix", "Sandbox")
         assert all(f"Task: \\Sandbox-{name}" in plan for name in ("DaytimeHarvest", "NightlyDream", "WeeklyDream", "MonthlyDream"))
     wrapper = (scripts / "run_dream_hidden.vbs").read_text(encoding="ascii")
-    assert all(command in wrapper for command in ("weekly-dream --days 7 --wait-lock 120", "monthly-dream --days 30 --wait-lock 120"))
+    assert all(command in wrapper for command in ("weekly-dream --days 7 --wait-lock 2700", "monthly-dream --days 30 --wait-lock 2700"))

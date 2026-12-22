@@ -73,7 +73,9 @@ def _with_batch_sources(response: dict, prompt: dict) -> dict:
     source_ids = [fragment["id"] for fragment in prompt["fragments"]]
     sourced = dict(response)
     for group in ("episodic_items", "project_updates"):
-        sourced[group] = [dict(item, source_ids=source_ids) for item in response[group]]
+        # 跨会话提案由两份原话印证，单条情景仍只引用第一份来源。
+        refs = source_ids[:1] if group == 'episodic_items' and response['core_proposals'] else source_ids
+        sourced[group] = [dict(item, source_ids=refs) for item in response[group]]
     if response.get("daily_summary"):
         sourced["summary_source_ids"] = source_ids
     return sourced
@@ -2869,8 +2871,8 @@ def test_v15_daily_decay_observes_grace_and_can_receive_late_work(memory_cfg: Ap
 @pytest.mark.parametrize(("sources", "sizes"), [
     (["wechat"] * 9, [4, 4, 1]),
     (["codex"] * 9, [9]),
-    (["codex"] * 5 + ["wechat"] + ["codex"] * 3, [5, 4]),
-    (["wechat"] + ["codex"] * 8, [4, 5]),
+    (["codex"] * 5 + ["wechat"] + ["codex"] * 3, [5, 1, 3]),
+    (["wechat"] + ["codex"] * 8, [1, 8]),
 ], ids=["wechat", "non-wechat", "wechat-enters", "wechat-already-present"])
 def test_wechat_daily_batch_limit_for_persisted_fragments(memory_cfg, sources, sizes):
     for index, source in enumerate(sources):

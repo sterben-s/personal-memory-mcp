@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from personal_memory.config import AppConfig
@@ -51,7 +51,8 @@ _MONTHLY = _Period("monthly-dream", "月梦", "本月主线", "monthly_narrative
 def run_monthly_dream(
     cfg: AppConfig, *, days: int = 30, dry_run: bool = False, wait_lock_seconds: float = 0,
     llm_client: LLMClient | None = None, now: datetime | None = None,
+    end_date: date | None = None, report_only: bool = False,
 ) -> dict[str, Any]:
-    """整合最近已结束的自然日，核心变更与低活跃项目均留待人工判断。"""
+    """整合最近已结束的自然日，或按固定窗口生成独立复盘。"""
     return _run_periodic_dream(cfg, _MONTHLY, days=days, dry_run=dry_run, wait_lock_seconds=wait_lock_seconds,
-                               llm_client=llm_client, now=now)
+                               llm_client=llm_client, now=now, end_date=end_date, report_only=report_only)

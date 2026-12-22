@@ -81,6 +81,8 @@ def test_project_update_rejects_any_non_direct_wechat_source(memory_cfg, monkeyp
         del other.extra_meta['wechat_scope']
         save(repo, other)
     before = {repo / d.rel_path: (repo / d.rel_path).read_bytes() for d in (target, direct, other)}
+    # 模拟调度层漏隔离，确保混批仍会被证据层和写入层分别拦截。
+    monkeypatch.setattr(runner, 'channel', lambda project, doc: 'unknown')
     result = reply(episode('a'))
     result['project_updates'] = [episode('a'), episode('a', 'b', content='私人沟通不得写入主卡。')]
     if write_guard:
@@ -100,8 +102,11 @@ def test_direct_work_project_update_only_checks_its_own_sources(memory_cfg):
     fragment(repo, 'a', project=target.project, wechat_scope='work_direct')
     fragment(repo, 'b', project=target.project, wechat_scope='personal')
     result = reply(episode('a'))
-    result.update(project_updates=[episode('a', content='样板已通过复核。')], discarded_ids=['b'], discarded_count=1)
-    report, _ = dream(memory_cfg, result)
+    result.update(project_updates=[episode('a', content='样板已通过复核。')])
+    discard = dict(episodic_items=[], project_updates=[], core_proposals=[], discarded_ids=['b'])
+    client = MockLLMClient([(result, 80), (discard, 30)])
+    report = run_dream(memory_cfg, skip_harvest=True, llm_client=client, now=NOW)
+    assert [[row['id'] for row in json.loads(user)['fragments']] for _, user in client.calls] == [['a'], ['b']]
     assert report['status'] == 'success' and report['updated'] == [target.rel_path]
     assert '样板已通过复核。' in read(repo, target.rel_path).body
 
@@ -244,7 +249,8 @@ def test_cannot_borrow_another_fragment_or_bypass_scope(memory_cfg, case):
         result['daily_summary'] = '默认选纸张。'
     report, prompt = dream(memory_cfg, result)
     if case == 'mixed':
-        assert 'known_projects' not in prompt
+        assert [item['id'] for item in prompt['fragments']] == ['a']
+        assert '批次外 ID' in report['error_message']
     assert report['status'] == 'failed' and not report['created'] and not report['daily'] and not report['updated']
 
 

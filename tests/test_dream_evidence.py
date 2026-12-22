@@ -134,7 +134,8 @@ def test_core_proposal_requires_independent_user_turns(memory_cfg, case):
     second = {"temporary": "仅这次选早班车。", "duplicate": first}.get(case, "我一般订早班车。")
     a, p1 = collect(memory_cfg, first)
     b, p2 = collect(memory_cfg, second, "one" if case == "same-session" else "two")
-    result = output([a.id, b.id])
+    result = output([a.id])
+    result.update(daily_summary='核对班次。', summary_source_ids=[a.id, b.id])
     result["core_proposals"] = [
         dict(title="班次", reason="分次确认", target_file="preferences.md", suggested_markdown="喜欢早班车。",
              source_ids=[a.id] if case == "one-source" else [a.id, b.id],
@@ -156,7 +157,7 @@ def test_invalid_output_is_retried_in_smaller_batches_only_on_next_run(memory_cf
     failed = extract(memory_cfg, bad)
     assert len(bad.calls) == 1 and failed["inbox_consumed"] == 0
     assert all(path.is_file() for _, path in docs)
-    good = Replies(output)
+    good = Replies(lambda ids: dict(output(ids[:1]), daily_summary='已按会话核对。', summary_source_ids=ids))
     recovered = extract(memory_cfg, good)
     assert max(map(len, good.calls)) <= 3
     assert sorted(doc.id for doc, _ in docs) == sorted(id_ for ids in good.calls for id_ in ids)

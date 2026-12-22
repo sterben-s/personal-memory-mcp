@@ -256,7 +256,7 @@ def test_v6_ddl_rollback_and_concurrent_upgrade(memory_cfg):
     for process in workers:
         process.join(45)
         assert process.exitcode == 0
-        assert results.get(timeout=5) == (7, 'wal', 1, 5000)
+        assert results.get(timeout=5) == (8, 'wal', 1, 5000)
     assert sync_index(memory_cfg)['upserted'] == 0
     assert len(_rows(memory_cfg)[0]) == 1
 

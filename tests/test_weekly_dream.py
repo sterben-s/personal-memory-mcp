@@ -216,12 +216,13 @@ def test_daily_updates_main_card_through_weekly_long_alias_chain(memory_cfg):
     second, second_path = upsert_project_note(repo, second_name, "第二别名", "同一交付的第二份背景。")
     main, main_path = upsert_project_note(repo, "fixture-main", "最终主卡", "同一交付的主记录。")
 
-    for primary, alias in ((second, first), (main, second)):
+    second_week = _NOW + timedelta(days=7)
+    for primary, alias, now in ((second, first, _NOW), (main, second, second_week)):
         weekly = MockLLMClient([(_overview(project_merges=[{
             "primary_id": primary.id, "secondary_ids": [alias.id], "title": "合并背景",
             "content": "同一交付使用统一主卡。", "reason": "交付地点和目标相同。",
         }]), 25)])
-        result = run_weekly_dream(memory_cfg, now=_NOW, llm_client=weekly)
+        result = run_weekly_dream(memory_cfg, now=now, llm_client=weekly)
         assert result["status"] == "success" and len(result["project_merges"]) == 1, result
 
     aliases_before = [path.read_bytes() for path in (first_path, second_path)]
@@ -229,7 +230,7 @@ def test_daily_updates_main_card_through_weekly_long_alias_chain(memory_cfg):
     nightly = MockLLMClient([({"episodic_items": [], "daily_summary": "", "project_updates": [
         {"project": first_name, "title": "范围更新", "content": "验收范围含第二现场。", "source_ids": [source.id]},
     ], "discarded_count": 0, "core_proposals": []}, 40)])
-    result = run_dream(memory_cfg, now=_NOW, skip_harvest=True, llm_client=nightly)
+    result = run_dream(memory_cfg, now=second_week, skip_harvest=True, llm_client=nightly)
     assert (result["status"], result["inbox_consumed"], result["updated"]) == ("success", 1, [main.rel_path]), result
     assert not pending.exists()
     updated, _ = parse_markdown_file(main_path, main.rel_path, "projects")

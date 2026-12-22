@@ -36,7 +36,7 @@ def test_v3_migration_preserves_stats_and_vectors_and_backfills_edges(memory_cfg
         old_stats = conn.execute("SELECT rowid, * FROM access_stats").fetchall()
         old_vectors = conn.execute("SELECT rowid, * FROM document_embeddings").fetchall()
     with open_db(cfg) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert conn.execute("SELECT DISTINCT file_mtime_ns FROM documents").fetchone()[0] == -1
     assert sync_index(cfg)["upserted"] == 0
     with open_db(cfg) as conn:
@@ -100,8 +100,10 @@ def test_v6_migration_backfills_only_entities_and_retries_interrupted_scan(memor
             INSERT INTO harvest_cursors VALUES('wechat','虚构',11,2,33,'2031-05-01');
         """)
         before = snapshot(conn)
+    # v8 为旧日梦审计行追加默认字段，原有 rowid 与所有字段仍须完整保留。
+    before['dream_runs'] = [row + ('dream', '', '', '', '', 0, 0, 0, 0) for row in before['dream_runs']]
     with open_db(cfg.db_path) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 7
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 8
         assert tuple(conn.execute('SELECT file_mtime_ns,file_size FROM documents').fetchone()) == (info.st_mtime_ns, None)
         assert not conn.execute('SELECT * FROM entity_links').fetchall()
     with monkeypatch.context() as patch:

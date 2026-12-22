@@ -280,7 +280,7 @@ def test_task_script_builds_daily_triggers_and_supports_unregistration_preview(t
     executable = tmp_path / "Mock MoectMCP.exe"
     executable.touch()
     script = SCRIPTS / "register_wechat_sync_task.ps1"
-    powershell = ["powershell.exe", "-NoProfile", "-NonInteractive"]
+    powershell = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
     result = subprocess.run(
         [*powershell, "-File", str(script), "-MoectMcpPath", str(executable), "-WhatIf"],
         capture_output=True, timeout=30,

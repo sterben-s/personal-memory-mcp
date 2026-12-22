@@ -11,7 +11,7 @@ param(
     [ValidateRange(1, 31)]
     [int]$MonthlyDay = 20,
     [ValidatePattern('^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')]
-    [string]$MonthlyTime = '15:00',
+    [string]$MonthlyTime = '16:30',
     [switch]$DryRun
 )
 
@@ -73,8 +73,7 @@ function New-MonthlyTaskXml($Task, [datetime]$Now, [string]$Arguments) {
     $settings.StopIfGoingOnBatteries = $false
     $settings.WakeToRun = $false
     $settings.ExecutionTimeLimit = 'PT2H'
-    $settings.RestartCount = $dreamRetryCount
-    $settings.RestartInterval = "PT${dreamRetryMinutes}M"
+    # Periodic runs wait on the shared lock themselves. A scheduler retry could repeat writes.
 
     $trigger = $definition.Triggers.Create(4)  # TASK_TRIGGER_MONTHLY
     $trigger.DaysOfMonth = 1 -shl ($MonthlyDay - 1)
@@ -108,7 +107,7 @@ if ($DryRun) {
         Write-Output "  Working directory: $repo"
         Write-Output "  Principal: $account (Interactive, Limited)"
         $settingsSummary = '  Settings: StartWhenAvailable=True, IgnoreNew, allow battery, no wake, 2h execution limit'
-        if ($task.Command -ne 'harvest') {
+        if ($task.Command -eq 'dream') {
             $settingsSummary += ", RestartCount=$dreamRetryCount / ${dreamRetryMinutes}m"
         }
         Write-Output $settingsSummary
@@ -138,7 +137,7 @@ if ($Action -eq 'Register') {
             $xml = New-MonthlyTaskXml $task $now $arguments
             Register-ScheduledTask -TaskPath $taskPath -TaskName $task.Name -Xml $xml -Force | Out-Null
         } else {
-            if ($task.Command -ne 'harvest') {
+            if ($task.Command -eq 'dream') {
                 $settings = New-ScheduledTaskSettingsSet @commonSettings -RestartCount $dreamRetryCount `
                     -RestartInterval (New-TimeSpan -Minutes $dreamRetryMinutes)
             } else {

@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import sqlite3
 from collections.abc import Iterable
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from personal_memory.config import AppConfig
 from personal_memory.index.db import indexed_file_size, open_db, transaction
-from personal_memory.index.entities import replace_entity_links
+from personal_memory.index.entities import (
+    EntityEdge, derive_entity_links, entities_for_ids, replace_entity_links, write_entity_projection,
+)
 from personal_memory.index.links import rebuild_document_links, refresh_document_links
 from personal_memory.index.tokenizer import segment_for_fts
 from personal_memory.models import MemoryDocument, now_iso, validate_valid_until
 from personal_memory.storage.markdown_io import make_summary, parse_markdown_file
-from personal_memory.storage.repo import iter_indexable_stats
+from personal_memory.storage.repo import iter_indexable_stats, iter_markdown_stats
 
 __all__ = [
     "upsert_document",
     "delete_document",
     "sync_index",
     "rebuild_index",
+    "audit_entity_links",
+    "repair_entity_links",
     "record_access",
     "get_document_row",
     "list_core_documents",
@@ -159,6 +166,180 @@ def _read_stable_document(path: Path, rel_path: str, bucket: str) -> _Parsed:
             return _Parsed(doc, digest, after.st_ino, after.st_mtime_ns, after.st_size)
         before = after
     raise OSError(f"扫描期间文件持续变更：{rel_path}")
+
+
+_ENTITY_BUCKETS = ("projects", "episodic", "archive", "inbox/pending")
+
+
+@dataclass(frozen=True)
+class _EntityCandidate:
+    identity: tuple[str, str, str]
+    bucket: str
+    expected: tuple[EntityEdge, ...]
+
+
+def _read_entity_projection(db: Path, *, immutable: bool) -> tuple[dict, dict]:
+    uri = db.as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn, transaction(conn, immediate=False):
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "documents" not in tables:
+            return {}, {}
+        rows = {rel: (key, rel, digest) for key, rel, digest in conn.execute("""
+            SELECT id, rel_path, content_sha256 FROM documents
+            WHERE (bucket IN ('projects', 'episodic') AND status='active')
+               OR (bucket='archive' AND status IN ('active', 'archived'))
+               OR (bucket='inbox' AND status='active' AND rel_path GLOB 'inbox/pending/*')
+        """)}
+        edges = entities_for_ids(conn, (row[0] for row in rows.values())) if "entity_links" in tables else {}
+        return rows, edges
+
+
+def _snapshot_file_version(path: Path) -> tuple | None:
+    try:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _file_digest(path: Path) -> bytes:
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').digest()
+
+
+def _entity_index_snapshot(cfg: AppConfig) -> tuple[dict, dict]:
+    """只读原库；活跃 WAL 的恢复及共享内存均限制在隔离副本内。"""
+    db = cfg.db_path.resolve()
+    if not db.is_file():
+        return {}, {}
+    wal = db.with_name(db.name + "-wal")
+    shm = db.with_name(db.name + "-shm")
+
+    def versions() -> tuple:
+        return _snapshot_file_version(db), _snapshot_file_version(wal), shm.exists()
+
+    for _ in range(3):
+        before = versions()
+        try:
+            if before[1] is None and not before[2]:
+                projection = _read_entity_projection(db, immutable=True)
+                if before == versions():
+                    return projection
+                continue
+            with TemporaryDirectory(prefix="memory-entity-audit-") as scratch:
+                copy = Path(scratch).resolve() / db.name
+                sources = (db, wal) if before[1] is not None else (db,)
+                for source in sources:
+                    shutil.copyfile(source, copy.with_name(source.name))
+                # Windows 的文件时间可能延后刷新。再核对字节摘要及版本，防止
+                # WAL 重置、checkpoint 或并发提交把两个不同时代的文件拼在一起。
+                if before != versions() or any(
+                    _file_digest(source) != _file_digest(copy.with_name(source.name)) for source in sources
+                ) or before != versions():
+                    continue
+                return _read_entity_projection(copy, immutable=False)
+        except (FileNotFoundError, sqlite3.Error):
+            # 并发 checkpoint 可能在复制时删除 WAL，有限重试；稳定的坏库直接报错。
+            if before == versions():
+                raise
+    raise sqlite3.OperationalError("索引持续变更，请在空闲时重新核对实体边。")
+
+
+def _entity_link_differences(cfg: AppConfig) -> tuple[dict, list[_EntityCandidate]]:
+    root = cfg.memory_repo.resolve()
+    indexed, actual = _entity_index_snapshot(cfg)
+    report = {"scanned": 0, "different": 0, "missing": 0, "extra": 0, "repaired": 0, "skipped": 0, "by_kind": {}}
+    candidates = []
+    for directory in _ENTITY_BUCKETS:
+        bucket = directory.split('/')[0]
+        for path, _ in iter_markdown_stats(root / directory):
+            if path.name.startswith('.'):
+                continue
+            rel = path.relative_to(root).as_posix()
+            stored = indexed.pop(rel, None)
+            try:
+                item = _read_stable_document(path, rel, bucket)
+            except (OSError, UnicodeError, ValueError):
+                report["skipped"] += 1
+                continue
+            doc = item.doc
+            if doc.status != "active" and not (bucket == "archive" and doc.status == "archived"):
+                continue
+            report["scanned"] += 1
+            expected = derive_entity_links(doc)
+            current = set(actual.get(stored[0], ())) if stored else set()
+            missing, extra = set(expected) - current, current - set(expected)
+            if not (missing or extra):
+                continue
+            report["different"] += 1
+            for direction, edges in (("missing", missing), ("extra", extra)):
+                report[direction] += len(edges)
+                for edge in edges:
+                    report["by_kind"].setdefault(edge.kind, {"missing": 0, "extra": 0})[direction] += 1
+            identity = (doc.id, rel, item.digest)
+            if identity == stored:
+                candidates.append(_EntityCandidate(identity, bucket, expected))
+            else:
+                report["skipped"] += 1
+    report["skipped"] += len(indexed)  # Indexed paths with no readable original are never changed.
+    report["by_kind"] = dict(sorted(report["by_kind"].items()))
+    return report, candidates
+
+
+def audit_entity_links(cfg: AppConfig) -> dict:
+    """Compare active Markdown projections and return counts without exposing values."""
+    return _entity_link_differences(cfg)[0]
+
+
+class _EntitySourceChanged(Exception):
+    """Rollback a per-document replacement if the source changed inside its transaction."""
+
+
+def _entity_source_current(root: Path, rel: str, item: _Parsed) -> bool:
+    path = root / rel
+    try:
+        return path.resolve() == path and _still_current(root, {rel: item}, set())
+    except (OSError, RuntimeError):
+        return False
+
+
+def repair_entity_links(cfg: AppConfig) -> dict:
+    """Revalidate each candidate under DreamLock; only its entity rows may change."""
+    from personal_memory.dream.lock import DreamLock
+
+    report, candidates = _entity_link_differences(cfg)
+    if not candidates:
+        return report
+    root = cfg.memory_repo.resolve()
+    uri = cfg.db_path.resolve().as_uri() + "?mode=rw"
+    with DreamLock(root, purpose="repair-entity-links"), closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            raise sqlite3.OperationalError("实体边修复需要 WAL 索引。")
+        conn.execute("PRAGMA foreign_keys=ON")
+        for candidate in candidates:
+            key, rel, digest = candidate.identity
+            try:
+                item = _read_stable_document(root / rel, rel, candidate.bucket)
+            except (OSError, UnicodeError, ValueError):
+                report["skipped"] += 1
+                continue
+            try:
+                with transaction(conn):
+                    row = conn.execute("SELECT id, rel_path, content_sha256 FROM documents WHERE id=?", (key,)).fetchone()
+                    if ((item.doc.id, item.digest) != (key, digest) or row != candidate.identity
+                            or not _entity_source_current(root, rel, item)):
+                        report["skipped"] += 1
+                        continue
+                    if entities_for_ids(conn, (key,)).get(key, ()) == candidate.expected:
+                        continue
+                    write_entity_projection(conn, key, candidate.expected)
+                    if not _entity_source_current(root, rel, item):
+                        raise _EntitySourceChanged
+            except _EntitySourceChanged:
+                report["skipped"] += 1
+            else:
+                report["repaired"] += 1
+    return report
 
 
 def _scan(

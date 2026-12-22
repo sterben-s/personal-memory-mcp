@@ -393,6 +393,8 @@ def build_overview(
         _run_keys = (
             "run_id", "started_at", "finished_at", "status", "inbox_consumed", "docs_created",
             "docs_updated", "docs_archived", "proposals_count", "tokens_used", "error_message",
+            "task_type", "stage", "status_code", "window_start", "window_end", "wait_seconds",
+            "estimated_tokens", "settled_tokens", "usage_unknown",
         )
         runs = []
         for row in conn.execute("SELECT * FROM dream_runs ORDER BY started_at DESC, rowid DESC LIMIT 8"):
@@ -511,11 +513,27 @@ def resolve_proposal(
 
 # ====================================================================== 晨报
 
-_REPORT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:-(weekly|monthly))?-dream-report\.md", re.IGNORECASE)
+_REPORT_DATE = r"\d{4}-\d{2}-\d{2}"
+_REPORT_NAME = re.compile(rf"({_REPORT_DATE}(?:_to_{_REPORT_DATE})?)(?:-(weekly|monthly))?-dream-report\.md", re.IGNORECASE)
 _REPORT_SUFFIX = {"daily": "-dream-report.md", "weekly": "-weekly-dream-report.md", "monthly": "-monthly-dream-report.md"}
 _REPORT_LABEL = {"daily": "晨报", "weekly": "周梦", "monthly": "月梦"}
 _REPORT_ORDER = {"daily": 0, "weekly": 1, "monthly": 2}
 _REPORT_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _report_window(key: str, kind: str) -> tuple[str, str]:
+    """原有日期键不变；窗口键保留两端，兼容既有前端的 date/kind 路由。"""
+    if kind not in _REPORT_SUFFIX or not re.fullmatch(rf"{_REPORT_DATE}(?:_to_{_REPORT_DATE})?", key):
+        raise UnsafePathError("报告日期或类型无效。")
+    start, _, end = key.partition("_to_")
+    end = end or start
+    try:
+        valid = datetime.fromisoformat(start) <= datetime.fromisoformat(end)
+    except ValueError:
+        valid = False
+    if not valid or ("_to_" in key and kind == "daily"):
+        raise UnsafePathError("报告日期或类型无效。")
+    return start, end
 
 
 def list_reports(cfg: AppConfig) -> dict[str, Any]:
@@ -527,28 +545,31 @@ def list_reports(cfg: AppConfig) -> dict[str, Any]:
             match = _REPORT_NAME.fullmatch(path.name)
             if not match or path.is_symlink() or not path.is_file():
                 continue
+            key, kind = match[1].lower(), (match[2] or "daily").lower()
             try:
+                start, end = _report_window(key, kind)
                 safe_repo_path(cfg.memory_repo, f"logs/{path.name}")
                 size = path.stat().st_size
                 with path.open("rb") as report:
                     head = redact_text(report.read(4096).decode("utf-8-sig", errors="replace"))[0][:200]
-            except OSError:
+            except (OSError, UnsafePathError):
                 continue
             first_line = next((line for line in head.splitlines() if line.strip()), "")
-            kind = (match[2] or "daily").lower()
             label = _REPORT_LABEL[kind]
-            reports.append({
-                "date": match[1], "kind": kind, "title": first_line.lstrip("# ").strip() or f"{match[1]} {label}",
+            item = {
+                "date": key, "kind": kind, "title": first_line.lstrip("# ").strip() or f"{key} {label}",
                 "bytes": size, "rel_path": path.relative_to(cfg.memory_repo).as_posix(),
-            })
-    reports.sort(key=lambda item: (item["date"], _REPORT_ORDER[item["kind"]]), reverse=True)
+            }
+            if "_to_" in key:
+                item.update(window_start=start, window_end=end)
+            reports.append(item)
+    reports.sort(key=lambda item: (item.get("window_end", item["date"]), _REPORT_ORDER[item["kind"]], item["date"]), reverse=True)
     return {"reports": reports}
 
 
 def read_report(cfg: AppConfig, date: str, kind: str = "daily") -> dict[str, Any]:
     """读取指定日期和类型的报告，旧链接仍默认打开晨报。"""
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or kind not in _REPORT_SUFFIX:
-        raise UnsafePathError("报告日期或类型无效。")
+    _report_window(date, kind)
     path = safe_repo_path(cfg.memory_repo, f"logs/{date}{_REPORT_SUFFIX[kind]}")
     if not path.is_file():
         raise FileNotFoundError("该日期没有晨报。")

@@ -42,6 +42,10 @@ _PAIRS = (('《', '》'), ('“', '”'), ('‘', '’'), ('「', '」'), ('『'
 class RouteError(ValueError):
     """仅携带本地固定原因，不带模型回包或原件内容。"""
 
+    def __init__(self, message: str, code: str = 'route_evidence'):
+        super().__init__(message)
+        self.code = code
+
 
 @dataclass(frozen=True, slots=True)
 class ProjectTarget:
@@ -60,6 +64,8 @@ class RouteCatalog:
     excluded: frozenset[str]
     merged: Mapping[str, str]
     repo: Path | None = None
+    # 分批、预算拆分和指定重试共用本轮本地撤回记录，绝不发送会话标识。
+    withdrawn_sessions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,8 +226,28 @@ def _aggregate(doc: MemoryDocument) -> bool:
             and 'route_card_id' not in doc.extra_meta)
 
 
+def channel(project: str, doc: MemoryDocument) -> str:
+    """提示、调度和写入共用本地来源许可。容器或声明本身不能赋予工作权限。"""
+    if doc.source_agent != 'wechat':
+        return ''
+    if project == doc.project and _aggregate(doc):
+        return 'work_aggregate'
+    scope = doc.extra_meta.get('wechat_scope')
+    if (scope == 'work_direct' and project and doc.project == project and project not in ('wechat-work', 'wechat-personal')
+            and doc.bucket == 'inbox' and not doc.extra_meta.get('frontmatter_error')
+            and doc.extra_meta.get('kind') in ('harvest_chunk', 'backfill_chunk')
+            and safe_session(doc.extra_meta.get('session_id')) and not doc._invalid_entity_fields):
+        return 'work_direct'
+    return 'personal' if scope == 'personal' else 'unknown'
+
+
+def batch_channel(project: str, fragments: Sequence[MemoryDocument]) -> str:
+    scopes = {channel(project, doc) for doc in fragments}
+    return 'unknown' if len(scopes) > 1 else next(iter(scopes), '')
+
+
 def aggregate_batch(project: str, fragments: Sequence[MemoryDocument]) -> bool:
-    return project == 'wechat-work' and bool(fragments) and all(map(_aggregate, fragments))
+    return batch_channel(project, fragments) == 'work_aggregate'
 
 
 def _turns(doc: MemoryDocument) -> tuple[str, ...]:
@@ -242,6 +268,7 @@ def select_routes(catalog: RouteCatalog | None, fragments: Sequence[MemoryDocume
         return context
     turns = {d.id: _turns(d) for d in fragments}
     withdrawn = {d.extra_meta['session_id'] for d in fragments if any(RETRACTION.search(t) for t in turns[d.id])}
+    withdrawn.update(catalog.withdrawn_sessions)
     eligible, hits = {}, defaultdict(list)
     for doc in fragments:
         if doc.extra_meta['session_id'] in withdrawn:
@@ -296,13 +323,8 @@ def check_project_updates(updates: Sequence[dict], docs: Mapping[str, MemoryDocu
     for update in updates:
         for ref in update['source_ids']:
             doc = docs[ref]
-            if doc.source_agent != 'wechat':
-                continue
-            if (not project or project in ('wechat-work', 'wechat-personal') or doc.project != project
-                    or doc.extra_meta.get('wechat_scope') != 'work_direct'
-                    or doc.extra_meta.get('kind') not in ('harvest_chunk', 'backfill_chunk')
-                    or not safe_session(doc.extra_meta.get('session_id')) or doc._invalid_entity_fields):
-                raise RouteError('仅同项目定向工作微信原片可用于更新项目卡。')
+            if channel(project, doc) not in ('', 'work_direct'):
+                raise RouteError('仅同项目定向工作微信原片可用于更新项目卡。', 'wechat_update')
 
 
 def bind_routes(result: dict, fragments: Sequence[MemoryDocument], *, routes: RouteContext | None) -> tuple[EpisodeBinding, ...]:
@@ -316,7 +338,12 @@ def bind_routes(result: dict, fragments: Sequence[MemoryDocument], *, routes: Ro
         sources = [docs[key] for key in refs]
         wechat = any(d.source_agent == 'wechat' for d in sources)
         if wechat and (item['supersedes_ids'] or item.get('related_ids') or (not project and item['project'])):
-            raise RouteError('微信沟通不得自行指定项目、替代或关联。')
+            raise RouteError('微信沟通不得自行指定项目、替代或关联。', 'wechat_link')
+        sessions = {d.extra_meta.get('session_id') for d in sources if isinstance(d.extra_meta.get('session_id'), str)}
+        if len(sessions) > 1 or (wechat and len(sources) > 1 and (
+                not all(d.source_agent == 'wechat' and safe_session(d.extra_meta.get('session_id')) for d in sources)
+                or len({channel(project, d) for d in sources}) != 1)):
+            raise RouteError('不能跨渠道或跨会话拼接情景。', 'mixed_session')
         meta = _wechat_meta(sources, item['content']) if wechat else {}
         target, evidence = None, ()
         if routes and routes.scope == 'work_aggregate':

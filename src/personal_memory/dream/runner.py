@@ -8,10 +8,10 @@ import sqlite3
 import time
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import chain, groupby
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -25,11 +25,11 @@ from personal_memory.dream.llm_client import (
 )
 from personal_memory.dream.lock import DreamLock, DreamLockError
 from personal_memory.dream.prompts import (
-    SYSTEM_PROMPT, DreamOutputError, DreamSchemaError, _fragment_time, _occurrence_time,
-    bind_evidence, build_user_prompt, parse_dream_output, redact_user_prompt,
+    DreamOutputError, DreamSchemaError, _fragment_time, _occurrence_time,
+    bind_evidence, build_system_prompt, build_user_prompt, parse_dream_output, redact_user_prompt, withdrawn_sessions,
 )
 from personal_memory.dream.routing import (
-    EpisodeBinding, RouteCatalog, RouteContext, RouteError, build_catalog, check_project_updates,
+    EpisodeBinding, RouteCatalog, RouteContext, RouteError, batch_channel, build_catalog, channel, check_project_updates,
     recheck_routes, route_bytes, select_routes,
 )
 from personal_memory.entity_meta import is_wechat_context, safe_people
@@ -86,6 +86,7 @@ class _Batch:
     project: str
     fragments: tuple[_Fragment, ...]
     prompt: str
+    system_prompt: str
     input_tokens: int
     backfill: bool
     routes: RouteContext | None = None
@@ -108,7 +109,7 @@ def _report_bad_fragment(report: dict[str, Any], rel: str, error: BaseException 
     reason = f"收件箱原片{cause}，已保留，待人工处理。"
     _mark_partial(report, f"{path}：{reason}")
     report["failed_batches"].append({
-        "queue": "pending" if pending else "backfill", "reason": reason,
+        "queue": "pending" if pending else "backfill", "reason": reason, "code": "unreadable", "sent": bool(fragments),
         "sources": [clean_wechat_text(doc.rel_path) for doc, _ in fragments] or [path],
     })
 
@@ -131,7 +132,7 @@ def _load_inputs(
         (path, path.relative_to(repo).as_posix(), "inbox")
         for path in sorted(_repo_path(repo, "inbox/backfill").glob("*.md"))
         if path.is_file() and not path.name.startswith(".")
-    ) if include_backfill else ()
+    ) if include_backfill or report['targeted_retry'] else ()
     for path, rel_path, bucket in chain(iter_indexable_files(repo), historical_files):
         if bucket == "archive" or path.is_symlink() or rel_path.split("/", 1)[0] != bucket:
             continue
@@ -189,7 +190,11 @@ def _load_inputs(
     enabled = any(doc.source_agent == 'wechat' and doc.extra_meta.get('wechat_scope') == 'work_aggregate'
                   for doc, _ in work)
     catalog = build_catalog(originals if enabled else (), now=now, excluded=excluded, repo=repo)
-    return groups, history, active, confirmed_core, catalog
+    # 尚未过滤暂停、日期、指定摘要或拆批。撤回只保留本地会话键，不借用其他原片作为依据。
+    # 定向重试不调度历史片，但同会话撤回仍须核查，包括旧版放在 pending 的回溯片。
+    context = inbox if report['targeted_retry'] else chain.from_iterable(chain(groups.values(), history.values()))
+    withdrawn = withdrawn_sessions([doc for doc, _ in context])
+    return groups, history, active, confirmed_core, replace(catalog, withdrawn_sessions=withdrawn)
 
 
 def _snapshot(path: Path) -> bytes | None:
@@ -357,7 +362,7 @@ def _apply_batch(
             try:
                 check_project_updates(response['project_updates'], {doc.id: doc for doc, _ in fragments}, project)
             except RouteError as exc:
-                raise DreamSchemaError(str(exc)) from None
+                raise DreamSchemaError(str(exc), exc.code) from None
             try:
                 recheck_routes(repo, bindings, routes, now=now, protected=dirty_before, expected_blobs=expected_blobs)
             except (ValueError, OSError) as exc:
@@ -588,14 +593,21 @@ def _write_report(cfg: AppConfig, report: dict[str, Any], day: str) -> None:
         f"- 即时队列消化：{len(report['processed']) - report['backfill_consumed']}",
         f"- 历史回溯消化：{report['backfill_consumed']}",
         f"- 保护较新人工更正的次数：{report['protected_corrections']}",
-        f"- 暂停自动重试的原片：{report['held_count']}",
+        f"- 预先暂停未发送：{report['held_count']} 片",
+        f"- 本轮实际尝试：{report['attempted_batches']} 批 / {report['attempted_fragments']} 片",
+        f"- 本轮校验退回：{report['rejected_batches']} 批 / {report['rejected_fragments']} 片",
         f"- 前轮异常后按小批安排的旧原片：{report['retry_candidates']}",
         f"- 待审提案数：{len(report['proposals'])}", "- [待审提案目录](../proposals/)",
     ]
     if report["error_message"]:
         lines.append(f"- 进度说明：{report['error_message']}")
     categories = {
-        "保留原片的批次": [f"{item['queue']} · {'、'.join(item['sources'])}：{item['reason']}"
+        "预先暂停未发送的原片": [f"{i['queue']} · {i['source']} · {i['attempts']} 次 · {i['code']}"
+                            for i in report['held_fragments']],
+        "本轮尝试明细": [f"{i['queue']} · {i['fragments']} 片 · {i['tokens_used']} token · {i['code']}"
+                       for i in report['attempts']],
+        "保留原片的批次": [f"{item['queue']} · {'已尝试' if item.get('sent') else '未发送'} · "
+                           f"{item.get('code', 'unreadable')} · {'、'.join(item['sources'])}：{item['reason']}"
                            for item in report["failed_batches"]],
         "新增情景记忆": report["created"], "每日日志": list(dict.fromkeys(report["daily"])),
         "更新项目背景": report["updated"], "替代旧记忆": report["superseded"],
@@ -673,6 +685,8 @@ def _make_batch(
     baseline = redact_user_prompt(build_user_prompt(project, docs, known, confirmed_core=core))
     budget = _batch_token_limit(project, limit if limit is not None else _MAX_BATCH_TOKENS)
     routes = select_routes(catalog, docs, project=project)
+    scope = batch_channel(project, docs)
+    system = build_system_prompt(scope, named=bool(project))
     prompt = baseline
     while routes.visible:
         rows = routes.rows
@@ -681,12 +695,13 @@ def _make_batch(
         if actual != rows:
             routes = routes.subset(row['ref'] for row in rows if row in actual)
             continue
-        if (len(trial.encode()) - len(baseline.encode()) <= 2048
-                and estimate_prompt_tokens(SYSTEM_PROMPT, trial) + _MIN_COMPLETION_TOKENS <= budget):
-            prompt = trial
+        routed_system = build_system_prompt(scope, route_ref=rows[0]['ref'])
+        cost = estimate_prompt_tokens(routed_system, trial)
+        if cost - estimate_prompt_tokens(system, baseline) <= 2048 and cost + _MIN_COMPLETION_TOKENS <= budget:
+            system, prompt = routed_system, trial
             break
         routes = routes.subset(list(routes.visible)[:-1])
-    return _Batch(project, fragments, prompt, estimate_prompt_tokens(SYSTEM_PROMPT, prompt), _is_backfill(docs[0]), routes)
+    return _Batch(project, fragments, prompt, system, estimate_prompt_tokens(system, prompt), _is_backfill(docs[0]), routes)
 
 
 def _project_batches(
@@ -697,21 +712,18 @@ def _project_batches(
     limit = _batch_token_limit(project, limit)
     max_fragments = _MAX_BATCH_FRAGMENTS if project else _UNSCOPED_MAX_BATCH_FRAGMENTS
     current = None
-    current_day = None
+    current_key = None
     earliest = datetime.min.replace(tzinfo=CHINA_TZ)
     for fragment in sorted(fragments, key=lambda item: _fragment_time(item[0]) or earliest):
-        occurred = _fragment_time(fragment[0])
-        day = occurred.date() if occurred is not None and not _is_backfill(fragment[0]) else None
-        if current and (
-            day != current_day
-            or len(current.fragments) >= max_fragments
-            or (len(current.fragments) >= _WECHAT_MAX_BATCH_FRAGMENTS
-                and (fragment[0].source_agent == "wechat"
-                     or any(doc.source_agent == "wechat" for doc, _ in current.fragments)))
-        ):
+        doc = fragment[0]
+        occurred = _fragment_time(doc)
+        scope = channel(project, doc)
+        key = (occurred.date() if occurred else None, scope)
+        cap = _WECHAT_MAX_BATCH_FRAGMENTS if scope else max_fragments
+        if current and (key != current_key or len(current.fragments) >= cap):
             yield current
             current = None
-        current_day = day
+        current_key = key
         candidate = _make_batch(project, (*current.fragments, fragment) if current else (fragment,), known, core, catalog=catalog, limit=limit)
         if current and candidate.input_tokens + _MIN_COMPLETION_TOKENS > limit:
             yield current
@@ -748,7 +760,7 @@ def _save_served_project(cfg: AppConfig, project: str) -> None:
 
 def _prepare_history_batches(
     history: _Groups, known: dict[str, list[dict[str, str]]], limit: int, core: Mapping[str, str],
-    *, max_days: int | None = None, catalog: RouteCatalog | None = None,
+    *, max_days: int | None = None, catalog: RouteCatalog | None = None, counts: dict[str, int] | None = None,
 ) -> Iterator[_Batch]:
     """历史回溯按发生日期从近到远倒序消化；同天内按项目分批、不跨天混批。"""
     by_day: dict[Any, _Groups] = defaultdict(lambda: defaultdict(list))
@@ -763,10 +775,11 @@ def _prepare_history_batches(
     for day_key in ordered_days:
         day_groups = by_day[day_key]
         for project in sorted(day_groups):
-            yield from _project_batches(project, day_groups[project], known.get(project, []), limit, core, catalog=catalog)
+            yield from _pending_batches(project, day_groups[project], known.get(project, []), limit, core,
+                                        [], counts or {}, catalog=catalog)
 
 
-def _retry_state(cfg: AppConfig, dry_run: bool) -> tuple[list[datetime], dict[str, int]]:
+def _retry_state(cfg: AppConfig, dry_run: bool, reasons: dict[str, str]) -> tuple[list[datetime], dict[str, int]]:
     """新审计按原件内容指纹记失败次数。没有逐片记录的旧版运行只用于保守拆批。"""
     if not cfg.db_path.is_file():
         return [], {}
@@ -780,12 +793,18 @@ def _retry_state(cfg: AppConfig, dry_run: bool) -> tuple[list[datetime], dict[st
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if "dream_fragment_failures" in tables:
-            return [], dict(conn.execute("SELECT digest, attempts FROM dream_fragment_failures"))
+            counts = {}
+            for digest, attempts, code in conn.execute('SELECT digest, attempts, reason FROM dream_fragment_failures'):
+                counts[digest] = attempts
+                reasons[digest] = code
+            return [], counts
         if "dream_runs" not in tables:
             return [], {}
-        rows = conn.execute("""
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(dream_runs)")}
+        daily_only = "AND COALESCE(task_type, 'dream') = 'dream'" if "task_type" in columns else ""
+        rows = conn.execute(f"""
             SELECT finished_at, status, error_message FROM dream_runs
-            WHERE finished_at IS NOT NULL ORDER BY rowid DESC LIMIT 2
+            WHERE finished_at IS NOT NULL {daily_only} ORDER BY rowid DESC LIMIT 2
         """).fetchall()
     windows = []
     for finished, status, message in rows:
@@ -809,18 +828,18 @@ def _remember_failure(cfg: AppConfig, batch: _Batch, reason: str) -> None:
             [(digest, reason) for _, digest in batch.fragments])
 
 
-def _remove_holds(groups: _Groups, counts: dict[str, int], report: dict[str, Any]) -> None:
+def _remove_holds(groups: _Groups, counts: dict[str, int], reasons: dict[str, str], report: dict[str, Any]) -> None:
     for project in list(groups):
         ready = []
         for doc, digest in groups[project]:
             if counts.get(digest, 0) < 3:
                 ready.append((doc, digest))
                 continue
-            reason = "同一原片已连续失败三次，保留原件暂停自动重试。核对后可用 --retry-held 重试。"
-            _mark_partial(report, reason)
-            report["held_count"] += 1
-            report["failed_batches"].append({"queue": "pending", "reason": reason,
-                                             "sources": [clean_wechat_text(doc.rel_path)]})
+            _mark_partial(report, '连续失败至少三次的原片已暂停自动重试，保留原件待核。')
+            report['held_count'] += 1
+            report['held_fragments'].append(dict(queue='backfill' if _is_backfill(doc) else 'pending',
+                                                 code=reasons[digest], attempts=counts[digest], sent=False,
+                                                 source=clean_wechat_text(doc.rel_path)))
         if ready:
             groups[project] = ready
         else:
@@ -921,11 +940,14 @@ def _extract(
     previous: dict[tuple[str, str], MemoryDocument],
 ) -> None:
     """生成器先穷尽即时批次，再用剩余额度处理历史，失败原片留在原队列。"""
-    def retain(batch: _Batch, reason: str) -> None:
+    def retain(batch: _Batch, reason: str, code: str, *, sent: bool = True) -> None:
         _mark_partial(report, reason)
-        report["failed_batches"].append({
-            "queue": "backfill" if batch.backfill else "pending", "reason": reason,
-            "sources": [clean_wechat_text(doc.rel_path) for doc, _ in batch.fragments],
+        if sent:
+            attempt['code'] = code
+        report['failed_batches'].append({
+            'queue': 'backfill' if batch.backfill else 'pending', 'reason': reason, 'code': code,
+            'sent': sent, 'tokens_used': client.tokens_used - before_request if sent else 0,
+            'sources': [clean_wechat_text(doc.rel_path) for doc, _ in batch.fragments],
         })
 
     reset = getattr(client, "reset_budget", None)
@@ -952,16 +974,21 @@ def _extract(
                                           catalog=batch.routes.catalog if batch.routes else None, limit=remaining)
                 if current.input_tokens + _MIN_COMPLETION_TOKENS > remaining:
                     if len(current.fragments) == 1:
-                        retain(current, budget_message)
+                        retain(current, budget_message, 'budget', sent=False)
                         continue
                     middle = len(current.fragments) // 2
                     pending.appendleft(fragments[middle:])
                     pending.appendleft(fragments[:middle])
                     continue
                 before_request = client.tokens_used
+                attempt = dict(queue='backfill' if current.backfill else 'pending', fragments=len(fragments),
+                               code='interrupted', sent=True)
+                report['attempts'].append(attempt)
+                report['attempted_batches'] += 1
+                report['attempted_fragments'] += len(fragments)
                 try:
                     try:
-                        raw = client.complete(SYSTEM_PROMPT, current.prompt)
+                        raw = client.complete(current.system_prompt, current.prompt)
                     except DreamOutputError:
                         raise DreamSchemaError("客户端未返回有效响应。") from None
                     if not current.backfill:
@@ -980,28 +1007,33 @@ def _extract(
                         bindings=bindings, routes=current.routes,
                     )
                 except TokenBudgetExceeded:
-                    retain(current, budget_message)
+                    retain(current, budget_message, 'budget')
                 except LLMClientError as exc:
                     model_failed = True
                     summary = llm_error_summary(exc)
-                    if not current.backfill and any(word in summary for word in (
-                        "无法确认用量", "未返回完整的 JSON", "未返回有效的 token",
-                    )):
-                        _remember_failure(cfg, current, "service_output")
-                    retain(current, f"{summary}未消化的源碎片已保留。")
+                    code = next((key for text, key in (('无法确认用量', 'usage_unknown'),
+                                                        ('未返回完整的 JSON', 'service_json'),
+                                                        ('未返回有效的 token', 'service_usage'))
+                                 if text in summary), 'service_error')
+                    if code != 'service_error':
+                        _remember_failure(cfg, current, code)
+                    retain(current, f'{summary}未消化的源碎片已保留。', code)
                     return
                 except DreamOutputError as exc:
                     model_failed = True
-                    if not current.backfill:
-                        _remember_failure(cfg, current, "invalid_response")
-                    retain(current, f"模型输出未通过校验，源碎片已保留。{exc}")
+                    report['rejected_batches'] += 1
+                    report['rejected_fragments'] += len(fragments)
+                    _remember_failure(cfg, current, exc.code)
+                    retain(current, f'模型输出未通过校验，源碎片已保留。{exc}', exc.code)
                 except _UnreadableFragment as exc:
+                    attempt['code'] = 'unreadable'
                     _report_bad_fragment(report, str(exc), exc.__cause__, fragments=current.fragments)
                 except ProjectIdentityError as exc:
-                    retain(current, f"{exc}已保留源碎片。")
+                    retain(current, f'{exc}已保留源碎片。', 'project_identity')
                 except _DirtyDreamPath:
-                    retain(current, "目标或来源含已有未提交改动，已保留源碎片。")
+                    retain(current, '目标或来源含已有未提交改动，已保留源碎片。', 'write_conflict')
                 else:
+                    attempt['code'] = 'success'
                     # 分批生成器持有目录列表的引用，成功落盘后才原位更新对应项目。
                     replaced = {ref for doc in written_cards if doc.bucket == "episodic" for ref in doc.supersedes}
                     if replaced:
@@ -1026,6 +1058,7 @@ def _extract(
                         report["backfill_consumed"] += len(changes["processed"])
                         backfill_created.update(changes["created"])
                 finally:
+                    attempt['tokens_used'] = client.tokens_used - before_request
                     # 响应丢失但已花掉预算也算一次即时队列的服务机会。
                     if not current.backfill and client.tokens_used > before_request:
                         last_served = current.project
@@ -1033,12 +1066,12 @@ def _extract(
         report["tokens_used"] = client.tokens_used - start_used
         if model_failed and not report["processed"]:
             report["status"] = "failed"
-        if last_served is not None:
+        if last_served is not None and not report['targeted_retry']:
             _save_served_project(cfg, last_served)
 
 
 def _sync_dream_changes(cfg: AppConfig, blobs: Mapping[str, bytes | None]) -> dict[str, int]:
-    """原片不可读时只同步本轮已落盘的改动，避免全扫失败或把不可读误判成删除。"""
+    """定向重试或原片不可读时只同步本轮已落盘的改动，避免全扫或误删。"""
     upserted = deleted = 0
     with open_db(cfg) as conn, transaction(conn):
         for rel, expected in blobs.items():
@@ -1069,7 +1102,7 @@ def _continue_dream(
     cfg: AppConfig, report: dict[str, Any], now: datetime, *, dry_run: bool,
     skip_harvest: bool, skip_llm: bool, llm_client: LLMClient | None, harvest_fn: HarvestFn | None,
     dirty_before: dict[str, str], expected_blobs: dict[str, bytes | None], include_backfill: bool,
-    backfill_days: int | None = None,
+    backfill_days: int | None = None, selected: set[str] | None = None,
 ) -> None:
     """在既定锁域中完成收割、提炼和衰减；预览时仅计算。"""
     harvest_preview: Any = None
@@ -1100,16 +1133,31 @@ def _continue_dream(
                            if doc.bucket != 'episodic' or not is_wechat_context(doc)]
                  for project in groups.keys() | history.keys()}
         limit = cfg.dream.max_tokens_per_run
-        after = _last_served_project(cfg) if groups and not dry_run else None
-        windows, counts = _retry_state(cfg, dry_run) if groups else ([], {})
-        if not report["retry_held"]:
-            _remove_holds(groups, counts, report)
-        report["retry_candidates"] = sum(
-            bool(_retry_limit(fragment, windows, counts)) for rows in groups.values() for fragment in rows
-        )
-        batches = chain(_prepare_batches(groups, known, limit, core, after=after, windows=windows,
-                                         counts=counts, catalog=catalog),
-                        _prepare_history_batches(history, known, limit, core, max_days=backfill_days, catalog=catalog))
+        reasons: dict[str, str] = {}
+        windows, counts = _retry_state(cfg, dry_run, reasons) if groups or history else ([], {})
+        if selected is not None:
+            matches = {}
+            for project, rows in groups.items():
+                for doc, digest in rows:
+                    if digest in selected and doc.rel_path.startswith('inbox/pending/'):
+                        matches.setdefault(digest, (project, (doc, digest)))
+            if not matches:
+                return
+            report['retry_candidates'] = len(matches)
+            batches = (_make_batch(project, (fragment,), known[project], core, catalog=catalog, limit=limit)
+                       for project, fragment in matches.values())
+        else:
+            after = _last_served_project(cfg) if groups and not dry_run else None
+            if not report['retry_held']:
+                _remove_holds(groups, counts, reasons, report)
+            _remove_holds(history, counts, reasons, report)
+            report['retry_candidates'] = sum(
+                bool(_retry_limit(fragment, windows, counts)) for rows in groups.values() for fragment in rows
+            )
+            batches = chain(_prepare_batches(groups, known, limit, core, after=after, windows=windows,
+                                             counts=counts, catalog=catalog),
+                            _prepare_history_batches(history, known, limit, core, max_days=backfill_days,
+                                                     counts=counts, catalog=catalog))
         if dry_run:
             report["preview"] = [_preview_batch(batch, limit) for batch in batches]
         elif groups or history:
@@ -1117,6 +1165,8 @@ def _continue_dream(
                      report, now, batches, active, known, dirty_before, expected_blobs, core, backfill_created, previous)
             if report["status"] == "failed":
                 return
+    if selected is not None:
+        return
     try:
         protected = {} if dry_run else _protected_worktree(cfg, dirty_before, expected_blobs)
         deferred = backfill_created.union(report["daily"])
@@ -1158,9 +1208,12 @@ def run_dream(
     cfg: AppConfig, *, dry_run: bool = False, skip_harvest: bool = False, skip_llm: bool = False,
     llm_client: LLMClient | None = None, harvest_fn: HarvestFn | None = None, now: datetime | None = None,
     include_backfill: bool = True, backfill_days: int | None = None, wait_lock_seconds: float = 0.0,
-    retry_held: bool = False,
+    retry_held: bool = False, retry_hashes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """运行四阶段做梦，返回状态、预览或落盘清单及审计指针。"""
+    """指定摘要时仅重试匹配的即时原片，每个摘要至多一批一片；空集合不会放开队列。"""
+    selected = None if retry_hashes is None else {digest.strip().lower() for digest in retry_hashes}
+    if selected is not None:
+        skip_harvest, include_backfill, retry_held = True, False, False
     if wait_lock_seconds < 0:
         raise ValueError("锁等待时间不能为负数。")
     if backfill_days is not None and backfill_days < 0:
@@ -1179,7 +1232,9 @@ def run_dream(
         "preview": [], "index": None, "git_commit_sha": None, "report_path": None, "error_message": None,
         "issues": [], "decay_failures": [], "changed_paths": [], "failed_batches": [], "backfill_consumed": 0,
         "unreadable_pending": 0, "retry_candidates": 0, "protected_corrections": 0,
-        "retry_held": retry_held, "held_count": 0,
+        "retry_held": retry_held, "held_count": 0, "held_fragments": [], "targeted_retry": selected is not None,
+        "attempted_batches": 0, "attempted_fragments": 0, "rejected_batches": 0, "rejected_fragments": 0,
+        "attempts": [],
         "report_time": current.strftime("%H:%M:%S"),
         "queue_source": "即时队列与历史回溯" if effective_include_backfill else "即时队列",
     }
@@ -1218,7 +1273,7 @@ def run_dream(
                             skip_llm=skip_llm, llm_client=llm_client, harvest_fn=harvest_fn,
                             dirty_before=dirty_before, expected_blobs=expected_blobs,
                             include_backfill=effective_include_backfill,
-                            backfill_days=effective_backfill_days)
+                            backfill_days=effective_backfill_days, selected=selected)
         except (DreamOutputError, LLMClientError) as exc:
             # 外部注入的客户端可能携带任意异常文本，审计仅保存安全摘要。
             message = "模型输出未通过校验。" if isinstance(exc, DreamOutputError) else llm_error_summary(exc)
@@ -1229,13 +1284,14 @@ def run_dream(
         report["inbox_consumed"] = len(report["processed"])
         if dry_run:
             return report
+        changes_only = selected is not None or report['unreadable_pending']
         try:
-            if report["unreadable_pending"]:
+            if changes_only:
                 report["index"] = _sync_dream_changes(cfg, expected_blobs)
             else:
                 report["index"] = sync_index(cfg, full_verify=True)
         except Exception:
-            message = "做梦改动索引同步失败。" if report["unreadable_pending"] else "全量索引校验失败。"
+            message = "做梦改动索引同步失败。" if changes_only else "全量索引校验失败。"
             report.update(status="failed", error_message=message)
         if report["status"] == "running":
             report["status"] = "success"
@@ -1260,7 +1316,7 @@ def run_dream(
             except Exception:
                 report.update(status="failed", error_message="Git 快照失败，数据仓改动已保留。")
                 _write_report(cfg, report, day)
-        if report["status"] in ("success", "partial") and cfg.publish.enabled:
+        if selected is None and report["status"] in ("success", "partial") and cfg.publish.enabled:
             try:
                 from personal_memory.storage.publish import publish_memory_snapshot
 
@@ -1268,7 +1324,7 @@ def run_dream(
             except Exception:
                 report["published"] = {"status": "error", "errors": ["规则快照同步失败，数据仓已保留。"]}
         report.pop("_report_prefix", None)
-        if report["status"] in ("success", "partial"):
+        if selected is None and report["status"] in ("success", "partial"):
             sync_embeddings_best_effort(cfg)
         _record_run(cfg, report, finished_at=now_iso())
         return report

@@ -10,10 +10,22 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing, redirect_stdout
+from datetime import date
 from importlib.metadata import PackageNotFoundError, version
+from inspect import signature
 from pathlib import Path
 
 from personal_memory.config import DEFAULT_MEMORY_REPO, AppConfig, load_config
+
+
+def _date_argument(value: str) -> date:
+    try:
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("日期须为有效的 YYYY-MM-DD。")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -55,6 +67,8 @@ def _parser() -> argparse.ArgumentParser:
     dream.add_argument("--skip-harvest", action="store_true", help="跳过日志收割")
     dream.add_argument("--skip-llm", action="store_true", help="跳过模型提炼")
     dream.add_argument("--retry-held", action="store_true", help="本轮重新尝试因连续失败暂停的即时原片")
+    dream.add_argument("--retry-hash", dest="retry_hashes", action="append", default=[], metavar="SHA256",
+                       help="本轮单片重试指定原片摘要，可重复指定")
     dream.add_argument("--no-backfill", action="store_true", help="本轮不消化历史回溯队列")
     dream.add_argument("--backfill-days", type=int, default=None, help="本轮最多按完整自然日倒序回溯的天数（0 表示不限，默认读配置）")
     dream.add_argument("--wait-lock", type=float, default=0.0, help="遇锁时最多等待秒数，默认 0 不等待")
@@ -63,12 +77,17 @@ def _parser() -> argparse.ArgumentParser:
     repair.add_argument("--compare", action="store_true", help="在 inbox/processed 中比对候选来源")
     repair.add_argument("--show", metavar="CARD_ID", help="比对指定候选，并显示该卡的短脱敏片段")
     repair.add_argument("--json", action="store_true", help="输出 JSON")
+    edges = commands.add_parser("repair-entity-links", help="比对 Markdown 与 SQLite 实体边投影")
+    edges.add_argument("--apply", action="store_true", help="持锁复核并修复差异，默认只读")
+    edges.add_argument("--json", action="store_true", help="输出 JSON 统计")
     for command, default_days, description in (
         ("weekly-dream", 7, "收拢跨天情景与项目分身，生成周梦复盘"),
         ("monthly-dream", 30, "整合跨周情景，盘点项目与核心档案，生成月报"),
     ):
         periodic = commands.add_parser(command, help=description)
-        periodic.add_argument("--days", type=int, default=default_days, help=f"纳入最近已结束的自然日，默认 {default_days} 天")
+        periodic.add_argument("--days", type=int, default=default_days, help=f"纳入已结束的自然日，默认 {default_days} 天")
+        periodic.add_argument("--end-date", type=_date_argument, metavar="YYYY-MM-DD", help="固定窗口的最后一天，默认昨天")
+        periodic.add_argument("--report-only", action="store_true", help="只生成独立复盘报告，无记忆整合或快照")
         periodic.add_argument("--dry-run", action="store_true", help="只统计输入规模，不调用模型或写盘")
         periodic.add_argument("--wait-lock", type=float, default=0, help="遇锁最多等待的秒数，默认 0")
         periodic.add_argument("--json", action="store_true", help="输出 JSON")
@@ -266,6 +285,8 @@ def _run_phase2(cfg: AppConfig, args: argparse.Namespace) -> int:
         options: dict[str, object] = {}
         if args.retry_held:
             options["retry_held"] = True
+        if args.retry_hashes and "retry_hashes" in signature(run_dream).parameters:
+            options["retry_hashes"] = args.retry_hashes
         if args.no_backfill:
             options["include_backfill"] = False
         if args.backfill_days is not None:
@@ -310,7 +331,12 @@ def _run_periodic(cfg: AppConfig, args: argparse.Namespace) -> int:
         from personal_memory.dream.weekly import run_weekly_dream
 
         run, label, report_label = run_weekly_dream, "周梦", "周报"
-    result = run(cfg, days=args.days, dry_run=args.dry_run, wait_lock_seconds=args.wait_lock)
+    options = {}
+    if args.end_date is not None:
+        options["end_date"] = args.end_date
+    if args.report_only:
+        options["report_only"] = True
+    result = run(cfg, days=args.days, dry_run=args.dry_run, wait_lock_seconds=args.wait_lock, **options)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -328,6 +354,29 @@ def _run_periodic(cfg: AppConfig, args: argparse.Namespace) -> int:
         for issue in result["issues"]:
             print(issue, file=sys.stderr)
     return 0 if result["status"] in ("success", "partial", "dry_run") else 1
+
+
+def _repair_entity_links(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from personal_memory.dream.lock import DreamLockError
+    from personal_memory.index.indexer import audit_entity_links, repair_entity_links
+
+    try:
+        result = repair_entity_links(cfg) if args.apply else audit_entity_links(cfg)
+    except DreamLockError:
+        print("实体边修复未开始，已有其他任务持锁。", file=sys.stderr)
+        return 1
+    except (sqlite3.Error, OSError, ValueError):
+        print("实体边核对未完成，请检查 SQLite 索引和记忆仓。", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"实体边 · 扫描 {result['scanned']} 篇 · 差异 {result['different']} 篇 · "
+              f"缺失 {result['missing']} 条 · 多余 {result['extra']} 条 · "
+              f"修复 {result['repaired']} 篇 · 跳过 {result['skipped']} 篇")
+        for kind, counts in result["by_kind"].items():
+            print(f"{kind} · 缺失 {counts['missing']} 条 · 多余 {counts['extra']} 条")
+    return 0
 
 
 def _repair_preview(args: argparse.Namespace) -> int:
@@ -417,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _run_phase2(cfg, args)
             if args.command in ("weekly-dream", "monthly-dream"):
                 return _run_periodic(cfg, args)
+            if args.command == "repair-entity-links":
+                return _repair_entity_links(cfg, args)
             if args.command == "compact-core":
                 from personal_memory.dream.compact import DEFAULT_TARGET_CHARS, run_core_compaction
                 from personal_memory.mcp_server.tools import CORE_SUMMARY_MAX_CHARS

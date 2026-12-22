@@ -13,6 +13,17 @@ from personal_memory.config import AppConfig
 __all__ = ["connect_db", "open_db", "transaction"]
 
 _BUSY_TIMEOUT_MS = 5000
+_DREAM_AUDIT_COLUMNS = {
+    "task_type": "TEXT NOT NULL DEFAULT 'dream'",
+    "window_start": "TEXT NOT NULL DEFAULT ''",
+    "window_end": "TEXT NOT NULL DEFAULT ''",
+    "stage": "TEXT NOT NULL DEFAULT ''",
+    "status_code": "TEXT NOT NULL DEFAULT ''",
+    "wait_seconds": "REAL NOT NULL DEFAULT 0",
+    "estimated_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "settled_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "usage_unknown": "INTEGER NOT NULL DEFAULT 0",
+}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id              TEXT PRIMARY KEY,
@@ -152,7 +163,7 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
         _enable_wal(conn)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] < 7:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 8:
             with transaction(conn):
                 # 在写锁内二次核对，避免多进程同时迁移旧库。
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -218,7 +229,12 @@ def connect_db(cfg_or_path: AppConfig | str | Path) -> sqlite3.Connection:
                                     ON entity_links(kind, entity_key, channel, historical, at_s DESC, doc_id)""")
                     # 下次同步重读原件补边，不触发 v5 以前的全量文档链接重算。
                     conn.execute("UPDATE documents SET file_size = NULL")
-                    conn.execute("PRAGMA user_version = 7")
+                if version < 8:
+                    existing = {row[1] for row in conn.execute("PRAGMA table_info(dream_runs)")}
+                    for name, definition in _DREAM_AUDIT_COLUMNS.items():
+                        if name not in existing:
+                            conn.execute(f"ALTER TABLE dream_runs ADD COLUMN {name} {definition}")
+                    conn.execute("PRAGMA user_version = 8")
     except BaseException:
         conn.close()
         raise

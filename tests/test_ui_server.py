@@ -69,6 +69,10 @@ class LiveServer:
         self.server.server_close()
         self.thread.join(timeout=5)
 
+    def flush_snapshots(self) -> bool:
+        # 这些用例断言最终的 Git 提交，不把多个真实 Git 子进程的耗时作为通过条件。
+        return self.server.flush_background(timeout=45)
+
     @property
     def base(self) -> str:
         return f"http://127.0.0.1:{self.port}"
@@ -410,6 +414,9 @@ def test_overview_counts_harvest_dream_and_backfill_progress(repo_cfg: AppConfig
     assert runs[0]["tokens_used"] == 18420
     assert runs[0]["docs_created"] == 3 and runs[0]["proposals_count"] == 2
     assert runs[1]["error_message"] == "模型调用失败。"
+    assert {key: runs[0][key] for key in ('task_type', 'stage', 'status_code', 'window_start', 'window_end')} == {
+        'task_type': 'dream', 'stage': '', 'status_code': '', 'window_start': '', 'window_end': '',
+    }
     assert {item["file"] for item in overview["core"]} == set(CORE_FILES)
     assert [item["title"] for item in overview["projects"]] == ["演示项目"]
 
@@ -727,7 +734,7 @@ def test_save_core_commits_only_the_edited_file(git_repo_cfg: AppConfig, unrelat
 
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
         assert server.post("/api/core/save", {"file": "profile.md", "body": "保存新的个人档案。"})["changed"]
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
 
     assert _head_paths(repo) == {"core/profile.md"}
     assert run_git(repo, "show", "HEAD:core/profile.md").stdout == (repo / "core/profile.md").read_text(encoding="utf-8")
@@ -755,7 +762,7 @@ def test_save_core_keeps_write_index_and_publish_when_git_fails(
     monkeypatch.setattr(ui, "git_commit_paths", fail_snapshot)
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
         result = server.post("/api/core/save", {"file": "profile.md", "body": body})
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
 
     assert result["changed"] and result["message"] == "已保存核心档案。"
     assert body in (repo / "core/profile.md").read_text(encoding="utf-8")
@@ -1408,7 +1415,7 @@ def test_correct_episode_updates_index_links_and_only_snapshots_changed_cards(gi
         assert previous.tags == ["试验", "铁路"] and "试验" not in replacement.tags
         assert server.get(f"/api/doc?id={old.id}")["doc"]["links"]["superseded_by"][0]["id"] == new_id
         assert "端口排坑" in {link["title"] for link in server.get(f"/api/doc?id={new_id}")["doc"]["links"]["outgoing"]}
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
     assert _head_paths(repo) == {old.rel_path, rel}
     assert git_worktree_status(repo) == before == {"projects/demo.md": "MM"}
     assert "未暂存草稿" in draft.read_text(encoding="utf-8")
@@ -1427,7 +1434,7 @@ def test_correct_project_keeps_history_identity_and_snapshot_clean(git_repo_cfg:
         updated = server.get(f"/api/doc?id={ref}")["doc"]
         assert updated["status"] == "active" and updated["valid_until"] == "2099-01-01"
         assert "改走铁路" in updated["body"] and "演示项目背景卡" in updated["body"]
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
     assert _head_paths(repo) == {card["rel_path"]} and git_worktree_status(repo) == {}
 
 
@@ -1486,15 +1493,15 @@ def test_doc_actions_commit_only_edited_or_moved_paths(git_repo_cfg: AppConfig) 
         source = server.get(f"/api/doc?id={ref}")["doc"]["rel_path"]
         for action in ("pin", "supersede"):
             server.post(f"/api/doc/{action}", {"id": ref})
-            assert server.server.flush_background()
+            assert server.flush_snapshots()
             assert _head_paths(repo) == {source}
             assert git_worktree_status(repo) == {}
         archived = server.post("/api/doc/archive", {"id": ref})["doc"]["rel_path"]
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
         assert _head_paths(repo) == {source, archived}
         assert git_worktree_status(repo) == {}
         restored = server.post("/api/doc/reactivate", {"id": ref})["doc"]["rel_path"]
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
         assert restored == source
         assert _head_paths(repo) == {archived, restored}
         assert git_worktree_status(repo) == {}
@@ -1780,7 +1787,7 @@ def test_proposal_decision_commits_and_allows_same_day_dream(git_repo_cfg: AppCo
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
         proposal_id = server.get("/api/proposals")["proposals"][0]["proposal_id"]
         assert server.post("/api/proposal/decide", {"proposal_id": proposal_id, "action": action})["status"] == status
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
 
     expected_paths = {proposal_rel, "core/preferences.md"} if action == "approve" else {proposal_rel}
     assert _head_paths(repo) == expected_paths
@@ -1832,7 +1839,7 @@ def test_approval_returns_with_markdown_and_index_ready_while_git_is_blocked(
             assert run_git(repo, "rev-parse", "HEAD").stdout == before
         finally:
             release_git.set()
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
     assert run_git(repo, "rev-parse", "HEAD").stdout != before
     assert git_worktree_status(repo) == {}
 
@@ -1866,7 +1873,7 @@ def test_two_approvals_merge_into_one_commit_and_one_publish(
             assert server.post("/api/proposal/decide", {
                 "proposal_id": proposal["proposal_id"], "action": "approve",
             })["status"] == "approved"
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
 
     assert run_git(repo, "rev-list", "--count", f"{before}..HEAD").stdout.strip() == "1"
     assert _head_paths(repo) == {"core/preferences.md", *(path.relative_to(repo).as_posix() for path in (first, second))}
@@ -1903,7 +1910,7 @@ def test_snapshot_worker_retries_when_dream_holds_lock(git_repo_cfg: AppConfig, 
             start_attempt.set()
             assert lock_busy.wait(5)
             assert not server.server.flush_background(timeout=0)
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
     assert _head_paths(repo) == {"core/profile.md"}
     assert git_worktree_status(repo) == {}
 
@@ -1949,7 +1956,7 @@ def test_server_close_waits_for_inflight_write_to_queue_and_commit(
         finally:
             release_commit.set()
         # Git 子进程与索引刷新走现有后台排空预算，另行检查线程退出。
-        assert server.server.flush_background(), "Git 快照未在后台排空期限内完成"
+        assert server.flush_snapshots(), "Git 快照未在后台排空期限内完成"
         closing.result(timeout=5)
     assert _head_paths(git_repo_cfg.memory_repo) == {"core/profile.md"}
     assert git_worktree_status(git_repo_cfg.memory_repo) == {}
@@ -1966,7 +1973,7 @@ def test_approve_duplicate_content_leaves_unrelated_core_edit_uncommitted(git_re
     with LiveServer(git_repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
         proposal_id = server.get("/api/proposals")["proposals"][0]["proposal_id"]
         assert server.post("/api/proposal/decide", {"proposal_id": proposal_id, "action": "approve"})["status"] == "approved"
-        assert server.server.flush_background()
+        assert server.flush_snapshots()
 
     assert _head_paths(repo) == {proposal_rel}
     assert target.read_text(encoding="utf-8") == body
@@ -2064,6 +2071,35 @@ def test_weekly_report_can_be_listed_and_read_on_same_date_as_daily(repo_cfg: Ap
     assert weekly["kind"] == "weekly" and "本周主线" in weekly["content"]
     assert daily["kind"] == "daily" and "做梦晨报" in daily["content"]
     assert status == 400
+
+
+def test_historical_period_reports_have_distinct_readable_keys(repo_cfg: AppConfig) -> None:
+    logs = repo_cfg.memory_repo / 'logs'
+    entries = {
+        ('2026-12-12_to_2026-12-18', 'weekly'): '历史周报甲',
+        ('2026-12-11_to_2026-12-18', 'weekly'): '历史周报乙',
+        ('2026-11-20_to_2026-12-19', 'monthly'): '历史月报',
+        ('2026-12-18', 'weekly'): '正常周报',
+    }
+    for (key, kind), text in entries.items():
+        atomic_write_text(logs / f'{key}-{kind}-dream-report.md', f'# {text}\n')
+    atomic_write_text(logs / '2026-12-19_to_2026-12-18-weekly-dream-report.md', '# 无效窗口')
+    atomic_write_text(logs / '2026-12-12_to_2026-12-18-dream-report.md', '# 无效日报窗口')
+    with LiveServer(repo_cfg, gateway_probe=lambda: GATEWAY_DOWN) as server:
+        reports = server.get('/api/reports')['reports']
+        assert len(reports) == len(entries)
+        assert (reports[0]['date'], reports[0]['kind']) == ('2026-11-20_to_2026-12-19', 'monthly')
+        for entry in reports:
+            key, kind = entry['date'], entry['kind']
+            result = server.get(f'/api/report?date={key}&kind={kind}')
+            assert result['content'] == f'# {entries[(key, kind)]}\n'
+            if '_to_' in key:
+                assert (entry['window_start'], entry['window_end']) == tuple(key.split('_to_'))
+        for query in ('date=2026-12-19_to_2026-12-18&kind=weekly',
+                      'date=2026-12-12_to_2026-12-18&kind=daily',
+                      'date=2026-02-30_to_2026-03-01&kind=monthly',
+                      'date=2026-12-12_to_..%2Fconfig&kind=weekly'):
+            assert server.request('GET', f'/api/report?{query}')[0] == 400
 
 
 @pytest.mark.parametrize("date", ["2026-11-30/../../config", "../config", "2026-13-99", "20261130", "", "2026-11-30-dream-report.md"])

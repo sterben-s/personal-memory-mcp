@@ -82,9 +82,15 @@ def derive_entity_links(doc: MemoryDocument) -> tuple[EntityEdge, ...]:
 
 def replace_entity_links(conn: sqlite3.Connection, doc: MemoryDocument, *, insert: bool = False) -> None:
     """在调用者的写事务中同步该文档全部实体，空投影也要清除旧边。"""
+    write_entity_projection(conn, doc.id, derive_entity_links(doc), insert=insert)
+
+
+def write_entity_projection(
+    conn: sqlite3.Connection, doc_id: str, edges: Iterable[EntityEdge], *, insert: bool = False,
+) -> None:
+    """写入调用者已从同版本原件计算的投影。"""
     if not insert:
-        conn.execute('DELETE FROM entity_links WHERE doc_id=?', (doc.id,))
-    edges = derive_entity_links(doc)
+        conn.execute('DELETE FROM entity_links WHERE doc_id=?', (doc_id,))
     if edges:
         conn.executemany('''INSERT INTO entity_links(doc_id,kind,entity_key,label,channel,at_s,historical)
                             VALUES(?,?,?,?,?,?,?)''',
