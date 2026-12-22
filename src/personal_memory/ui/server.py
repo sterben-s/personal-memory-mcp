@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,9 +25,11 @@ from stat import S_ISREG
 from subprocess import CalledProcessError
 from typing import Any
 
+from personal_memory.cli import telemetry_health
 from personal_memory.config import AppConfig
 from personal_memory.dream import DreamLock, DreamLockError
 from personal_memory.harvest.redactor import redact_text
+from personal_memory.harvest.wechat_sync_status import read_wechat_sync_health
 from personal_memory.index.db import open_db, transaction
 from personal_memory.index.embeddings import get_embedding_stats, refresh_after_write
 from personal_memory.index.indexer import (
@@ -356,16 +358,71 @@ def _dream_duration(row: dict[str, Any]) -> int | None:
     return max(0, int((finished - started).total_seconds()))
 
 
+@contextmanager
+def _overview_db(cfg: AppConfig) -> Iterator[sqlite3.Connection]:
+    """只读现有索引。空仓在内存中提供概览需要的空表，不创建仓或 SQLite 侧车。"""
+    path = cfg.db_path.resolve()
+    uri = ":memory:"
+    if path.is_file():
+        wal = path.with_name(path.name + "-wal")
+        shm = path.with_name(path.name + "-shm")
+        uri = path.as_uri() + "?mode=ro"
+        if not (wal.is_file() and shm.is_file()):
+            uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("BEGIN")
+        # 首次启动时也可能只有黑匣子表，不能由体检入口触发索引迁移。
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='documents'").fetchone():
+            conn.execute("CREATE TEMP TABLE documents(id, rel_path, file_mtime_ns, file_size, bucket, status, "
+                         "title, summary, body, project, created_at, updated_at, content_sha256)")
+            conn.execute("CREATE TEMP TABLE harvest_cursors(source_agent, updated_at)")
+            conn.execute("CREATE TEMP TABLE dream_runs(started_at)")
+            conn.execute("CREATE TEMP TABLE document_embeddings(doc_id, model_name, dim, vector_blob, content_sha256)")
+            conn.execute("CREATE TEMP TABLE embedding_cache_profile(singleton, model_key, dim)")
+        yield conn
+
+
+def _overview_index(conn: sqlite3.Connection, repo: Path) -> dict[str, int]:
+    """复用索引差量扫描。仅在有变更时投影概览所需列，避免复制全文索引和向量。"""
+    from personal_memory.index.indexer import _scan
+
+    scanned, indexed, parsed, missing = _scan(conn, repo, full_verify=False, rebuild=False)
+    if not parsed and not missing:
+        return dict(scanned=scanned, upserted=0, unchanged=indexed, deleted=0, total=indexed)
+    # 先构建临时表，最后才遮盖原表，失败时仍可查询原有快照。
+    conn.execute("""CREATE TEMP TABLE preview AS
+        SELECT id, rel_path, file_mtime_ns, bucket, status, title, summary,
+               CASE WHEN bucket IN ('core','projects') THEN body ELSE '' END AS body,
+               project, created_at, updated_at, content_sha256
+        FROM documents WHERE rel_path NOT IN (SELECT value FROM json_each(?))""",
+        (json.dumps(list(parsed.keys() | missing)),))
+    conn.execute("CREATE UNIQUE INDEX temp.preview_id ON preview(id)")
+    for rel, item in parsed.items():
+        doc = item.doc
+        conn.execute("""INSERT OR REPLACE INTO preview SELECT ?,?,?,?,?,?,?,?,?,?,?,?
+            WHERE NOT EXISTS (SELECT 1 FROM preview WHERE id=? AND (file_mtime_ns, rel_path) > (?,?))""",
+            (doc.id, rel, item.mtime, doc.bucket, doc.status, doc.title, make_summary(doc.body),
+             doc.body if doc.bucket in ("core", "projects") else "", doc.project, doc.created_at, doc.updated_at,
+             item.digest, doc.id, item.mtime, rel))
+    total, retained, unchanged = conn.execute("""SELECT COUNT(*), COUNT(d.id),
+        COUNT(CASE WHEN d.rel_path=p.rel_path AND d.content_sha256=p.content_sha256 THEN 1 END)
+        FROM preview p LEFT JOIN documents d ON d.id=p.id""").fetchone()
+    conn.execute("DROP TABLE IF EXISTS temp.documents")
+    conn.execute("CREATE TEMP VIEW documents AS SELECT * FROM preview")
+    return dict(scanned=scanned, upserted=total - unchanged, unchanged=unchanged,
+                deleted=indexed - retained, total=total)
+
+
 def build_overview(
     cfg: AppConfig, *, gateway: dict[str, Any] | None = None, backfill_cache: _ProcessedBackfill | None = None,
 ) -> dict[str, Any]:
     """汇总状态卡、四端收割游标、做梦历史、核心档案摘要与活跃项目。"""
     repo = cfg.memory_repo.resolve()
     overview: dict[str, Any] = {"generated_at": now_iso(), "index": None, "index_error": None}
-    try:
-        overview["index"] = sync_index(cfg)
-    except (sqlite3.Error, OSError, ValueError):
-        overview["index_error"] = "索引暂时无法刷新，以下数字可能不是最新，请稍后重试。"
+    overview["telemetry_health"] = telemetry_health(cfg)
+    overview["wechat_sync_health"] = read_wechat_sync_health(cfg)
     remaining = sum(1 for _ in iter_markdown_stats(repo / "inbox/backfill", recursive=False))
     processed = _count_processed_backfill(repo, cache=backfill_cache)
     total_backfill = remaining + processed
@@ -379,7 +436,12 @@ def build_overview(
     except (OSError, ValueError):
         pending_count = None
         overview["proposals_error"] = "待审提案暂时无法读取，数量未知，请稍后重试。"
-    with open_db(cfg) as conn:
+    with _overview_db(cfg) as conn:
+        try:
+            overview["index"] = _overview_index(conn, repo)
+        except (sqlite3.Error, OSError, ValueError):
+            overview["index_error"] = "索引暂时无法刷新，以下数字可能不是最新，请稍后重试。"
+
         def count(where: str) -> int:
             return int(conn.execute(f"SELECT COUNT(*) FROM documents WHERE {where}").fetchone()[0])
 

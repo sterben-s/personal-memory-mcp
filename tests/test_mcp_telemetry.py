@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
-from mcp import Client
+from mcp import Client, StdioServerParameters
 
 from personal_memory import cli
 from personal_memory.config import AppConfig
@@ -216,3 +220,223 @@ def test_empty_cli_leaves_memory_repo_and_index_untouched(tmp_path, capsys) -> N
     assert report["total_calls"] == 0 and report["recent_calls"] == []
     assert report["latency_ms"] == {"p50": 0.0, "p95": 0.0, "max": 0.0, "avg": 0.0}
     assert not repo.exists()
+
+
+def _wait_for_health(cfg: AppConfig, state: str, **expected) -> dict:
+    from personal_memory.mcp_server import telemetry
+
+    deadline = time.monotonic() + 12
+    while True:
+        health = telemetry.read_telemetry_health(cfg)
+        if health["state"] == state and all(health[key] == value for key, value in expected.items()):
+            return health
+        assert time.monotonic() < deadline, health
+        time.sleep(0.05)
+
+
+def _stdio(cfg: AppConfig) -> StdioServerParameters:
+    return StdioServerParameters(command=sys.executable, args=[
+        "-B", "-c", "import sys; from pathlib import Path; "
+        "from personal_memory.config import AppConfig; from personal_memory.mcp_server.server import run_stdio; "
+        "repo = Path(sys.argv[1]); run_stdio(AppConfig(memory_repo=repo, workspace_root=repo.parent))",
+        str(cfg.memory_repo),
+    ])
+
+
+def _disk_snapshot(directory: Path) -> dict:
+    return {path.relative_to(directory): (path.read_bytes(), path.stat().st_mtime_ns) if path.is_file() else None
+            for path in directory.rglob("*")}
+
+
+def test_health_uninitialized_for_missing_and_empty_database(memory_cfg: AppConfig) -> None:
+    from personal_memory.mcp_server import telemetry
+
+    expected = {
+        "state": "uninitialized", "loaded_version": "", "last_seen_at": "", "started_at": "",
+        "repo_fingerprint": hashlib.sha256(str(memory_cfg.memory_repo.resolve()).encode()).hexdigest()[:12],
+        "last_flush_at": "", "call_count": 0, "queued_count": 0, "dropped_count": 0, "error_count": 0,
+        "last_error_code": "",
+    }
+    assert telemetry.read_telemetry_health(memory_cfg) == expected
+    assert not memory_cfg.index_dir.exists()
+    with open_db(memory_cfg):
+        pass
+    before = _disk_snapshot(memory_cfg.memory_repo)
+    assert telemetry.read_telemetry_health(str(memory_cfg.db_path)) == expected
+    assert _disk_snapshot(memory_cfg.memory_repo) == before
+
+
+def test_health_does_not_echo_unrecognized_diagnostics(memory_cfg: AppConfig) -> None:
+    from personal_memory.mcp_server.telemetry import read_telemetry_health
+
+    secret = "fictional-sensitive-input"
+    memory_cfg.index_dir.mkdir()
+    memory_cfg.db_path.write_bytes(secret.encode())
+    (memory_cfg.index_dir / "telemetry-error.json").write_text(json.dumps({
+        "timestamp": datetime.now(CHINA_TZ).isoformat(), "last_error_code": secret, "dropped_count": 2,
+    }), encoding="utf-8")
+    before = _disk_snapshot(memory_cfg.memory_repo)
+    health = read_telemetry_health(memory_cfg)
+    assert health["state"] == "unknown" and health["last_error_code"] == ""
+    assert secret not in repr(health)
+    assert _disk_snapshot(memory_cfg.memory_repo) == before
+
+
+def test_stdio_starts_without_calls_and_records_only_valid_requests(memory_cfg: AppConfig) -> None:
+    async def check() -> None:
+        async with Client(_stdio(memory_cfg), mode="legacy") as client:
+            started = await asyncio.to_thread(_wait_for_health, memory_cfg, "started_no_calls", call_count=0)
+            assert started["loaded_version"] and started["started_at"]
+            assert started["last_seen_at"] == started["started_at"] and not started["last_flush_at"]
+            assert len((await client.list_tools()).tools) == 7
+            before = _disk_snapshot(memory_cfg.memory_repo)
+            rejected = await client.call_tool("memory_proposals", {"action": "approve", "query": "虚构敏感参数"})
+            assert rejected.is_error
+            await asyncio.sleep(0.6)  # 越过一轮批量刷盘窗口，捕获错误排队的副作用。
+            assert _disk_snapshot(memory_cfg.memory_repo) == before
+            assert (await asyncio.to_thread(_wait_for_health, memory_cfg, "started_no_calls")) == started
+            assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+            active = await asyncio.to_thread(_wait_for_health, memory_cfg, "active", call_count=1)
+            assert active["last_seen_at"] == active["last_flush_at"]
+            assert active["started_at"] == started["started_at"]
+            assert active["last_flush_at"] >= started["started_at"]
+
+    asyncio.run(check())
+    # 客户端退出后记录只表示最近见过的启动或刷盘。
+    previous = _wait_for_health(memory_cfg, "active", call_count=1)
+
+    async def restart() -> None:
+        async with Client(_stdio(memory_cfg), mode="legacy"):
+            restarted = await asyncio.to_thread(_wait_for_health, memory_cfg, "started_no_calls", call_count=1)
+            assert restarted["started_at"] > previous["last_flush_at"]
+            assert restarted["last_flush_at"] == previous["last_flush_at"]
+
+    asyncio.run(restart())
+
+
+def test_embedded_session_defers_telemetry_and_has_no_startup_record(memory_cfg: AppConfig) -> None:
+    async def check() -> None:
+        async with Client(create_server(memory_cfg), mode="legacy") as client:
+            assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+            assert not memory_cfg.index_dir.exists()
+
+    asyncio.run(check())
+    health = _wait_for_health(memory_cfg, "active", call_count=1)
+    assert health["started_at"] == "" and health["last_flush_at"]
+
+
+def test_concurrent_stdio_first_start_and_flush(memory_cfg: AppConfig) -> None:
+    async def check() -> None:
+        async def run_client() -> None:
+            async with Client(_stdio(memory_cfg), mode="legacy") as client:
+                assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+                health = await asyncio.to_thread(_wait_for_health, memory_cfg, "active", call_count=2)
+                assert health["started_at"] and health["error_count"] == 0
+
+        async with asyncio.TaskGroup() as tasks:
+            for _ in range(2):
+                tasks.create_task(run_client())
+
+    asyncio.run(check())
+
+
+def test_stdio_reports_long_write_lock_and_recovers(memory_cfg: AppConfig) -> None:
+    async def check() -> None:
+        async with Client(_stdio(memory_cfg), mode="legacy") as client:
+            await asyncio.to_thread(_wait_for_health, memory_cfg, "started_no_calls")
+            with subprocess.Popen(
+                [sys.executable, "-B", "-c", "import sqlite3, sys\n"
+                 "with sqlite3.connect(sys.argv[1]) as db:\n"
+                 "    db.execute('BEGIN IMMEDIATE')\n"
+                 "    print('locked', flush=True)\n"
+                 "    sys.stdin.read()", str(memory_cfg.db_path)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as locker:
+                try:
+                    assert locker.stdout.readline().strip() == "locked"
+                    start = time.monotonic()
+                    assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+                    assert time.monotonic() - start < 2
+                    failed = await asyncio.to_thread(
+                        _wait_for_health, memory_cfg, "flush_error", last_error_code="db_locked", dropped_count=1,
+                    )
+                    assert failed["error_count"] == 1
+                    marker = json.loads((memory_cfg.index_dir / "telemetry-error.json").read_text(encoding="utf-8"))
+                    assert set(marker) == {"timestamp", "last_error_code", "dropped_count"}
+                    assert marker["last_error_code"] == "db_locked"
+                finally:
+                    locker.stdin.close()
+                assert locker.wait(timeout=5) == 0
+            assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+            recovered = await asyncio.to_thread(_wait_for_health, memory_cfg, "active", call_count=1)
+            assert recovered["error_count"] == 1 and recovered["dropped_count"] == 1
+
+    asyncio.run(check())
+
+
+def test_health_reports_startup_io_error_without_echoing_exception(memory_cfg: AppConfig, capsys) -> None:
+    memory_cfg.index_dir.mkdir()
+    memory_cfg.db_path.mkdir()  # 跨平台稳定制造无法打开数据库的目录异常。
+
+    async def check() -> None:
+        async with Client(_stdio(memory_cfg), mode="legacy") as client:
+            health = await asyncio.to_thread(_wait_for_health, memory_cfg, "flush_error", last_error_code="io_error")
+            assert health["dropped_count"] == 0 and health["started_at"] == ""
+            marker = (memory_cfg.index_dir / "telemetry-error.json").read_text(encoding="utf-8")
+            assert set(json.loads(marker)) == {"timestamp", "last_error_code", "dropped_count"}
+            assert str(memory_cfg.memory_repo) not in repr(health) + marker
+            start = time.monotonic()
+            assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+            assert time.monotonic() - start < 2
+
+    asyncio.run(check())
+    assert capsys.readouterr() == ("", "")
+
+
+def test_queue_overflow_keeps_counts_per_repo(memory_cfg: AppConfig, tmp_path, monkeypatch) -> None:
+    from personal_memory.mcp_server import telemetry
+
+    monkeypatch.setattr(telemetry, "_MAX_PENDING", 2)
+    other_root = tmp_path / "other-fictional"
+    other_root.mkdir()
+    other = AppConfig(memory_repo=other_root, workspace_root=tmp_path)
+
+    async def check() -> None:
+        async with Client(create_server(memory_cfg), mode="legacy") as client:
+            for _ in range(5):
+                assert not (await client.call_tool("memory_proposals", {"action": "list"})).is_error
+
+    asyncio.run(check())
+    flooded = _wait_for_health(memory_cfg, "active", call_count=2, dropped_count=3, last_error_code="queue_full")
+    assert not asyncio.run(create_server(other).call_tool("memory_proposals", {"action": "list"})).is_error
+    normal = _wait_for_health(other, "active", call_count=1)
+    assert normal["dropped_count"] == 0 and normal["last_error_code"] == ""
+    for cfg, health in ((memory_cfg, flooded), (other, normal)):
+        assert health["repo_fingerprint"] == hashlib.sha256(str(cfg.memory_repo.resolve()).encode()).hexdigest()[:12]
+        assert str(cfg.memory_repo) not in repr(health)
+    assert normal["repo_fingerprint"] != flooded["repo_fingerprint"]
+
+
+def test_health_reads_committed_wal_without_touching_source_or_creating_shm(memory_cfg: AppConfig, tmp_path) -> None:
+    from personal_memory.mcp_server import telemetry
+
+    assert not asyncio.run(create_server(memory_cfg).call_tool("memory_proposals", {"action": "list"})).is_error
+    _wait_for_health(memory_cfg, "active", call_count=1)
+    # 用不含 -shm 的真实 DB+WAL 副本模拟意外退出，并留一个新调用仅在 WAL 内。
+    crash_db = tmp_path / "crash-copy" / ".index" / "memory.db"
+    crash_db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(memory_cfg.db_path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO mcp_telemetry (called_at, tool_name) VALUES ('', 'fictional-call')")
+        writer.commit()
+        for suffix in ("", "-wal"):
+            source = memory_cfg.db_path.with_name(memory_cfg.db_path.name + suffix)
+            crash_db.with_name(crash_db.name + suffix).write_bytes(source.read_bytes())
+        # 源 writer 仍在线，连同现有共享内存也应逐字节保持原样。
+        before = _disk_snapshot(memory_cfg.index_dir)
+        assert telemetry.read_telemetry_health(memory_cfg)["call_count"] == 2
+        assert _disk_snapshot(memory_cfg.index_dir) == before
+    before = _disk_snapshot(crash_db.parent)
+    assert not crash_db.with_name(crash_db.name + "-shm").exists()
+    assert telemetry.read_telemetry_health(crash_db)["call_count"] == 2
+    assert _disk_snapshot(crash_db.parent) == before

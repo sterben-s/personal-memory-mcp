@@ -6,6 +6,7 @@ import json
 import sys
 import time
 from contextlib import redirect_stdout, suppress
+from functools import partial
 from typing import Annotated, Any, Literal
 
 from mcp.server import MCPServer
@@ -14,7 +15,7 @@ from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnno
 
 from personal_memory.config import AppConfig
 from personal_memory.mcp_server import tools
-from personal_memory.mcp_server.telemetry import buffer_session_calls, record_tool_call
+from personal_memory.mcp_server.telemetry import TelemetryBuffer, buffer_session_calls, record_tool_call, start_telemetry
 from personal_memory.storage.repo import ProjectIdentityError
 
 ToolResponse = Annotated[CallToolResult, dict[str, Any]]
@@ -53,7 +54,7 @@ class _MemoryMCPServer(MCPServer):
                 lifespan = context.request_context.lifespan_context if context is not None else None
                 record_tool_call(
                     self._memory_cfg, tool_name=name, arguments=arguments, result=result,
-                    session=lifespan if isinstance(lifespan, list) else None,
+                    session=lifespan if isinstance(lifespan, TelemetryBuffer) else None,
                     latency_ms=(time.perf_counter() - start) * 1000,
                     is_error=result is None or (isinstance(result, CallToolResult) and result.is_error),
                 )
@@ -64,7 +65,7 @@ def create_server(cfg: AppConfig, *, stream_telemetry: bool = False) -> MCPServe
     server = _MemoryMCPServer(
         cfg,
         name="personal-memory",
-        lifespan=None if stream_telemetry else buffer_session_calls,
+        lifespan=None if stream_telemetry else partial(buffer_session_calls, cfg=cfg),
         instructions=(
             "跨客户端本地记忆服务。简单任务或已有足够背景时，直接处理，零次记忆查询。"
             '除编程和助手对话外，记忆库还可能包含已同步的微信工作交接（project="wechat-work"）'
@@ -183,6 +184,8 @@ def create_server(cfg: AppConfig, *, stream_telemetry: bool = False) -> MCPServe
         """只读列出待审提案。请用户在本地工作台人工编辑、批准或拒绝提案。"""
         return _tool_result(tools.memory_proposals(cfg, "list"))
 
+    if stream_telemetry:
+        start_telemetry(cfg)
     return server
 
 

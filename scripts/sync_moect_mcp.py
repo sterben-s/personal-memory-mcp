@@ -14,7 +14,7 @@ import logging
 import os
 import stat
 from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import StringIO
@@ -28,6 +28,7 @@ from personal_memory.config import AppConfig, load_config, validate_wechat_confi
 from personal_memory.entity_meta import safe_label
 from personal_memory.harvest.base import run_harvest
 from personal_memory.harvest.wechat import WeChatSource
+from personal_memory.harvest.wechat_sync_status import read_wechat_sync_health
 from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file
 from personal_memory.storage.repo import _archive_bucket, iter_markdown_stats
 
@@ -110,11 +111,26 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
-async def _call(session: ClientSession, tool: str, **arguments: Any) -> dict[str, Any]:
+class AuthRequired(SyncError):
+    """仅由明确的授权错误触发，空列表不表示未授权。"""
+
+
+def _requires_auth(error: object) -> bool:
+    text = str(error).casefold()
+    return any(marker in text for marker in (
+        "未授权", "需要授权", "请先授权", "授权已过期", "授权失效", "auth_required", "unauthorized",
+        "not authorized", "authorization required", "authentication required", "permission denied",
+    ))
+
+
+async def _call(session: ClientSession, tool: str, health: dict[str, Any], **arguments: Any) -> dict[str, Any]:
     result = await session.call_tool(tool, arguments=arguments)
-    if result.is_error:
-        raise SyncError("Moect MCP 工具调用失败。")
     data = result.structured_content
+    if result.is_error:
+        if _requires_auth(data) or any(_requires_auth(item.text) for item in result.content
+                                       if isinstance(item, types.TextContent)):
+            raise AuthRequired("请在 Moect 中确认 MCP 授权。")
+        raise SyncError("Moect MCP 工具调用失败。")
     if data is None:
         for item in result.content:
             if isinstance(item, types.TextContent):
@@ -122,14 +138,24 @@ async def _call(session: ClientSession, tool: str, **arguments: Any) -> dict[str
                 break
     if not isinstance(data, dict):
         raise SyncError("Moect MCP 响应格式无效。")
+    if data.get("authorized") is False or any(_requires_auth(data.get(k)) for k in ("error", "code", "status")):
+        raise AuthRequired("请在 Moect 中确认 MCP 授权。")
+    snapshot = data.get("snapshot_refreshed_at") or data.get("source_snapshot_refreshed_at")
+    if snapshot:
+        try:
+            health["source_snapshot_refreshed_at"] = _time(snapshot).isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass  # 非法的可选时间不能阻断已授权的同步。
     return data
 
 
-async def _conversations(session: ClientSession, whitelist: set[str]) -> AsyncIterator[dict[str, Any]]:
+async def _conversations(
+    session: ClientSession, whitelist: set[str], health: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
     offset = 0
     seen = set()
     while True:
-        page = await _call(session, "list_conversations", query="", offset=offset, limit=PAGE_SIZE)
+        page = await _call(session, "list_conversations", health, query="", offset=offset, limit=PAGE_SIZE)
         for chat in page["conversations"]:
             session_id = chat["session_id"]
             if session_id and session_id not in seen and _names([session_id, chat["name"]]) & whitelist:
@@ -145,18 +171,19 @@ async def _conversations(session: ClientSession, whitelist: set[str]) -> AsyncIt
 
 async def _messages(
     session: ClientSession, session_id: str, start: datetime, existing_ids: set[str], self_names: set[str],
-) -> tuple[list[dict[str, Any]], datetime]:
+    health: dict[str, Any],
+) -> tuple[list[dict[str, Any]], datetime | None]:
     arguments = dict(session_id=session_id, start=start.isoformat(), limit=PAGE_SIZE)
     seen_cursors = set()
-    latest_seen = start
+    latest_seen = None
     new = []
     while True:
-        page = await _call(session, "read_messages", **arguments)
+        page = await _call(session, "read_messages", health, **arguments)
         if page["session_id"] != session_id:
             raise SyncError("Moect MCP 返回了其他会话的消息。")
         for row in page["messages"]:
             timestamp = _time(row["time"])
-            latest_seen = max(latest_seen, timestamp)
+            latest_seen = max(latest_seen, timestamp) if latest_seen else timestamp
             message_id = row["message_id"]
             if row["kind"] != "text" or timestamp < start or message_id in existing_ids:
                 continue
@@ -179,8 +206,9 @@ async def _messages(
 
 async def _pull(
     executable: Path, folder: Path, args: argparse.Namespace, cfg: AppConfig, whitelist: set[str],
-    state: dict[str, Any], summary: dict[str, Any],
+    state: dict[str, Any], summary: dict[str, Any], health: dict[str, Any],
 ) -> None:
+    source_latest = None
     state_path = folder / ".sync_state.json"
     since = _time(args.since) if args.since else datetime.now(UTC) - timedelta(days=1)
     self_names = _names(cfg.harvest.wechat.self_names)
@@ -191,38 +219,57 @@ async def _pull(
         async with stdio_client(server, errlog=errlog) as (read, write):
             async with ClientSession(read, write, read_timeout_seconds=60) as session:
                 await session.initialize()
-                async for chat in _conversations(session, whitelist):
+                health["last_connected_at"] = datetime.now(UTC).isoformat()
+                async for chat in _conversations(session, whitelist, health):
                     summary["scanned"] += 1
                     session_id = chat["session_id"]
                     previous = sessions.get(session_id)
-                    start = _time(previous["last_synced_at"]) if previous else since
-                    if previous and _time(chat["last_message_at"]) <= start:
-                        continue
+                    # 游标只前进。即使会话列表时间没变，也要查同秒迟到的消息。
+                    watermark = _time(previous["last_synced_at"]) if previous else since
+                    initial = previous.get("initial_since") if previous else since.isoformat()
+                    start = watermark - timedelta(seconds=5) if previous else since
+                    if initial:
+                        start = max(start, _time(initial))
                     synced_ids = set(previous["last_message_ids"]) if previous else set()
-                    new, latest = await _messages(session, session_id, start, synced_ids, self_names)
+                    new, seen = await _messages(session, session_id, start, synced_ids, self_names, health)
+                    latest = max(watermark, seen) if seen else watermark
+                    listed = _time(chat["last_message_at"]) if chat.get("last_message_at") else None
+                    source_latest = max((t for t in (source_latest, listed, seen) if t), default=None)
+                    checkpoint_changed = not previous or latest > watermark or bool(new)
                     if new:
-                        summary["updated"] += 1
-                        summary["new_messages"] += len(new)
-                        if not args.dry_run:
-                            digest = sha256(session_id.encode("utf-8")).hexdigest()
-                            path = folder / f"session-{digest}.json"
-                            export = _read_json(path, {"messages": []})
-                            if "chat_info" in export and export["chat_info"]["talker_id"] != session_id:
-                                raise SyncError("导出文件的会话标识不匹配。")
-                            # 先记待收割，再写导出。中断后按快照里的消息 ID 去重并补收割。
-                            if not args.no_harvest and not state["harvest_pending"]:
+                        digest = sha256(session_id.encode("utf-8")).hexdigest()
+                        path = folder / f"session-{digest}.json"
+                        export = _read_json(path, {"messages": []})
+                        if "chat_info" in export and export["chat_info"]["talker_id"] != session_id:
+                            raise SyncError("导出文件的会话标识不匹配。")
+                        # 中断后导出文件可能领先游标，计数和落盘都按快照里的 ID 去重。
+                        saved_ids = {row["msg_id"] for row in export["messages"]}
+                        new = [row for row in new if row["msg_id"] not in saved_ids]
+                        if new and not args.dry_run:
+                            if not state["harvest_pending"]:
                                 state["harvest_pending"] = True
                                 _write_json(state_path, state)
-                            saved_ids = {row["msg_id"] for row in export["messages"]}
                             _write_json(path, dict(
                                 chat_info=dict(talker_id=session_id, nick_name=chat["name"], type=chat["category"]),
-                                messages=export["messages"] + [row for row in new if row["msg_id"] not in saved_ids],
+                                messages=export["messages"] + new,
                             ))
-                    if not args.dry_run and (not previous or latest > start or new):
-                        sessions[session_id] = dict(last_synced_at=latest.isoformat(), last_message_ids=sorted(synced_ids))
+                            health["last_new_message_at"] = datetime.now(UTC).isoformat()
+                        summary["updated"] += int(bool(new))
+                        summary["new_messages"] += len(new)
+                    if not args.dry_run and checkpoint_changed:
+                        sessions[session_id] = dict(last_synced_at=latest.isoformat(), initial_since=initial,
+                                                    last_message_ids=sorted(synced_ids))
                         changed = True
     if changed:
         _write_json(state_path, state)
+    if summary["scanned"]:
+        stamp = source_latest.isoformat() if source_latest else ""
+        if (not summary["new_messages"] and stamp == health["source_latest_message_at"]
+                and health["status"] in ("ok", "no_new")):
+            health["consecutive_unchanged_scans"] += 1
+        else:
+            health["consecutive_unchanged_scans"] = 0
+        health["source_latest_message_at"] = stamp
 
 
 def _known_projects(repo: Path, targets: set[str]) -> set[str]:
@@ -242,8 +289,7 @@ def _known_projects(repo: Path, targets: set[str]) -> set[str]:
     return known
 
 
-def _sync(args: argparse.Namespace, summary: dict[str, Any]) -> None:
-    cfg = load_config(args.config, args.repo)
+def _preflight(cfg: AppConfig, args: argparse.Namespace) -> Path:
     wechat = cfg.harvest.wechat
     issues = validate_wechat_config(wechat)
     if not issues and wechat.contact_projects:
@@ -252,27 +298,85 @@ def _sync(args: argparse.Namespace, summary: dict[str, Any]) -> None:
     errors = [f"{issue['code']} {issue['message']}" for issue in issues if issue["severity"] == "error"]
     if errors:
         raise SyncError("微信白名单配置校验失败。" + " ".join(dict.fromkeys(errors)))
+    if not args.moect_mcp:
+        raise SyncError("请提供 --moect-mcp 或设置 MOECT_MCP_EXE。")
+    executable = Path(args.moect_mcp).expanduser().absolute()
+    if not executable.is_file():
+        raise SyncError("找不到 Moect MCP 可执行文件。")
+    if args.since:
+        try:
+            _time(args.since)
+        except (ValueError, OverflowError, OSError):
+            raise SyncError("--since 必须为有效的 ISO 时间。") from None
+    return executable
+
+
+def _start_health(cfg: AppConfig) -> dict[str, Any]:
+    health = read_wechat_sync_health(cfg, include_launcher=False)
+    del health["state"], health["hint"]
+    health.update(last_attempt_at=datetime.now(UTC).isoformat(), source_snapshot_refreshed_at="", last_error_code="")
+    return health
+
+
+def _sync(args: argparse.Namespace, summary: dict[str, Any]) -> None:
+    cfg = load_config(args.config, args.repo)
+    wechat = cfg.harvest.wechat
     whitelist = _names(wechat.work_contacts) | _names(wechat.personal_contacts)
     if not wechat.enabled or not whitelist:
         summary["status"] = "skipped"
         return
     folder = _sync_dir(wechat.export_dir)
-    executable = Path(args.moect_mcp).expanduser().absolute()
-    if not executable.is_file():
-        raise SyncError("找不到 Moect MCP 可执行文件。")
     state_path = folder / ".sync_state.json"
-    with nullcontext() if args.dry_run else _sync_lock(folder):
-        state = _read_json(state_path, {"sessions": {}, "harvest_pending": False})
-        if not isinstance(state["sessions"], dict) or type(state["harvest_pending"]) is not bool:
-            raise SyncError("微信同步状态格式无效。")
-        asyncio.run(_pull(executable, folder, args, cfg, whitelist, state, summary))
-        if state["harvest_pending"] and not (args.dry_run or args.no_harvest):
-            report = run_harvest(cfg, sources=[WeChatSource()], backfill_days=14)
-            summary["harvested"] = report.get("written", 0)
-            if report["status"] != "success" or report.get("errors"):
-                raise SyncError("微信收割未完成，待下次重试。")
-            state["harvest_pending"] = False
-            _write_json(state_path, state)
+    with ExitStack() as stack:
+        try:
+            # 首次预检通过后才能建立锁和同步状态，预检失败只记录体检结果。
+            executable = None if folder.exists() else _preflight(cfg, args)
+            if not args.dry_run:
+                stack.enter_context(_sync_lock(folder))
+        except Exception:
+            if not args.dry_run:
+                # 无法安全写入时仍保留原始预检或取锁错误。
+                with suppress(OSError, SyncError):
+                    health_path = _sync_dir(wechat.export_dir) / ".sync_health.json"
+                    health = _start_health(cfg)
+                    health.update(status="config_error", last_error_code="config_error", consecutive_unchanged_scans=0)
+                    _write_json(health_path, health)
+            raise
+        health = _start_health(cfg)
+        status = "config_error"
+        state = None
+        try:
+            executable = executable or _preflight(cfg, args)
+            loaded = _read_json(state_path, {"sessions": {}, "harvest_pending": False})
+            if not isinstance(loaded.get("sessions"), dict) or type(loaded.get("harvest_pending")) is not bool:
+                raise SyncError("微信同步状态格式无效。")
+            state = loaded
+            status = "connect_error"
+            try:
+                asyncio.run(_pull(executable, folder, args, cfg, whitelist, state, summary, health))
+            except* AuthRequired:
+                # Stdio 客户端可能将工具错误封装在任务组中。
+                status = "auth_required"
+                raise SyncError("请在 Moect 中确认 MCP 授权。") from None
+            status = "ok" if summary["new_messages"] else "no_new"
+            if not summary["scanned"]:
+                status = "no_whitelist_match"
+            if state["harvest_pending"] and not (args.dry_run or args.no_harvest):
+                health["last_error_code"] = "harvest_failed"
+                report = run_harvest(cfg, sources=[WeChatSource()], backfill_days=14)
+                summary["harvested"] = report.get("written", 0)
+                if report["status"] != "success" or report.get("errors"):
+                    raise SyncError("微信收割未完成，待下次重试。")
+                _write_json(state_path, dict(state, harvest_pending=False))
+                state["harvest_pending"] = False
+                health.update(last_harvest_at=datetime.now(UTC).isoformat(), last_error_code="")
+        finally:
+            if not args.dry_run:
+                if status not in ("ok", "no_new"):
+                    health.update(last_error_code=status, consecutive_unchanged_scans=0)
+                if state is not None:
+                    health["pending_harvest"] = state["harvest_pending"]
+                _write_json(folder / ".sync_health.json", dict(health, status=status))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -290,13 +394,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # SDK 的诊断日志可能包含无效响应的原文，命令行仅输出固定提示和计数。
         logging.disable(logging.CRITICAL)
-        if not args.moect_mcp:
-            raise SyncError("请提供 --moect-mcp 或设置 MOECT_MCP_EXE。")
-        if args.since:
-            try:
-                _time(args.since)
-            except (ValueError, OverflowError, OSError):
-                raise SyncError("--since 必须为有效的 ISO 时间。") from None
         _sync(args, summary)
     except SyncError as exc:
         summary.update(status="error", error=str(exc))

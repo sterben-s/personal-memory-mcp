@@ -3233,6 +3233,61 @@
       hint ? el("p", { class: "embedding-hint" }, hint) : null);
   }
 
+  function telemetryHealthCard(health) {
+    const h = health || {};
+    const badgeMap = {
+      active: ["ok", "运行中"],
+      started_no_calls: ["ok", "已启动待调用"],
+      uninitialized: ["warn", "未初始化"],
+      flush_error: ["err", "写入异常"],
+    };
+    const [kind, label] = badgeMap[h.state] || ["warn", "未知"];
+    const calls = Number.isFinite(h.call_count) ? num(h.call_count) : "—";
+    const errDrop = `${num(h.error_count || 0)} / ${num(h.dropped_count || 0)}`;
+    const hint = h.state === "flush_error" || h.last_error_code
+      ? `最近错误码：${h.last_error_code || "unknown"}`
+      : h.state === "started_no_calls" ? "服务已就绪，尚无工具调用记录。"
+        : h.state === "uninitialized" ? "尚未检测到新版 MCP 启动记录。"
+          : !health ? "当前服务未提供黑匣子健康状态。" : null;
+
+    return el("section", { class: "embedding-health", "aria-labelledby": "telemetry-health-heading" },
+      el("div", { class: "embedding-head" },
+        el("h2", { class: "section-title", id: "telemetry-health-heading", text: "MCP 调用黑匣子" }),
+        stateTag(kind, label)),
+      el("dl", { class: "embedding-details" },
+        el("div", null, el("dt", { text: "加载版本" }), el("dd", { text: h.loaded_version || "—" })),
+        el("div", null, el("dt", { text: "最近见过" }), el("dd", { text: h.last_seen_at ? stamp(h.last_seen_at) : "—" })),
+        el("div", null, el("dt", { text: "累计记录" }), el("dd", { text: calls })),
+        el("div", null, el("dt", { text: "异常 / 丢弃" }), el("dd", { text: errDrop }))),
+      hint ? el("p", { class: "embedding-hint" }, hint) : null);
+  }
+
+  function wechatSyncHealthCard(sync) {
+    const s = sync || {};
+    const badgeMap = {
+      ok: ["ok", "正常"],
+      stale_hint: ["warn", "建议刷新"],
+      pending_harvest: ["warn", "待收割"],
+      disabled: ["warn", "未开启"],
+      never_run: ["warn", "未运行"],
+      auth_required: ["err", "需重新授权"],
+      no_whitelist_match: ["warn", "无名单命中"],
+      error: ["err", "同步异常"],
+    };
+    const [kind, label] = badgeMap[s.state] || ["warn", "未知"];
+    const hint = s.hint || (s.last_error_code ? `最近错误码：${s.last_error_code}` : !sync ? "当前服务未提供微信同步状态。" : null);
+
+    return el("section", { class: "embedding-health", "aria-labelledby": "wechat-sync-health-heading" },
+      el("div", { class: "embedding-head" },
+        el("h2", { class: "section-title", id: "wechat-sync-health-heading", text: "微信同步新鲜度" }),
+        stateTag(kind, label)),
+      el("dl", { class: "embedding-details" },
+        el("div", null, el("dt", { text: "最近连接" }), el("dd", { text: s.last_connected_at ? stamp(s.last_connected_at) : "—" })),
+        el("div", null, el("dt", { text: "源端最新消息" }), el("dd", { text: s.source_latest_message_at ? stamp(s.source_latest_message_at) : "—" })),
+        el("div", null, el("dt", { text: "上次拉到新消息" }), el("dd", { text: s.last_new_message_at ? stamp(s.last_new_message_at) : "—" }))),
+      hint ? el("p", { class: "embedding-hint" }, hint) : null);
+  }
+
   function renderHealth() {
     const box = $("#health-reader");
     const ov = state.overview;
@@ -3269,6 +3324,8 @@
           el("span", { class: "stat-sub", text: proposalsError() || (pendingProposals().length ? "前往提案静室审阅" : "已清零") }))),
 
       embeddingHealth(ov.embedding),
+      telemetryHealthCard(ov.telemetry_health),
+      wechatSyncHealthCard(ov.wechat_sync_health),
 
       el("h2", { class: "section-title", text: "历史倒序回溯" }),
       el("div", { class: "progress-row" },

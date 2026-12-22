@@ -421,6 +421,64 @@ def test_overview_counts_harvest_dream_and_backfill_progress(repo_cfg: AppConfig
     assert [item["title"] for item in overview["projects"]] == ["演示项目"]
 
 
+def test_overview_exposes_only_sanitized_health_without_updating_index(repo_cfg, tmp_path, monkeypatch):
+    from personal_memory.mcp_server import telemetry
+
+    export = tmp_path / "fixture-exports"
+    repo_cfg.harvest.wechat.enabled = True
+    repo_cfg.harvest.wechat.export_dir = export
+    file = export / "moect-mcp-sync" / ".sync_health.json"
+    atomic_write_text(file, json.dumps({
+        "status": "no_new", "pending_harvest": True, "path": str(tmp_path), "last_error_code": str(tmp_path),
+        "source_latest_message_at": "2026-01-02T04:05:06+00:00", "contact": "虚构私密标记",
+    }))
+    upsert_project_note(repo_cfg.memory_repo, "fixture", "新增演示卡", "仅在内存中更新概览")
+    monkeypatch.setattr(telemetry, "read_telemetry_health", lambda cfg: {
+        "state": "active", "loaded_version": "1.2.3", "call_count": 4, "path": str(tmp_path),
+        "repo_fingerprint": "0123456789ab", "query": "虚构私密标记",
+    }, raising=False)
+
+    def files():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = files()
+    with LiveServer(repo_cfg) as server:
+        overview = server.get("/api/overview")["overview"]
+        assert overview["project_total"] == 2
+        box = overview["telemetry_health"]
+        assert box["state"] == "active" and box["call_count"] == 4 and box["loaded_version"] == "1.2.3"
+        wechat = overview["wechat_sync_health"]
+        assert wechat["state"] == "pending_harvest" and wechat["source_snapshot_refreshed_at"] == ""
+        assert wechat["source_latest_message_at"] == "2026-01-02T04:05:06+00:00"
+        for marker in (tmp_path.name, "虚构私密标记"):
+            assert marker not in str((box, wechat))
+        monkeypatch.delattr(telemetry, "read_telemetry_health")
+        fallback = server.get("/api/overview")["overview"]["telemetry_health"]
+        assert fallback == dict(state="unknown", loaded_version="", last_seen_at="", started_at="",
+                                repo_fingerprint="", last_flush_at="", call_count=0, queued_count=0,
+                                dropped_count=0, error_count=0, last_error_code="")
+    assert files() == before
+
+
+def test_cli_health_reports_missing_telemetry_and_quiet_wechat(repo_cfg, monkeypatch, capsys):
+    from personal_memory import cli
+    from personal_memory.mcp_server import telemetry
+
+    monkeypatch.setattr(cli, "load_config", lambda *args, **kwargs: repo_cfg)
+    monkeypatch.delattr(telemetry, "read_telemetry_health", raising=False)
+    args = ["--repo", str(repo_cfg.memory_repo)]
+    assert cli.main([*args, "doctor"]) == 0
+    text = capsys.readouterr().out
+    assert "黑匣子" in text and "未知" in text and "微信同步" in text
+    monkeypatch.setattr(telemetry, "read_telemetry_health", lambda cfg: {
+        "state": "started_no_calls", "loaded_version": "1.2.3", "repo_fingerprint": "0123456789ab",
+    }, raising=False)
+    assert cli.main([*args, "telemetry"]) == 0
+    text = capsys.readouterr().out
+    assert text.startswith("黑匣子") and "已启动无调用" in text and "1.2.3" in text and "0123456789ab" in text
+    assert str(repo_cfg.memory_repo) not in text
+
+
 def test_overview_project_total_and_unavailable_proposals(repo_cfg: AppConfig, monkeypatch: pytest.MonkeyPatch) -> None:
     for i in range(13):
         upsert_project_note(repo_cfg.memory_repo, f"demo-{i}", f"项目{i}", "近期进展")
@@ -480,6 +538,9 @@ def test_overview_on_empty_repo_reports_zeros_without_error(tmp_path: Path) -> N
     }
     assert overview["backfill"]["done_ratio"] is None
     assert overview["dream_runs"] == [] and overview["harvest"] == [] and overview["core"] == []
+    assert overview["wechat_sync_health"]["state"] == "disabled"
+    assert overview["telemetry_health"]["state"] in ("uninitialized", "unknown")
+    assert not cfg.memory_repo.exists()
 
 
 def test_overview_survives_unreadable_proposal_directory(tmp_path: Path) -> None:

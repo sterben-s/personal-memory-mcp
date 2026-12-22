@@ -135,6 +135,46 @@ def _show_search(cfg: AppConfig, args: argparse.Namespace) -> None:
         print("响应已按配置预算截断。")
 
 
+def telemetry_health(cfg: AppConfig) -> dict:
+    """CLI 与工作台共用只读摘要，兼容尚未提供健康查询的版本。"""
+    fields = dict(state="unknown", loaded_version="", last_seen_at="", started_at="", repo_fingerprint="",
+                  last_flush_at="", call_count=0, queued_count=0, dropped_count=0, error_count=0, last_error_code="")
+    try:
+        from personal_memory.mcp_server.telemetry import read_telemetry_health
+
+        result = read_telemetry_health(cfg)
+        return {key: result.get(key, default) for key, default in fields.items()}
+    except (ImportError, OSError, sqlite3.Error, RuntimeError, ValueError, TypeError, AttributeError):
+        return fields
+
+
+def _print_telemetry_health(cfg: AppConfig) -> None:
+    health = telemetry_health(cfg)
+    label = {"uninitialized": "未初始化", "started_no_calls": "已启动无调用", "active": "活跃",
+             "flush_error": "刷新异常"}.get(health["state"], "未知")
+    print(f"黑匣子健康状态 · {label} · 加载版本 {health['loaded_version'] or '未知'} · "
+          f"最近见过 {health['last_seen_at'] or '未知'} · 仓指纹 {health['repo_fingerprint'] or '未知'}")
+    print(f"  启动 {health['started_at'] or '未知'} · 最近刷新 {health['last_flush_at'] or '未知'} · "
+          f"排队 {health['queued_count']} · 丢弃 {health['dropped_count']} · 错误 {health['error_count']}"
+          + (f"（{health['last_error_code']}）" if health['last_error_code'] else ""))
+
+
+def _print_wechat_health(cfg: AppConfig) -> None:
+    from personal_memory.harvest.wechat_sync_status import read_wechat_sync_health
+
+    health = read_wechat_sync_health(cfg)
+    label = {"disabled": "未启用", "never_run": "暂无运行记录", "ok": "正常", "stale_hint": "新鲜度提示",
+             "pending_harvest": "待收割", "auth_required": "待授权", "no_whitelist_match": "名单未匹配",
+             "error": "异常"}[health["state"]]
+    print(f"微信同步 · {label}" + (f" · {health['hint']}" if health["hint"] else ""))
+    if health["last_attempt_at"]:
+        print(f"  尝试 {health['last_attempt_at']} · 连接 {health['last_connected_at'] or '未知'} · "
+              f"源端最新消息 {health['source_latest_message_at'] or '未知'} · "
+              f"快照刷新 {health['source_snapshot_refreshed_at'] or '未知'}")
+        print(f"  最近拉到新增 {health['last_new_message_at'] or '未知'} · 收割 {health['last_harvest_at'] or '未知'} · "
+              f"待收割 {'是' if health['pending_harvest'] else '否'}")
+
+
 def _show_telemetry(cfg: AppConfig, args: argparse.Namespace) -> int:
     """打印本地观测报告。"""
     from personal_memory.mcp_server.telemetry import summarize_telemetry
@@ -143,6 +183,7 @@ def _show_telemetry(cfg: AppConfig, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
         return 0
+    _print_telemetry_health(cfg)
     print(f"MCP 调用体检 · 最近 {report['days']} 天（北京时间）")
     print(f"调用 {report['total_calls']} 次 · 错误 {report['error_calls']} 次 · "
           f"预算截断 {report['budget_truncated_count']} 次")
@@ -237,9 +278,9 @@ def _doctor(args: argparse.Namespace) -> int:
 
     config, specified = _config_path(args)
     if config.is_file():
-        print(f"配置文件 · {config.resolve()}")
+        print("配置文件 · 存在")
     else:
-        print(f"配置文件 · {config.resolve()} 缺失，使用内置配置")
+        print("配置文件 · 缺失，使用内置配置")
         healthy = healthy and not specified
     try:
         cfg = load_config(args.config, args.repo)
@@ -251,10 +292,12 @@ def _doctor(args: argparse.Namespace) -> int:
     if not configured and key_file.is_file():
         configured = key_file.stat().st_size > 0
     print(f"做梦 API 密钥 · {'已配置' if configured else '未配置'}")
+    _print_telemetry_health(cfg)
+    _print_wechat_health(cfg)
     if not cfg.memory_repo.is_dir():
-        print(f"数据仓 · {cfg.memory_repo.resolve()} 缺失")
+        print("数据仓 · 缺失")
         return 1
-    print(f"数据仓 · {cfg.memory_repo.resolve()} 存在")
+    print("数据仓 · 存在")
     if "PyYAML" not in dependencies:
         print("索引 · 缺少 PyYAML，无法检查 Markdown 一致性。")
         return 1
