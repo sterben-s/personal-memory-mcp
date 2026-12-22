@@ -15,7 +15,7 @@ from hashlib import sha256
 from html.parser import HTMLParser
 from io import StringIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, AbstractSet, Any, Literal, Protocol
 
 from personal_memory.entity_meta import safe_label
 from personal_memory.harvest.base import HarvestBatch, HarvestCursor, HarvestTurn, _event_digest, has_decision_signal
@@ -23,13 +23,19 @@ from personal_memory.wechat_privacy import _redact_numbers, _valid_bank_card, cl
 from personal_memory.models import CHINA_TZ
 
 if TYPE_CHECKING:
-    from personal_memory.config import AppConfig
+    from personal_memory.config import AppConfig, WeChatHarvestConfig
 
 _SUFFIXES = {".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm"}
 _MOECT_CHUNK = re.compile(r"c[0-9]+\.js", re.IGNORECASE | re.ASCII)
 _MOECT_ASSIGNMENT = re.compile(r"\s*window\.__wxChunk\s*=\s*")
 _MOECT_SIDECARS = {"index.html", "resource-report.jsonl", "builtin-faces.js"}
 _MOECT_GENERIC_TITLES = {"聊天记录", "微信聊天记录", "chat history", "wechat", "moect", "index"}
+# 跳过脚本注释和字面字符串；只解码固定声明，不执行脚本。
+_MOECT_SCRIPT_TOKEN = re.compile(
+    r"//[^\r\n]*|/\*.*?(?:\*/|\Z)|"
+    r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|"
+    r"(?P<manifest>\bconst\s+manifest\s*=\s*)(?=\{)", re.DOTALL,
+)
 _SELF_NAMES = {"我", "自己", "me", "self"}
 _TALKER_IDS = ("talker_id", "room_id", "group_id", "groupId", "chat_id")
 _TALKER_NAMES = ("contact", "talker", "chat_name", "room_name")
@@ -132,25 +138,37 @@ class _Message:
     member_names: Mapping[str, str] = field(default_factory=dict)
     chatlab: bool = False
     path_name: bool = False
+    declared_header: _Contact | None = None
 
 
 def _casefold_fields(row: dict) -> dict:
     return {key.strip().casefold(): value for key, value in row.items() if isinstance(key, str)}
 
 
-def _json_messages(data: object, header: _Message | None = None) -> Iterator[_Message]:
+def _json_messages(
+    data: object, header: _Message | None = None, *, include_headers: bool = False,
+) -> Iterator[_Message]:
     if isinstance(data, list):
         for row in data:
             if isinstance(row, dict):
-                yield from _json_messages(row, header)
+                yield from _json_messages(row, header, include_headers=include_headers)
         return
     if not isinstance(data, dict):
         return
     row = _casefold_fields(data)
     if isinstance(row.get("messages"), list):
-        yield from _json_messages(row["messages"], _json_header(row))
+        header = _json_header(row)
+        messages = _json_messages(row["messages"], header, include_headers=include_headers)
+        first = next(messages, None)
+        if first is not None:
+            yield first
+            yield from messages
+        elif include_headers:
+            yield header
     elif not _is_json_header(row):
         yield _message(row, header)
+    elif include_headers:
+        yield _json_header(row)
 
 
 def _is_json_header(row: Mapping) -> bool:
@@ -180,20 +198,27 @@ def _message(row: Mapping, header: _Message | None = None) -> _Message:
     if header is None:
         return _Message(row, _Contact.from_row(row))
     contact = header.contact.for_message(row) if header.contact is not None else None
-    return _Message(row, contact, header.member_names, header.chatlab)
+    return _Message(row, contact, header.member_names, header.chatlab, declared_header=header.contact)
 
 
-def _jsonl_messages(text: str) -> Iterator[_Message]:
+def _jsonl_messages(text: str, *, include_headers: bool = False) -> Iterator[_Message]:
     header = None
+    header_used = False
     for line in text.split("\n"):
         try:
             data = json.loads(line)
         except (ValueError, RecursionError):
             continue
         if isinstance(data, dict) and _is_json_header(row := _casefold_fields(data)) and "messages" not in row:
-            header = _json_header(row)
+            if include_headers and header is not None and not header_used:
+                yield header
+            header, header_used = _json_header(row), False
         else:
-            yield from _json_messages(data, header)
+            for message in _json_messages(data, header, include_headers=include_headers):
+                header_used |= header is not None and message.declared_header is header.contact
+                yield message
+    if include_headers and header is not None and not header_used:
+        yield header
 
 
 def _local_timestamp(value: object) -> str:
@@ -330,7 +355,7 @@ class _HtmlExport(HTMLParser):
                         text = "".join(self._parts.get("body", ())).strip()
                     if text:
                         self._record.setdefault(name, text)
-                self.messages.append(_Message(self._record, contact.for_message(self._record)))
+                self.messages.append(_Message(self._record, contact.for_message(self._record), declared_header=contact))
                 self._record = None
                 return
         if tag in _HTML_BREAK:
@@ -347,45 +372,86 @@ class _HtmlExport(HTMLParser):
                 return
 
 
-class _HtmlTitle(HTMLParser):
-    """只提取已闭合的首个标题，不处理脚本或外部资源。"""
+def _moect_manifest(script: str) -> Iterator[_Contact]:
+    decoder = json.JSONDecoder()
+    for token in _MOECT_SCRIPT_TOKEN.finditer(script):
+        if token.lastgroup != "manifest":
+            continue
+        try:
+            data, end = decoder.raw_decode(script, token.end())
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict) or data.get("application") != "Moect":
+            continue
+        if script[end:].lstrip()[:1] not in ("", ";", "}"):
+            continue
+        session, name = data.get("session"), data.get("name")
+        if isinstance(session, str) and session.strip() and isinstance(name, str) and name.strip():
+            yield _Contact((session.strip(),), (name.strip(),))
+
+
+class _MoectIndex(HTMLParser):
+    """只读提取标题和内联脚本的 Moect JSON 声明，不加载外部资源。"""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.title: str | None = None
-        self._parts: list[str] | None = None
+        self.manifests: set[_Contact] = set()
+        self._title_parts: list[str] | None = None
+        self._inline_script = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "title" and self.title is None and self._parts is None:
-            self._parts = []
+        if tag == "title" and self.title is None and self._title_parts is None:
+            self._title_parts = []
+        elif tag == "script":
+            self._inline_script = "src" not in dict(attrs)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "title" and self._parts is not None:
-            self.title = "".join(self._parts).strip()
-            self._parts = None
+        if tag == "title" and self._title_parts is not None:
+            self.title = "".join(self._title_parts).strip()
+            self._title_parts = None
+        elif tag == "script":
+            self._inline_script = False
 
     def handle_data(self, data: str) -> None:
-        if self._parts is not None:
-            self._parts.append(data)
+        if self._inline_script:
+            self.manifests.update(_moect_manifest(data))
+        elif self._title_parts is not None:
+            self._title_parts.append(data)
 
 
-def _moect_contact_name(directory: Path, root: Path) -> str:
+@dataclass(frozen=True, slots=True)
+class _MoectPage:
+    title: str = ""
+    manifest: _Contact | None = None
+
+
+def _moect_index(directory: Path, root: Path) -> _MoectPage:
     expected = directory / "index.html"
     index = _within_root(expected, root)
-    # 不借用其他会话目录的标题；只读标题通常所在的文件头。
+    # 不借用其他会话目录的声明或标题。
     if index is not None and index == expected and index.is_file():
         try:
             with index.open(encoding="utf-8-sig") as stream:
-                parser = _HtmlTitle()
-                parser.feed(stream.read(64 * 1024))
-            if parser.title and parser.title.casefold() not in _MOECT_GENERIC_TITLES:
-                return parser.title
-        except (OSError, UnicodeError):
+                parser = _MoectIndex()
+                while block := stream.read(64 * 1024):
+                    parser.feed(block)
+                parser.close()
+            title = parser.title or ""
+            if title.casefold() in _MOECT_GENERIC_TITLES:
+                title = ""
+            manifest = next(iter(parser.manifests)) if len(parser.manifests) == 1 else None
+            return _MoectPage(title, manifest)
+        except (OSError, ValueError, RecursionError):
             pass
-    return ""
+    return _MoectPage()
 
 
-def _moect_messages(text: str, directory: Path, root: Path) -> Iterator[_Message]:
+def _moect_folder_name(directory: Path) -> str:
+    return re.sub(r"^[0-9]+\s+", "", directory.name).strip()
+
+
+def _moect_messages(text: str, directory: Path, page: _MoectPage, *, include_headers: bool) -> Iterator[_Message]:
     prefix = _MOECT_ASSIGNMENT.match(text)
     if prefix is None:
         raise ValueError("微信归档分片缺少固定数据声明。")
@@ -393,8 +459,9 @@ def _moect_messages(text: str, directory: Path, root: Path) -> Iterator[_Message
     records = json.loads(text[prefix.end():].rstrip().removesuffix(";"))
     if not isinstance(records, list):
         raise ValueError("微信归档分片必须包含消息数组。")
-    title = _moect_contact_name(directory, root)
-    name = title or re.sub(r"^[0-9]+\s+", "", directory.name).strip()
+    name = page.title or _moect_folder_name(directory)
+    if include_headers and page.manifest and not any(isinstance(item, dict) for item in records):
+        yield _Message({}, page.manifest)
     for item in records:
         if not isinstance(item, dict):
             continue
@@ -404,11 +471,21 @@ def _moect_messages(text: str, directory: Path, root: Path) -> Iterator[_Message
         row["timestamp"] = _local_timestamp(row.get("create_time")) or row.get("time_str")
         row["sender_id"] = row.get("sender_wxid")
         session = _text(row.get("session"))
-        yield _Message(row, _Contact(ids=(session,) if session else (), names=(name,) if name else ()),
-                       path_name=not title)
+        if page.manifest:
+            if session and session.casefold() != page.manifest.identity():
+                # 后续冲突预览复用常规头部/行身份分歧分支；收割不得使用该分片。
+                row["talker_id"] = session
+                yield _Message(row, None, declared_header=page.manifest)
+            else:
+                yield _Message(row, page.manifest, declared_header=page.manifest)
+        else:
+            yield _Message(row, _Contact(ids=(session,) if session else (), names=(name,) if name else ()),
+                           path_name=not page.title)
 
 
-def _read_messages(data: bytes, path: Path, root: Path) -> Iterable[_Message]:
+def _read_messages(
+    data: bytes, path: Path, root: Path, *, include_headers: bool = False, moect_page: _MoectPage | None = None,
+) -> Iterable[_Message]:
     suffix = path.suffix.casefold()
     try:
         text = data.decode("utf-8-sig")
@@ -417,11 +494,12 @@ def _read_messages(data: bytes, path: Path, root: Path) -> Iterable[_Message]:
             raise
         text = data.decode("gb18030")
     if suffix == ".js":
-        return _moect_messages(text, path.parent, root)
+        return _moect_messages(text, path.parent, moect_page or _moect_index(path.parent, root),
+                               include_headers=include_headers)
     if suffix == ".json":
-        return _json_messages(json.loads(text))
+        return _json_messages(json.loads(text), include_headers=include_headers)
     if suffix == ".jsonl":
-        return _jsonl_messages(text)
+        return _jsonl_messages(text, include_headers=include_headers)
     if suffix == ".csv":
         return (_message(_casefold_fields(row)) for row in csv.DictReader(StringIO(text, newline=""), strict=True))
     if suffix in {".html", ".htm"}:
@@ -605,6 +683,209 @@ def _scope(contact: _Contact, config: _Config, work: set[str], personal: set[str
     return 'work_aggregate' if config.work_project == project == 'wechat-work' else 'unknown'
 
 
+def _session_id(contact: _Contact) -> str:
+    return "wechat-" + sha256(contact.identity().encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+
+
+def _fallback_contact(path: Path, whitelist: set[str]) -> _Contact:
+    for candidate in (path.stem, path.parent.name):
+        if candidate.strip().casefold() in whitelist:
+            return _Contact(names=(candidate,))
+    return _Contact()
+
+
+def _identity_observations(
+    path: Path, root: Path, whitelist: set[str], *, moect_page: _MoectPage | None = None,
+) -> Iterator[tuple[_Contact, _Contact, str]]:
+    """依次返回用于计算会话 ID 的身份、可信声明和冲突原因。"""
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        data = stream.read(before.st_size)
+        after = os.fstat(stream.fileno())
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError("微信导出文件正在更新。")
+
+    saw_message = has_metadata = False
+    for message in _read_messages(data, path, root, include_headers=True, moect_page=moect_page) if data else ():
+        saw_message = True
+        contact = message.contact
+        if contact == _Contact():
+            continue
+        has_metadata = True
+        header = message.declared_header
+        row_contact = _Contact.from_row(message.row) if header else _Contact()
+        if contact is None:
+            for declared in (header, row_contact):
+                if declared and declared.aliases:
+                    yield declared, declared, "conflicting_export_identity"
+            continue
+        declared = _Contact(contact.ids) if message.path_name else contact
+        reason = ""
+        if header:
+            header_ids, row_ids = _keys(header.ids), _keys(row_contact.ids)
+            header_names = _keys(header.names) - header_ids
+            row_names = _keys(row_contact.names) - (header_ids | row_ids)
+            if ((header_ids and row_ids and not row_ids <= header_ids)
+                    or (header_names and row_names and not row_names <= header_names)):
+                reason = "conflicting_export_identity"
+        yield contact, declared, reason
+    if saw_message and not has_metadata and (fallback := _fallback_contact(path, whitelist)).aliases:
+        yield fallback, _Contact(), ""
+
+
+@dataclass(slots=True)
+class _PreviewIdentity:
+    aliases: set[str] = field(default_factory=set)
+    alias_groups: set[frozenset[str]] = field(default_factory=set)
+    identity_kinds: set[str] = field(default_factory=set)
+    name_keys: set[str] = field(default_factory=set)
+    conversation_name: str = ""
+    sources: set[Path] = field(default_factory=set)
+    conflict_reason: str = ""
+
+    def observe(self, declared: _Contact, reason: str, path: Path) -> None:
+        ids = _keys(declared.ids)
+        names = _keys(declared.names) - ids
+        aliases = ids | names
+        self.aliases.update(aliases)
+        self.alias_groups.add(frozenset(aliases))
+        self.identity_kinds.add("id" if ids else ("name" if names else "path"))
+        self.sources.add(path)
+        if reason or len(ids) > 1:
+            self.conflict_reason = "conflicting_export_identity"
+        elif names and self.name_keys and names != self.name_keys and not self.conflict_reason:
+            self.conflict_reason = "conflicting_conversation_names"
+        if names and not self.name_keys:
+            self.name_keys = names
+            self.conversation_name = next((label for name in declared.names if name.casefold() in names
+                                           and (label := safe_label(name, kind="conversation"))), "")
+
+
+def _preview_route(
+    aliases: AbstractSet[str], wcfg: WeChatHarvestConfig, work: set[str], personal: set[str],
+    bindings: dict[str, set[str]],
+) -> tuple[str, str, str]:
+    is_work, is_personal = bool(aliases & work), bool(aliases & personal)
+    work_project, personal_project = wcfg.work_project.strip(), wcfg.personal_project.strip()
+    matched_bindings = aliases & bindings.keys()
+    if is_work and is_personal:
+        return "unknown", "", "duplicate_across_lists"
+    if matched_bindings:
+        if is_personal:
+            return "unknown", "", "personal_bound_to_project"
+        if not matched_bindings <= work:
+            return "unknown", "", "contact_project_not_whitelisted"
+        projects = set().union(*(bindings[key] for key in matched_bindings))
+        if len(projects) != 1:
+            return "unknown", "", "conflicting_contact_projects"
+        project = projects.pop()
+        if project in {"", "wechat-work", "wechat-personal", work_project, personal_project}:
+            return "unknown", "", "contact_project_reserved"
+        if not safe_label(project, kind="project"):
+            return "unknown", "", "invalid_project"
+        return "work_direct", project, ""
+    if not (is_work or is_personal):
+        return "unknown", "", ""
+    project = work_project if is_work else personal_project
+    if (work_project == personal_project or (is_work and wcfg.work_project != "wechat-work")
+            or (is_personal and project == "wechat-work") or not safe_label(project, kind="project")):
+        return "unknown", "", "conflicting_scope_projects"
+    return ("work_aggregate" if is_work else "personal"), project, ""
+
+
+def _bridge_moect_legacy_ids(
+    sessions: dict[str, dict[str, Any]], identities: dict[str, _PreviewIdentity],
+    claims: dict[str, dict[str, set[Path]]],
+) -> None:
+    """历史名称散列不能覆盖独立声明，也不能在多个正式会话间共享。"""
+    # 先隔离所有撞车 ID，再决定其余桥接，避免遍历顺序影响授权。
+    for legacy, owners in sorted(claims.items()):
+        if len(owners) == 1 and (legacy not in sessions or legacy in owners):
+            continue
+        sources = set().union(*owners.values())
+        if legacy in identities:
+            sources.update(identities[legacy].sources)
+        matched = any(not sessions[sid]["unmatched"] for sid in owners.keys() | ({legacy} & sessions.keys()))
+        sessions[legacy] = dict(session_id=legacy, scope="unknown", project="", conversation_name="",
+                                source_count=len(sources), conflict=True, conflict_reason="legacy_session_id_collision",
+                                unmatched=not matched)
+    for legacy, owners in sorted(claims.items()):
+        if legacy in sessions:
+            continue
+        canonical, sources = next(iter(owners.items()))
+        row = sessions[canonical]
+        if not row["conflict"]:
+            sessions[legacy] = dict(row, session_id=legacy, canonical_session_id=canonical, source_count=len(sources))
+
+
+def scan_export_identities(wcfg: WeChatHarvestConfig) -> dict[str, Any]:
+    """只读预览会话。安全桥接的历史 ID 额外标注 canonical_session_id。"""
+    root = _export_root(wcfg.export_dir) if wcfg.export_dir else None
+    if root is None:
+        return {"sessions": {}, "conflicts": [], "unmatched_count": 0, "scanned_files": 0}
+    work, personal = _keys(wcfg.work_contacts), _keys(wcfg.personal_contacts)
+    whitelist = work | personal
+    identities: dict[str, _PreviewIdentity] = {}
+    pages: dict[Path, _MoectPage] = {}
+    legacy_claims: dict[str, dict[str, set[Path]]] = {}
+    try:
+        paths = _discover(root)
+        for path in paths:
+            page = None
+            if _is_moect_chunk(path):
+                if path.parent not in pages:
+                    pages[path.parent] = _moect_index(path.parent, root)
+                page = pages[path.parent]
+            official = _session_id(page.manifest) if page and page.manifest else ""
+            for contact, declared, reason in _identity_observations(path, root, whitelist, moect_page=page):
+                sid = _session_id(contact)
+                if sid not in identities:
+                    identities[sid] = _PreviewIdentity()
+                identities[sid].observe(declared, reason, path)
+            if page and page.manifest and official in identities and path in identities[official].sources:
+                # 旧目录名只参与 ID 回查，绝不参与白名单匹配。
+                for name in (*page.manifest.names, _moect_folder_name(path.parent)):
+                    if name:
+                        legacy = _session_id(_Contact(names=(name,)))
+                        legacy_claims.setdefault(legacy, {}).setdefault(official, set()).add(path)
+    except (OSError, ValueError, csv.Error, RecursionError):
+        raise ValueError("无法完整读取微信导出，未生成身份预览。") from None
+
+    bindings: dict[str, set[str]] = {}
+    for alias, project in wcfg.contact_projects.items():
+        bindings.setdefault(alias.strip().casefold(), set()).add(project.strip())
+    owners: dict[str, set[str]] = {}
+    for sid, identity in identities.items():
+        for alias in identity.aliases:
+            owners.setdefault(alias, set()).add(sid)
+    sessions = {}
+    for sid, identity in sorted(identities.items()):
+        scope, project, route_conflict = _preview_route(identity.aliases, wcfg, work, personal, bindings)
+        reason = route_conflict or identity.conflict_reason
+        if not reason and len(identity.identity_kinds) > 1:
+            reason = "conflicting_identity_sources"
+        if not reason and identity.identity_kinds == {"name"}:
+            # 同一 Moect 归档的多分片属于一个来源；普通导出文件相互独立。
+            if len({path.parent if _is_moect_chunk(path) else path for path in identity.sources}) > 1:
+                reason = "name_only_multiple_sources"
+        if not reason and any(len(owners[alias]) > 1 for alias in identity.aliases):
+            reason = "alias_shared_by_sessions"
+        if not reason and len(identity.alias_groups) > 1:
+            routes = {_preview_route(group, wcfg, work, personal, bindings) for group in identity.alias_groups}
+            if sum(group_scope != "unknown" for group_scope, _, _ in routes) > 1:
+                reason = "conflicting_session_routes"
+        if reason:
+            scope, project = "unknown", ""
+        sessions[sid] = dict(session_id=sid, scope=scope, project=project,
+                             conversation_name="" if reason else identity.conversation_name,
+                             source_count=len(identity.sources), conflict=bool(reason), conflict_reason=reason,
+                             unmatched=not (identity.aliases & whitelist))
+    _bridge_moect_legacy_ids(sessions, identities, legacy_claims)
+    conflicts = sorted(sid for sid, row in sessions.items() if row["conflict"])
+    return {"sessions": sessions, "conflicts": conflicts,
+            "unmatched_count": sum(row["unmatched"] for row in sessions.values()), "scanned_files": len(paths)}
+
+
 class WeChatSource:
     """仅解析本地导出，整文件重读时由事件标识交给上游去重。"""
 
@@ -649,16 +930,13 @@ class WeChatSource:
             raise OSError("微信导出文件正在更新，保留原游标以便下次重试。")
         messages = list(_read_messages(data, path, root)) if data else []
         checkpoint = HarvestCursor(before.st_size, len(messages), before.st_mtime_ns)
-        if not messages:
+        if not messages or (_is_moect_chunk(path) and any(message.contact is None for message in messages)):
             return HarvestBatch("", "", (), checkpoint)
 
         # 仅在整份文件都没有联系人元数据时，允许文件名或直接父目录兜底。
         fallback = _Contact()
         if all(message.contact == _Contact() for message in messages):
-            for candidate in (path.stem, path.parent.name):
-                if candidate.strip().casefold() in work | personal:
-                    fallback = _Contact(names=(candidate,))
-                    break
+            fallback = _fallback_contact(path, work | personal)
         self_names = _keys(config.self_names) if config.self_names else _SELF_NAMES
         session_id = project_hint = conversation_name = ""
         scopes = set()
@@ -672,7 +950,7 @@ class WeChatSource:
             project = _project(contact, config, work, personal)
             if not project:
                 continue
-            current = "wechat-" + sha256(contact.identity().encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+            current = _session_id(contact)
             # 接口只能返回单一会话及项目。混合白名单导出不可跨项目合并。
             if session_id and (session_id, project_hint) != (current, project):
                 return HarvestBatch("", "", (), checkpoint)

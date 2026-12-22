@@ -62,6 +62,17 @@ def _parser() -> argparse.ArgumentParser:
     harvest.add_argument("--since-days", type=int, help="仅收割近 N 天的日志，旧日志保留待回溯")
     harvest.add_argument("--backfill-days", type=int, default=14, help="超过 N 天的碎片进入独立回溯队列")
     harvest.add_argument("--json", action="store_true", help="输出 JSON")
+    audit = commands.add_parser("wechat-audit", help="只读核对白名单、导出身份和存量微信元数据")
+    audit.add_argument("--json", action="store_true", help="输出脱敏 JSON 统计")
+    migrate = commands.add_parser("migrate-wechat-meta", allow_abbrev=False, help="分批补齐微信元数据，默认只读预演")
+    migrate.add_argument("--apply", action="store_true", help="持锁写入，回滚也须显式指定")
+    migrate.add_argument("--scope", choices=("pending", "backfill", "all"), default="pending", help="原片队列，默认 pending")
+    migrate.add_argument("--limit", type=int, help="本批最多变更的文件数，须为正整数")
+    migrate.add_argument("--allow-project-move", action="store_true", help="允许原片在工作和私人微信容器间切换")
+    migrate.add_argument("--include-processed", action="store_true", help="同时补齐已处理原片，保留原目录")
+    migrate.add_argument("--include-episodic", action="store_true", help="同时补齐来源完整、无旧关联的单会话情景卡")
+    migrate.add_argument("--rollback", metavar="MANIFEST", help="按私仓 logs 中的批次清单安全回滚，默认预演")
+    migrate.add_argument("--json", action="store_true", help="输出脱敏 JSON 统计")
     dream = commands.add_parser("dream", help="提纯和沉降记忆")
     dream.add_argument("--dry-run", action="store_true", help="只预览，无模型调用或文件写入")
     dream.add_argument("--skip-harvest", action="store_true", help="跳过日志收割")
@@ -415,6 +426,48 @@ def _repair_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _wechat_meta(args: argparse.Namespace) -> int:
+    import csv
+
+    from personal_memory.dream.lock import DreamLockError
+    from personal_memory.harvest.wechat_migrate import audit_wechat, migrate_wechat_meta
+
+    try:
+        cfg = load_config(args.config, args.repo)
+        if args.command == "wechat-audit":
+            report = audit_wechat(cfg)
+        else:
+            report = migrate_wechat_meta(
+                cfg, apply=args.apply, scope=args.scope, limit=args.limit, allow_project_move=args.allow_project_move,
+                include_processed=args.include_processed, include_episodic=args.include_episodic, rollback=args.rollback,
+            )
+    except DreamLockError:
+        report = {"status": "locked"}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error, csv.Error, subprocess.SubprocessError):
+        # 路径、YAML、配置错误可能包含联系人或原文，不能透传异常。
+        report = {"status": "error"}
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"微信元数据 · {report['status']}")
+        if "config" in report:
+            print(f"配置错误 {report['config']['errors']} 项 · 告警 {report['config']['warnings']} 项")
+            for code, count in report['config']['issues'].items():
+                print(f"  {code} × {count}")
+        if "identities" in report:
+            ids = report['identities']
+            print(f"工作 {ids['work']} · 私人 {ids['personal']} · 冲突 {ids['conflict']} · 未匹配 {ids['unmatched']}")
+        for area, counts in report.get('documents', {}).items():
+            print(f"{area} · 共 {counts['total']} · 缺渠道 {counts['missing_scope']} · 缺会话名 {counts['missing_name']}"
+                  f" · 容器差异 {counts['project_mismatch']}")
+        if 'planned' in report:
+            print(f"计划 {report['planned']} · 已改 {report['changed']} · 容器切换 {report['project_moves']}"
+                  f" · 冲突 {report['conflicts']} · 跳过原因 {report.get('skipped', {})}")
+        if report.get('manifest'):
+            print(f"批次清单 · {report['manifest']}")
+    return 0 if report['status'] in ('ok', 'dry_run') else 1
+
+
 def _ensure_stdio() -> None:
     """在 pythonw.exe 等无控制台句柄环境中将空标准流安全指向空设备，避免 print 报错。"""
     if sys.stdout is None:
@@ -431,6 +484,8 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code)
 
+    if args.command in ("wechat-audit", "migrate-wechat-meta"):
+        return _wechat_meta(args)
     if args.command == "repair-preview":
         return _repair_preview(args)
     if args.command == "doctor":

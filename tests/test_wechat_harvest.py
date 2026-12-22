@@ -505,6 +505,56 @@ def test_moect_discovery_keeps_chunks_and_ignores_only_archive_sidecars(source_c
         assert source.read_increment(path, HarvestCursor()).cursor == HarvestCursor()
 
 
+def test_moect_manifest_supplies_declared_id_and_name_to_harvest(source_class, tmp_path):
+    folder = tmp_path / "0001 虚构旧目录"
+    folder.mkdir()
+    _write(folder / "index.html", '<title>聊天记录</title><script>const manifest='
+           '{"application":"Moect","session":"fixture-manifest","name":"虚构权威组","chunks":[]};</script>')
+    path = _moect_chunk(folder / "c000001.js", [_moect_row(session="")])
+
+    batch = _read(source_class, path, work_contacts=["虚构权威组"])
+    equivalent = _write(folder / "fictional.json", {
+        "chat_info": {"talker_id": "fixture-manifest", "name": "虚构权威组"},
+        "messages": [{"is_sender": True, "content": "周三前发虚构初稿确认"}],
+    })
+    expected = _read(source_class, equivalent, work_contacts=["虚构权威组"])
+
+    assert batch.session_id == expected.session_id != ""
+    assert (batch.wechat_scope, batch.project_hint, batch.conversation_name) == ("work_aggregate", "wechat-work", "虚构权威组")
+    assert len(batch.turns) == 1
+    assert _read(source_class, path, work_contacts=["虚构旧目录"]).turns == ()
+
+
+def test_moect_manifest_mismatch_quarantines_entire_chunk(source_class, tmp_path):
+    _write(tmp_path / "index.html", '<script>const manifest='
+           '{"application":"Moect","session":"fixture-manifest","name":"虚构权威组","chunks":[]};</script>')
+    path = _moect_chunk(tmp_path / "c000001.js", [
+        _moect_row(session="fixture-manifest"), _moect_row(session="fixture-other"),
+    ])
+
+    batch = _read(source_class, path, work_contacts=["虚构权威组"])
+
+    assert batch.turns == () and batch.cursor.last_line_no == 2
+
+
+@pytest.mark.parametrize("markup", [
+    '<script>const manifest={"application":"Other","session":"fixture-id","name":"虚构权威组"};</script>',
+    '<script>const manifest={"application":"Moect","session":"fixture-id","name":};</script>',
+    '<script>const manifest={"application":"Moect","session":" ","name":"虚构权威组"};</script>',
+    '<script>const manifest={"application":"Moect","session":"fixture-id","name":" "};</script>',
+    '<!-- <script>const manifest={"application":"Moect","session":"fixture-id","name":"虚构权威组"};</script> -->',
+    '<script>const fixture = `const manifest={"application":"Moect","session":"fixture-id","name":"虚构权威组"};`;</script>',
+])
+def test_invalid_moect_manifest_falls_back_to_explicit_title(source_class, tmp_path, markup):
+    _write(tmp_path / "index.html", "<title>虚构标题组</title>" + markup)
+    path = _moect_chunk(tmp_path / "c000001.js", [_moect_row()])
+
+    batch = _read(source_class, path, work_contacts=["虚构标题组"])
+
+    assert batch.conversation_name == "虚构标题组" and len(batch.turns) == 1
+    assert _read(source_class, path, work_contacts=["虚构权威组"]).turns == ()
+
+
 def test_moect_title_has_priority_and_chunk_reuses_roles_noise_and_redaction(source_class, tmp_path):
     folder = tmp_path / "0001 老王"
     folder.mkdir()

@@ -14,19 +14,22 @@ import logging
 import os
 import stat
 from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
-from personal_memory.config import AppConfig, load_config
+from personal_memory.config import AppConfig, load_config, validate_wechat_config
+from personal_memory.entity_meta import safe_label
 from personal_memory.harvest.base import run_harvest
 from personal_memory.harvest.wechat import WeChatSource
-from personal_memory.storage.markdown_io import atomic_write_text
+from personal_memory.storage.markdown_io import atomic_write_text, parse_markdown_file
+from personal_memory.storage.repo import _archive_bucket, iter_markdown_stats
 
 
 PAGE_SIZE = 50
@@ -222,9 +225,33 @@ async def _pull(
         _write_json(state_path, state)
 
 
+def _known_projects(repo: Path, targets: set[str]) -> set[str]:
+    root = repo.resolve()
+    known = set()
+    # Markdown 解析器会在 YAML 损坏时输出相对路径，同步预检只允许固定诊断。
+    with redirect_stderr(StringIO()):
+        for bucket in ("projects", "archive"):
+            for path, _ in iter_markdown_stats(root / bucket, reject_links=True):
+                doc, _ = parse_markdown_file(path, path.relative_to(root).as_posix(), bucket)
+                if (doc.project in targets and "project" not in doc._invalid_entity_fields
+                        and safe_label(doc.project, kind="project")
+                        and (bucket == "projects" or _archive_bucket(doc) == "projects")):
+                    known.add(doc.project)
+                    if known == targets:
+                        return known
+    return known
+
+
 def _sync(args: argparse.Namespace, summary: dict[str, Any]) -> None:
     cfg = load_config(args.config, args.repo)
     wechat = cfg.harvest.wechat
+    issues = validate_wechat_config(wechat)
+    if not issues and wechat.contact_projects:
+        targets = {project.strip() for project in wechat.contact_projects.values()}
+        issues = validate_wechat_config(wechat, known_projects=_known_projects(cfg.memory_repo, targets))
+    errors = [f"{issue['code']} {issue['message']}" for issue in issues if issue["severity"] == "error"]
+    if errors:
+        raise SyncError("微信白名单配置校验失败。" + " ".join(dict.fromkeys(errors)))
     whitelist = _names(wechat.work_contacts) | _names(wechat.personal_contacts)
     if not wechat.enabled or not whitelist:
         summary["status"] = "skipped"

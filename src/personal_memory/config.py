@@ -91,6 +91,38 @@ class WeChatHarvestConfig:
     contact_projects: dict[str, str] = field(default_factory=dict)
 
 
+def validate_wechat_config(
+    wcfg: WeChatHarvestConfig, *, known_projects: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """只读校验白名单。诊断只含固定文案，项目存在性由调用方提供。"""
+    work = {name.strip().casefold() for name in wcfg.work_contacts if name.strip()}
+    personal = {name.strip().casefold() for name in wcfg.personal_contacts if name.strip()}
+    reserved = {"", "wechat-work", "wechat-personal", wcfg.work_project.strip(), wcfg.personal_project.strip()}
+    issues: list[dict[str, str]] = []
+
+    def report(code: str, message: str) -> None:
+        issues.append({"code": code, "severity": "error", "message": message})
+
+    for _ in work & personal:
+        report("duplicate_across_lists", "同一别名同时出现在工作和私人白名单。")
+    targets_by_alias: dict[str, set[str]] = {}
+    for alias, project in wcfg.contact_projects.items():
+        key, target = alias.strip().casefold(), project.strip()
+        targets_by_alias.setdefault(key, set()).add(target)
+        if key in personal:
+            report("personal_bound_to_project", "私人白名单联系人不能绑定业务项目。")
+        elif key not in work:
+            report("contact_project_not_whitelisted", "定向绑定的联系人须在工作白名单内。")
+        if target in reserved:
+            report("contact_project_reserved", "定向绑定的目标为空或为微信保留项目。")
+        elif known_projects is not None and target not in known_projects:
+            report("contact_project_unknown", "定向绑定的目标项目在当前记忆仓中不存在。")
+    for targets in targets_by_alias.values():
+        if len(targets) > 1:
+            report("conflicting_contact_project", "同一归一化别名不能绑定到不同业务项目。")
+    return issues
+
+
 @dataclass(slots=True)
 class HarvestConfig:
     """被动会话日志收割配置（Phase 2 使用）。"""
