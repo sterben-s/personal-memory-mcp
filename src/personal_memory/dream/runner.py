@@ -61,7 +61,7 @@ _Fragment = tuple[MemoryDocument, str]
 _Groups = dict[str, list[_Fragment]]
 _MIN_COMPLETION_TOKENS = 128
 _MAX_BATCH_TOKENS = 120_000
-_MAX_BATCH_FRAGMENTS = 16
+_MAX_BATCH_FRAGMENTS = 6
 _UNSCOPED_MAX_BATCH_TOKENS = 60_000
 _UNSCOPED_MAX_BATCH_FRAGMENTS = 6
 _WECHAT_MAX_BATCH_FRAGMENTS = 4
@@ -958,6 +958,7 @@ def _extract(
     budget_message = "Token 预算不足，无法处理的批次保留在待处理收件箱。"
     last_served = None
     model_failed = False
+    service_json_failures = 0
     try:
         for batch in batches:
             if limit - (client.tokens_used - start_used) <= _MIN_COMPLETION_TOKENS:
@@ -1007,6 +1008,7 @@ def _extract(
                         bindings=bindings, routes=current.routes,
                     )
                 except TokenBudgetExceeded:
+                    service_json_failures = 0
                     retain(current, budget_message, 'budget')
                 except LLMClientError as exc:
                     model_failed = True
@@ -1015,24 +1017,37 @@ def _extract(
                                                         ('未返回完整的 JSON', 'service_json'),
                                                         ('未返回有效的 token', 'service_usage'))
                                  if text in summary), 'service_error')
+                    if code == 'service_json':
+                        service_json_failures += 1
+                        _remember_failure(cfg, current, code)
+                        retain(current, f'{summary}未消化的源碎片已保留。', code)
+                        if service_json_failures >= 3:
+                            return
+                        continue
+                    service_json_failures = 0
                     if code != 'service_error':
                         _remember_failure(cfg, current, code)
                     retain(current, f'{summary}未消化的源碎片已保留。', code)
                     return
                 except DreamOutputError as exc:
+                    service_json_failures = 0
                     model_failed = True
                     report['rejected_batches'] += 1
                     report['rejected_fragments'] += len(fragments)
                     _remember_failure(cfg, current, exc.code)
                     retain(current, f'模型输出未通过校验，源碎片已保留。{exc}', exc.code)
                 except _UnreadableFragment as exc:
+                    service_json_failures = 0
                     attempt['code'] = 'unreadable'
                     _report_bad_fragment(report, str(exc), exc.__cause__, fragments=current.fragments)
                 except ProjectIdentityError as exc:
+                    service_json_failures = 0
                     retain(current, f'{exc}已保留源碎片。', 'project_identity')
                 except _DirtyDreamPath:
+                    service_json_failures = 0
                     retain(current, '目标或来源含已有未提交改动，已保留源碎片。', 'write_conflict')
                 else:
+                    service_json_failures = 0
                     attempt['code'] = 'success'
                     # 分批生成器持有目录列表的引用，成功落盘后才原位更新对应项目。
                     replaced = {ref for doc in written_cards if doc.bucket == "episodic" for ref in doc.supersedes}

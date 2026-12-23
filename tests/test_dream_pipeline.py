@@ -2870,9 +2870,9 @@ def test_v15_daily_decay_observes_grace_and_can_receive_late_work(memory_cfg: Ap
 
 @pytest.mark.parametrize(("sources", "sizes"), [
     (["wechat"] * 9, [4, 4, 1]),
-    (["codex"] * 9, [9]),
+    (["codex"] * 9, [6, 3]),
     (["codex"] * 5 + ["wechat"] + ["codex"] * 3, [5, 1, 3]),
-    (["wechat"] + ["codex"] * 8, [1, 8]),
+    (["wechat"] + ["codex"] * 8, [1, 6, 2]),
 ], ids=["wechat", "non-wechat", "wechat-enters", "wechat-already-present"])
 def test_wechat_daily_batch_limit_for_persisted_fragments(memory_cfg, sources, sizes):
     for index, source in enumerate(sources):
@@ -2911,19 +2911,19 @@ def test_v15_batches_use_large_same_day_context_and_cap_fragment_count(memory_cf
     next_day = _NOW + timedelta(days=1)
     _write_document(cfg, MemoryDocument("next", "inbox/pending/next.md", "inbox", "次日工作", "新进展。",
                                         project="alpha", created_at=next_day.isoformat()))
-    responses = [dict(_response(), episodic_items=[], daily_summary=f"整合第 {n} 批工作。") for n in range(3)]
+    responses = [dict(_response(), episodic_items=[], daily_summary=f"整合第 {n} 批工作。") for n in range(4)]
     client = _BatchSourceClient([(response, 100) for response in responses])
     report = run_dream(cfg, skip_harvest=True, llm_client=client, now=_NOW)
     assert (report["status"], report["inbox_consumed"], report["created"]) == ("success", 18, [])
     lengths = [len(json.loads(user)["fragments"]) for _, user in client.calls]
-    assert lengths == [16, 1, 1]
+    assert lengths == [6, 6, 5, 1]
     assert 32_768 < llm_client.estimate_prompt_tokens(*client.calls[0]) <= 120_000
-    first, _, later = report["daily"]
+    first, _, _, later = report["daily"]
     assert (first, later) == (f"daily/{day}.md", f"daily/{next_day.date()}.md")
     first_doc, _ = parse_markdown_file(cfg.memory_repo / first, first, "daily")
     other_doc, _ = parse_markdown_file(cfg.memory_repo / later, later, "daily")
-    assert first_doc.body == "## alpha\n\n整合第 0 批工作。\n\n整合第 1 批工作。"
-    assert other_doc.body == "## alpha\n\n整合第 2 批工作。"
+    assert first_doc.body == "## alpha\n\n整合第 0 批工作。\n\n整合第 1 批工作。\n\n整合第 2 批工作。"
+    assert other_doc.body == "## alpha\n\n整合第 3 批工作。"
     assert "## 每日日志（2）" in (cfg.memory_repo / report["report_path"]).read_text(encoding="utf-8")
 
 

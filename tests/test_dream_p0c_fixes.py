@@ -6,6 +6,7 @@ from datetime import datetime
 import pytest
 
 from personal_memory.dream import run_dream
+from personal_memory.dream import llm_client
 from personal_memory.dream.llm_client import MockLLMClient, estimate_prompt_tokens
 from personal_memory.dream.prompts import DreamSchemaError, bind_evidence, build_user_prompt, parse_dream_output
 from personal_memory.dream.routing import build_catalog
@@ -46,6 +47,75 @@ def run(cfg, *replies, **options):
     client = MockLLMClient((reply, 41) for reply in replies)
     report = run_dream(cfg, llm_client=client, skip_harvest=True, now=NOW, **options)
     return report, [[f['id'] for f in json.loads(user)['fragments']] for _, user in client.calls]
+
+
+class _BatchSequenceClient:
+    tokens_used = 0
+
+    def __init__(self, outcomes):
+        self.outcomes = iter(outcomes)
+        self.calls = []
+
+    def complete(self, system_prompt, user_prompt):
+        prompt = json.loads(user_prompt)
+        self.calls.append(prompt)
+        outcome = next(self.outcomes)
+        self.tokens_used += 41
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return result(*(fragment['id'] for fragment in prompt['fragments']))
+
+
+def _service_error(message):
+    return llm_client._ServiceError(message)
+
+
+def test_service_json_failure_keeps_batch_and_continues_to_later_batches(memory_cfg):
+    paths = [save(memory_cfg, source(key, day=day)) for key, day in zip('abc', (6, 7, 8), strict=True)]
+    client = _BatchSequenceClient([
+        None,
+        _service_error('做梦服务未返回完整的 JSON 内容。'),
+        None,
+    ])
+
+    report = run_dream(memory_cfg, llm_client=client, skip_harvest=True, now=NOW)
+
+    assert len(client.calls) == 3
+    assert report['status'] == 'partial' and report['inbox_consumed'] == 2
+    assert not paths[0].exists() and paths[1].exists() and not paths[2].exists()
+    with open_db(memory_cfg) as db:
+        row = db.execute('SELECT attempts, reason FROM dream_fragment_failures').fetchone()
+    assert tuple(row) == (1, 'service_json')
+    assert report['failed_batches'][0]['code'] == 'service_json'
+
+
+@pytest.mark.parametrize(('message', 'batch_count', 'expected_calls'), [
+    ('做梦服务无法确认用量，已停止本轮请求。', 3, 1),
+    ('做梦服务网络异常。', 3, 1),
+    ('HTTP 429 限流', 3, 1),
+    ('做梦服务未返回完整的 JSON 内容。', 4, 3),
+])
+def test_service_failures_stop_before_budget_is_burned(memory_cfg, message, batch_count, expected_calls):
+    for index in range(batch_count):
+        save(memory_cfg, source(chr(ord('a') + index), day=6 + index))
+    error_count = 3 if 'JSON' in message else 1
+    client = _BatchSequenceClient([_service_error(message)] * error_count)
+
+    report = run_dream(memory_cfg, llm_client=client, skip_harvest=True, now=NOW)
+
+    assert len(client.calls) == expected_calls
+    assert report['status'] == 'failed' and report['inbox_consumed'] == 0
+    assert len(report['failed_batches']) == expected_calls
+
+
+@pytest.mark.parametrize('project_size', [7, 13])
+def test_named_project_batches_are_capped_at_six_fragments(memory_cfg, project_size):
+    for index in range(project_size):
+        save(memory_cfg, source(f'part-{index}', day=6))
+
+    report = run_dream(memory_cfg, dry_run=True, now=NOW)
+
+    assert [batch['fragment_count'] for batch in report['preview']] == [6] * (project_size // 6) + ([project_size % 6] if project_size % 6 else [])
 
 
 @pytest.mark.parametrize('code', ['wechat_update', 'wechat_link', 'reserved_top', 'discard_overlap',
